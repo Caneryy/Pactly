@@ -10,10 +10,10 @@
 //! `create_booking` (Story 1.3) must reject a `cancel_deadline` further out than
 //! [`BUMP_LEDGERS`] worth of time from now.
 
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Map, Symbol, TryFromVal, Val};
 
 use crate::error::Error;
-use crate::types::{Booking, BookingId};
+use crate::types::{Booking, BookingId, BookingV0};
 
 /// The network's target ledger close time, in seconds.
 ///
@@ -84,12 +84,33 @@ pub fn set_booking(env: &Env, booking_id: &BookingId, booking: &Booking) {
 
 /// Read a booking record. Does not write, so a view call stays read-only.
 ///
+/// Accepts both the current [`Booking`] layout and the pre-payer layout, which
+/// is lifted with `payer` and `refund_to` equal to `client`. A later write
+/// stores the current layout.
+///
 /// Returns [`Error::BookingNotFound`] when nothing is stored under `booking_id`.
 pub fn get_booking(env: &Env, booking_id: &BookingId) -> Result<Booking, Error> {
-    env.storage()
+    let raw: Val = env
+        .storage()
         .persistent()
         .get(&DataKey::Booking(booking_id.clone()))
-        .ok_or(Error::BookingNotFound)
+        .ok_or(Error::BookingNotFound)?;
+
+    // `Booking::try_from_val` panics on a map whose key count does not match
+    // the current layout, so the stored keys have to be inspected first.
+    // Entries written before `payer` and `refund_to` existed have neither key.
+    let map = Map::<Symbol, Val>::try_from_val(env, &raw)
+        .unwrap_or_else(|_| panic!("stored booking is not a map"));
+    if map.contains_key(Symbol::new(env, "payer")) {
+        let booking = Booking::try_from_val(env, &raw)
+            .unwrap_or_else(|_| panic!("stored booking is not the current layout"));
+        return Ok(booking);
+    }
+
+    let legacy = BookingV0::try_from_val(env, &raw).unwrap_or_else(|_| {
+        panic!("stored booking is neither the current nor the pre-payer layout")
+    });
+    Ok(Booking::from_v0(legacy))
 }
 
 /// Push a persistent entry's TTL out so an active booking is not archived.

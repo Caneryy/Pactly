@@ -72,12 +72,14 @@ impl EscrowContract {
 
     /// Lock a booking's deposit in the contract's custody.
     ///
-    /// Requires `client`'s authorization: only the payer can move their own
-    /// money, so the platform's own key can never call this. The deposit is
-    /// pulled through the `token` contract into
+    /// Requires `client`'s authorization, and `payer`'s as well when the two
+    /// differ: the account that owns the booking and the account that funds it
+    /// need not be the same, but neither may be signed for by the platform.
+    /// When they are equal a single authorization covers both. The deposit is
+    /// pulled from `payer` through the `token` contract into
     /// `env.current_contract_address()`, where it stays until Story 1.4's
     /// `release` or one of Story 1.5's three cancellation paths decides its
-    /// outcome.
+    /// outcome. `refund_to` is stored as `payer`.
     ///
     /// `amount` is in the token's smallest unit; `cancel_deadline` is UTC epoch
     /// seconds, the same unit as the ledger timestamp.
@@ -89,18 +91,23 @@ impl EscrowContract {
     /// [`Error::InvalidAmount`] for a non-positive amount,
     /// [`Error::InvalidDeadline`] for a deadline already past or further out
     /// than a stored record's settleable lifetime, [`Error::InvalidParties`]
-    /// when the professional is the client or this contract, and
+    /// when the professional is the client or this contract, or when the
+    /// payer is the professional or this contract, and
     /// [`Error::BookingExists`] for an id already in use.
     pub fn create_booking(
         env: Env,
         booking_id: BookingId,
         professional: Address,
         client: Address,
+        payer: Address,
         token: Address,
         amount: i128,
         cancel_deadline: u64,
     ) -> Result<(), Error> {
         client.require_auth();
+        if payer != client {
+            payer.require_auth();
+        }
 
         // Auth first, so an unsigned call never learns anything; this guard
         // next, so no deposit can be locked in a contract that has no admin.
@@ -127,9 +134,15 @@ impl EscrowContract {
         // deposit back to whoever paid it, and still count as a completed
         // session for that provider. The contract cannot be a party either: it
         // is the custodian, and paying itself would make the deposit
-        // unreachable by either settlement path.
+        // unreachable by either settlement path. The payer is held to the same
+        // two exclusions: funding from the professional or from the contract
+        // would make the lock a no-op or a self-payment.
         let escrow = env.current_contract_address();
-        if professional == client || professional == escrow {
+        if professional == client
+            || professional == escrow
+            || payer == professional
+            || payer == escrow
+        {
             return Err(Error::InvalidParties);
         }
 
@@ -138,25 +151,33 @@ impl EscrowContract {
         }
 
         // The money moves before anything is written, so a failed transfer —
-        // an underfunded client, say — leaves no record behind.
-        TokenClient::new(&env, &token).transfer(&client, &escrow, &amount);
+        // an underfunded payer, say — leaves no record behind.
+        TokenClient::new(&env, &token).transfer(&payer, &escrow, &amount);
 
         storage::set_booking(
             &env,
             &booking_id,
             &Booking {
                 professional,
-                client,
+                client: client.clone(),
                 token,
                 amount,
                 cancel_deadline,
                 state: BookingState::Locked,
+                payer: payer.clone(),
+                refund_to: payer.clone(),
             },
         );
 
         // Emitted last: the event is how the rest of the system learns money
         // moved, so it must not exist unless it did.
-        events::Locked { booking_id, amount }.publish(&env);
+        events::Locked {
+            booking_id,
+            client,
+            payer,
+            amount,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -164,8 +185,8 @@ impl EscrowContract {
     /// Pay a locked deposit out to the booking's professional.
     ///
     /// Requires the authorization of the **client recorded on the booking**, not
-    /// of whoever submitted the transaction: the payer is the only party who can
-    /// declare the work done, so the platform's own key can never release a
+    /// of whoever submitted the transaction: the client is the only party who
+    /// can declare the work done, so the platform's own key can never release a
     /// deposit. The record has to be read before the contract knows whose
     /// signature to demand, so the lookup precedes the auth check and an unknown
     /// id is answerable without a signature — booking ids are generated off
@@ -214,14 +235,14 @@ impl EscrowContract {
         Ok(())
     }
 
-    /// Call a booking off on the professional's side, refunding the client.
+    /// Call a booking off on the professional's side, refunding `refund_to`.
     ///
     /// Requires the authorization of the **professional recorded on the
-    /// booking**. The full stored `amount` goes back to the client and the
-    /// record becomes [`BookingState::Refunded`], **whatever the ledger clock
-    /// says**: the free-cancellation window bounds what the *client* may do, and
-    /// a professional is never paid for a session they themselves cancelled, no
-    /// matter how late they call it off.
+    /// booking**. The full stored `amount` goes to the booking's `refund_to`
+    /// and the record becomes [`BookingState::Refunded`], **whatever the ledger
+    /// clock says**: the free-cancellation window bounds what the *client* may
+    /// do, and a professional is never paid for a session they themselves
+    /// cancelled, no matter how late they call it off.
     ///
     /// Emits `cancelled` rather than `refunded`, because a provider's
     /// cancellation count is derived from that name alone.
@@ -242,7 +263,7 @@ impl EscrowContract {
         // No clock comparison anywhere in this path, deliberately: a deadline
         // that has passed is the end of the client's free-cancellation window
         // and says nothing about the professional's obligations.
-        let amount = settle(&env, &booking_id, &mut booking, Payee::Client);
+        let amount = settle(&env, &booking_id, &mut booking, Payee::RefundTo);
 
         events::Cancelled { booking_id, amount }.publish(&env);
 
@@ -254,7 +275,7 @@ impl EscrowContract {
     /// Requires the authorization of the **client recorded on the booking**. The
     /// ledger clock decides only where the deposit goes:
     /// - `now <= cancel_deadline` — inside the free-cancellation window. The
-    ///   full amount returns to the client, the record becomes
+    ///   full amount returns to `refund_to`, the record becomes
     ///   [`BookingState::Refunded`] and a `refunded` event is emitted. The
     ///   boundary second belongs to the client: the deadline is published to
     ///   them as the end of that window, so the window includes it.
@@ -279,7 +300,7 @@ impl EscrowContract {
 
         // `<=`, not `<`: the client keeps the second the deadline names.
         if env.ledger().timestamp() <= booking.cancel_deadline {
-            let amount = settle(&env, &booking_id, &mut booking, Payee::Client);
+            let amount = settle(&env, &booking_id, &mut booking, Payee::RefundTo);
             events::Refunded { booking_id, amount }.publish(&env);
         } else {
             let amount = settle(&env, &booking_id, &mut booking, Payee::Professional);
@@ -342,8 +363,8 @@ impl EscrowContract {
 /// Not stored and not on the wire: it exists so the destination and the state
 /// recorded for it are chosen together, once, instead of at each call site.
 enum Payee {
-    /// The client gets their deposit back; the record reads `Refunded`.
-    Client,
+    /// `refund_to` gets the deposit back; the record reads `Refunded`.
+    RefundTo,
     /// The professional is paid; the record reads `Released`.
     Professional,
 }
@@ -362,7 +383,7 @@ enum Payee {
 /// reason never is.
 fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee) -> i128 {
     let (recipient, state) = match payee {
-        Payee::Client => (booking.client.clone(), BookingState::Refunded),
+        Payee::RefundTo => (booking.refund_to.clone(), BookingState::Refunded),
         Payee::Professional => (booking.professional.clone(), BookingState::Released),
     };
 

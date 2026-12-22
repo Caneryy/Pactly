@@ -14,17 +14,19 @@
 //! `released` alone and a provider's cancellation count on `cancelled` alone,
 //! so a consumer that collapsed them would count a no-show as a held session.
 //!
-//! Wire shape, fixed for all of them: topics are `(name, booking_id)` and the
-//! data is the amount alone. The booking id sits in the topics so a consumer
-//! can index or subscribe by booking; professional, client and token stay off
-//! the payload because the backend already holds them in its own hold record.
+//! Wire shape for `released`, `refunded`, `cancelled` and `forfeited`: topics
+//! are `(name, booking_id)` and the data is the amount alone. `locked` keeps
+//! that amount as data and additionally names the client and the payer in its
+//! topics, so a consumer can see who owns the booking and who funded it. The
+//! booking id sits in the topics so a consumer can index or subscribe by
+//! booking.
 //!
 //! The events are declared with `#[contractevent]` rather than a raw
 //! `env.events().publish(..)` call, which soroban-sdk 27 deprecates. The bytes
 //! on the wire are the same — `test.rs` asserts the exact topic tuple and data
 //! against the shape this module promises.
 
-use soroban_sdk::contractevent;
+use soroban_sdk::{contractevent, Address};
 
 use crate::types::BookingId;
 
@@ -33,13 +35,19 @@ use crate::types::BookingId;
 /// Emitted by `create_booking` only after the transfer into the contract
 /// address succeeded, so the event's existence means the money really moved.
 ///
-/// Topics: `("locked", booking_id)`. Data: `amount`.
+/// Topics: `("locked", booking_id, client, payer)`. Data: `amount`.
 #[contractevent(topics = ["locked"], data_format = "single-value")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Locked {
     /// The booking whose deposit was locked.
     #[topic]
     pub booking_id: BookingId,
+    /// The account that owns the booking.
+    #[topic]
+    pub client: Address,
+    /// The account the deposit was pulled from.
+    #[topic]
+    pub payer: Address,
     /// Deposit amount in the token's smallest unit.
     pub amount: i128,
 }

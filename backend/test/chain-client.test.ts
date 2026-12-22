@@ -11,7 +11,7 @@ import "./testConfigEnv.js";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { StrKey, rpc, xdr, SorobanDataBuilder } from "@stellar/stellar-sdk";
+import { Address, StrKey, rpc, xdr, SorobanDataBuilder } from "@stellar/stellar-sdk";
 
 import {
   Account,
@@ -214,6 +214,7 @@ test("createBooking rejects a non-finite cancelDeadline with a typed error, befo
     bookingId: randomBookingId(),
     professional: Keypair.random().publicKey(),
     client: signer.publicKey(),
+    payer: signer.publicKey(),
     token: fakeContractId(),
     amount: "1000000",
     cancelDeadline: Number.NaN,
@@ -233,3 +234,55 @@ test("createBooking rejects a non-finite cancelDeadline with a typed error, befo
     },
   );
 });
+
+test("createBooking carries the payer argument on the contract call", async () => {
+  const signer = Keypair.random();
+  const payer = Keypair.random().publicKey();
+  const professional = Keypair.random().publicKey();
+  const token = fakeContractId();
+  const contractId = fakeContractId();
+  const bookingId = randomBookingId();
+  const hash = "cd".repeat(32);
+  let capturedArgs: unknown[] | undefined;
+
+  const args: CreateBookingArgs = {
+    bookingId,
+    professional,
+    client: signer.publicKey(),
+    payer,
+    token,
+    amount: "1000000",
+    cancelDeadline: 1_800_000_000,
+  };
+
+  const deps: Partial<ChainCallDeps> = {
+    contractId,
+    getAccount: async (publicKey) => new Account(publicKey, "100"),
+    simulate: async (tx) => {
+      const op = tx.operations[0];
+      assert.ok(op);
+      assert.equal(op.type, "invokeHostFunction");
+      if (op.type !== "invokeHostFunction") {
+        throw new Error("expected an invokeHostFunction operation");
+      }
+      const invoke = op.func.invokeContract;
+      assert.equal(invoke.functionName.toString(), "create_booking");
+      capturedArgs = invoke.args.map((arg, index) =>
+        index >= 1 && index <= 4 ? Address.fromScVal(arg).toString() : arg,
+      );
+      return simulationSuccess();
+    },
+    send: async () => ({ status: "PENDING", hash }) as rpc.Api.SendTransactionResponse,
+    waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+  };
+
+  const result = await createBooking(args, signer, deps);
+  assert.equal(result.hash, hash);
+  assert.ok(capturedArgs);
+  assert.equal(capturedArgs.length, 7);
+  assert.equal(capturedArgs[1], professional);
+  assert.equal(capturedArgs[2], signer.publicKey());
+  assert.equal(capturedArgs[3], payer);
+  assert.equal(capturedArgs[4], token);
+});
+

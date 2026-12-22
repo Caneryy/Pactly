@@ -35,7 +35,8 @@ pub enum BookingState {
 pub struct Booking {
     /// Receives the deposit when the booking is released or the client is a no-show.
     pub professional: Address,
-    /// Paid the deposit; receives it back on an on-time cancellation.
+    /// Owns the booking: may release it or cancel it. Distinct from `payer`
+    /// when the deposit was funded from another account.
     pub client: Address,
     /// Address of the token contract the deposit is denominated in.
     pub token: Address,
@@ -45,6 +46,42 @@ pub struct Booking {
     pub cancel_deadline: u64,
     /// Current state of the deposit.
     pub state: BookingState,
+    /// Account the deposit was pulled from. Equal to `client` on bookings
+    /// stored before this field existed.
+    pub payer: Address,
+    /// Account a refund is paid to. Defaults to `payer` at creation.
+    pub refund_to: Address,
+}
+
+/// The layout `Booking` had before `payer` and `refund_to` were stored.
+///
+/// `storage::get_booking` uses this only to decode entries written in that
+/// earlier layout. New writes always use [`Booking`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BookingV0 {
+    pub professional: Address,
+    pub client: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub cancel_deadline: u64,
+    pub state: BookingState,
+}
+
+impl Booking {
+    /// Lift a pre-payer record: the client paid, so refunds still go to them.
+    pub(crate) fn from_v0(old: BookingV0) -> Self {
+        Self {
+            professional: old.professional,
+            client: old.client.clone(),
+            token: old.token,
+            amount: old.amount,
+            cancel_deadline: old.cancel_deadline,
+            state: old.state,
+            payer: old.client.clone(),
+            refund_to: old.client,
+        }
+    }
 }
 
 /// The id a booking is stored under: a 16-byte off-chain ULID.

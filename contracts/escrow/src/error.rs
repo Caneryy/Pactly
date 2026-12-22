@@ -25,8 +25,9 @@ pub enum Error {
     /// The cancellation deadline is not inside the window the contract accepts:
     /// it is already in the past, or further out than a stored booking's TTL.
     InvalidDeadline = 7,
-    /// The professional and the client are the same address, or a party is the
-    /// escrow contract itself. Neither describes a real booking.
+    /// The professional and the client are the same address, the payer is the
+    /// professional or the escrow contract, or the professional is the escrow
+    /// contract itself. None of those describes a real booking.
     InvalidParties = 8,
     /// A no-show was claimed while the free-cancellation window was still open.
     /// A timing refusal, not an illegal state: the same call becomes legal once

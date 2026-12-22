@@ -200,9 +200,12 @@ export interface CreateBookingArgs {
   bookingId: string;
   /** The professional's Stellar account (G...). */
   professional: string;
-  /** The client's Stellar account (G...); must also be the transaction's
-   * signer, since `create_booking` requires the client's own auth. */
+  /** The client's Stellar account (G...); `create_booking` requires this
+   * account's authorization even when a different account pays. */
   client: string;
+  /** The account the deposit is pulled from. May equal `client`; when it
+   * differs, `create_booking` also requires this account's authorization. */
+  payer: string;
   /** The deposit's token contract. */
   token: string;
   /** Integer string, smallest unit (AD-7). */
@@ -211,9 +214,10 @@ export interface CreateBookingArgs {
   cancelDeadline: number;
 }
 
-/** Locks a booking's deposit. Requires `signer` to be the client named in
- * `args.client` -- the contract's own `require_auth` check, not merely a
- * convention here. */
+/** Locks a booking's deposit. The contract requires the client's
+ * authorization, and the payer's as well when `args.payer` differs from
+ * `args.client`. This helper still signs with a single `signer`; assembling
+ * a second authorization is the caller's concern. */
 export function createBooking(
   args: CreateBookingArgs,
   signer: Keypair,
@@ -223,6 +227,7 @@ export function createBooking(
     scBookingId(args.bookingId),
     new Address(args.professional).toScVal(),
     new Address(args.client).toScVal(),
+    new Address(args.payer).toScVal(),
     new Address(args.token).toScVal(),
     nativeToScVal(parseAmount(args.amount), { type: "i128" }),
     nativeToScVal(parseCancelDeadline(args.cancelDeadline), { type: "u64" }),
