@@ -788,7 +788,7 @@ test("submitSignedTransaction relays a signed envelope matching any Story 3.6 ac
       const { xdr, hash } = buildFakeTransactionXdr();
       const { bookings } = await import("../src/db/schema.js");
       const { eq } = await import("drizzle-orm");
-      const extra = column === "escrowDisputeTxHash" ? { pendingDisputeOpenerRole: role as "client" | "provider" } : {};
+      const extra = column === "escrowDisputeTxHash" ? { pendingDisputeOpenerRole: role as "client" | "provider", pendingDisputeReason: "disagreement" as const } : {};
       await result.db.update(bookings).set({ [column]: hash, ...extra }).where(eq(bookings.id, seed.bookingId));
 
       let submitted: string | undefined;
