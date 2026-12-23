@@ -3,7 +3,7 @@
 use soroban_sdk::{
     symbol_short,
     testutils::{
-        storage::Persistent as _, Address as _, BytesN as _, Events as _, Ledger as _, MockAuth,
+        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth,
         MockAuthInvoke,
     },
     token::{StellarAssetClient, TokenClient},
@@ -329,7 +329,7 @@ fn get_admin_before_initialize_reports_not_initialized() {
 #[test]
 fn booking_round_trips_through_the_storage_helper() {
     let (env, contract_id, _client) = setup();
-    let booking_id = BytesN::<16>::random(&env);
+    let booking_id = BytesN::from_array(&env, &[0x11; 16]);
     let booking = Booking {
         professional: Address::generate(&env),
         client: Address::generate(&env),
@@ -360,7 +360,7 @@ fn booking_round_trips_through_the_storage_helper() {
 #[test]
 fn unknown_booking_id_reports_booking_not_found() {
     let (env, contract_id, _client) = setup();
-    let unknown_id = BytesN::<16>::random(&env);
+    let unknown_id = BytesN::from_array(&env, &[0x22; 16]);
 
     env.as_contract(&contract_id, || {
         assert!(!storage::has_booking(&env, &unknown_id));
@@ -377,7 +377,7 @@ fn unknown_booking_id_reports_booking_not_found() {
 fn writes_extend_the_persistent_ttl_to_the_bump_window() {
     let (env, contract_id, _client) = setup();
     let admin = Address::generate(&env);
-    let booking_id = BytesN::<16>::random(&env);
+    let booking_id = BytesN::from_array(&env, &[0x11; 16]);
     let booking = Booking {
         professional: Address::generate(&env),
         client: Address::generate(&env),

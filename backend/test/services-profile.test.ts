@@ -343,7 +343,7 @@ test("updateProviderAvailability saves a valid, deduplicated, sorted set of futu
     const first = now + 900;
     const second = now + 900 + 3600;
 
-    const view = await updateProviderAvailability(result.db, walletAddress, [second, first, first], now);
+    const view = await updateProviderAvailability(result.db, walletAddress, { slots: [second, first, first] }, now);
     assert.deepEqual(view.slots, [first, second]);
   } finally {
     closeDatabase(result);
@@ -360,7 +360,7 @@ test("updateProviderAvailability saves nothing and throws InvalidAvailabilitySlo
     await replaceFutureSlots(result.db, id, [keep], now);
 
     await assert.rejects(
-      () => updateProviderAvailability(result.db, walletAddress, [now - 900], now),
+      () => updateProviderAvailability(result.db, walletAddress, { slots: [now - 900] }, now),
       InvalidAvailabilitySlotsError,
     );
 
@@ -374,7 +374,7 @@ test("updateProviderAvailability saves nothing and throws InvalidAvailabilitySlo
 test("updateProviderAvailability throws NotAProviderError for a wallet with no provider profile", async () => {
   const result = openTestDatabase();
   try {
-    await assert.rejects(() => updateProviderAvailability(result.db, "GNOTAPROVIDER", []), NotAProviderError);
+    await assert.rejects(() => updateProviderAvailability(result.db, "GNOTAPROVIDER", { slots: [] }), NotAProviderError);
   } finally {
     closeDatabase(result);
   }
