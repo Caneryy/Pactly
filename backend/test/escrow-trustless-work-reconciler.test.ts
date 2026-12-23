@@ -819,6 +819,16 @@ test("a listEscrows network failure reaches the reconciler's caller as a typed E
   );
 });
 
+test("fetchOwnedEscrows caps the pages it will follow when listEscrows keeps returning hasMore", async () => {
+  let calls = 0;
+  const listEscrows: ReconcilerDeps["listEscrows"] = async () => {
+    calls += 1;
+    return { data: [], hasMore: true, nextCursor: `cursor-${calls}` };
+  };
+  await assert.rejects(() => fetchOwnedEscrows(listEscrows, [fakeContractId()]), EscrowRequestError);
+  assert.ok(calls <= 10, "a list that never ends must stop at the configured page cap");
+});
+
 test("fetchOwnedEscrows throws a typed EscrowRequestError when nextCursor does not advance, rather than looping forever", async () => {
   const contractId = fakeContractId();
   const listEscrows: ReconcilerDeps["listEscrows"] = async () => ({

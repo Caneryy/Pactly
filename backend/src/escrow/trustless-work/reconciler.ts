@@ -551,12 +551,21 @@ export async function fetchOwnedEscrows(
   contractIds: string[],
 ): Promise<EscrowSummary[]> {
   const rows: EscrowSummary[] = [];
+  let pagesFollowed = 0;
   for (let start = 0; start < contractIds.length; start += LIST_ESCROWS_CHUNK_SIZE) {
     const chunk = contractIds.slice(start, start + LIST_ESCROWS_CHUNK_SIZE);
     let cursor: string | undefined;
     for (;;) {
-      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }));
+      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }), {
+        idempotentRead: true,
+      });
       rows.push(...page.data);
+      pagesFollowed += 1;
+      if (pagesFollowed >= config.trustlessWorkListMaxPages && page.hasMore) {
+        throw new EscrowRequestError(
+          `Trustless Work's listEscrows kept returning hasMore after ${config.trustlessWorkListMaxPages} pages`,
+        );
+      }
       if (!page.hasMore || !page.nextCursor) break;
       if (page.nextCursor === cursor) {
         // A page claiming more data exists, at the exact same cursor it

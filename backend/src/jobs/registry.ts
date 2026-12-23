@@ -10,6 +10,11 @@ import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/esc
 
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
+import {
+  bindTrustlessWorkCircuit,
+  isTrustlessWorkCircuitBlocking,
+  markReconcileCompleted,
+} from "../escrow/trustless-work/circuit.js";
 import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
@@ -65,6 +70,10 @@ export interface JobRegistryDeps {
   reconcilerPlatformAddress?: string;
   reconcilerIntervalMs?: number;
   holdExpiryIntervalMs?: number;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
 }
 
 function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
@@ -88,6 +97,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   let warnedConfigIncomplete = false;
 
   const reconciler = definition("reconciler", deps.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS, 60_000, async (context) => {
+    bindTrustlessWorkCircuit(db);
     if (!deps.reconcilerConfigComplete()) {
       if (!warnedConfigIncomplete) {
         log("[runner] reconciler tick skipped: Trustless Work config is incomplete (see .env.example)");
@@ -96,6 +106,14 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       return;
     }
     warnedConfigIncomplete = false;
+    if (deps.skipReconcile) {
+      log("[runner] reconciler tick skipped: circuit open or reconcile completed within the minimum interval");
+      return;
+    }
+    if (await isTrustlessWorkCircuitBlocking()) {
+      log("[runner] reconciler tick skipped: Trustless Work circuit is open");
+      return;
+    }
     const result = await runReconcilerOnce({
       db,
       // The reconciler reads every page from Trustless Work before it
@@ -107,6 +125,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
         return page;
       },
       log,
+      ...(deps.bookingId !== undefined ? { bookingId: deps.bookingId } : {}),
       ...(deps.reconcilerPlatformAddress !== undefined ? { platformAddress: deps.reconcilerPlatformAddress } : {}),
     });
     if (result.applied > 0 || result.anomalies > 0) {
@@ -115,6 +134,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
           `anomalies=${result.anomalies} skipped=${result.skipped}`,
       );
     }
+    await markReconcileCompleted();
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {

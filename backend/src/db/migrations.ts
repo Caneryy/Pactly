@@ -251,6 +251,14 @@ const STATEMENTS: readonly string[] = [
     last_ledger_seq TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS trustless_work_circuit (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL,
+    opened_at_ms INTEGER,
+    probe_in_flight INTEGER NOT NULL,
+    last_reconcile_at_ms INTEGER
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_dispute_resolutions (
     booking_id TEXT PRIMARY KEY,
     contract_id TEXT NOT NULL,
