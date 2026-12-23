@@ -323,6 +323,14 @@
                   },
                   {
                     "key": {
+                      "symbol": "appointment_at"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "cancel_deadline"
                     },
                     "val": {
@@ -336,6 +344,18 @@
                     "val": {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM"
                     }
+                  },
+                  {
+                    "key": {
+                      "symbol": "dispute_opener"
+                    },
+                    "val": "void"
+                  },
+                  {
+                    "key": {
+                      "symbol": "disputed_at"
+                    },
+                    "val": "void"
                   },
                   {
                     "key": {
@@ -359,6 +379,14 @@
                     },
                     "val": {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "reschedule_count"
+                    },
+                    "val": {
+                      "u32": 0
                     }
                   },
                   {

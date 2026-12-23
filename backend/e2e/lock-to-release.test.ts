@@ -116,6 +116,7 @@ async function lockedBooking(options: { startsInSeconds: number; cancellationWin
       bookingId: booking.id,
       professional: provider.publicKey(),
       client: client.publicKey(),
+      payer: client.publicKey(),
       token: booking.tokenAddress,
       amount: booking.depositAmount,
       cancelDeadline: booking.cancelDeadline,

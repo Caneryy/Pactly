@@ -267,9 +267,9 @@ test("createBooking carries the payer argument on the contract call", async () =
       if (op.type !== "invokeHostFunction") {
         throw new Error("expected an invokeHostFunction operation");
       }
-      const invoke = op.func.invokeContract;
-      assert.equal(invoke.functionName.toString(), "create_booking");
-      capturedArgs = invoke.args.map((arg, index) =>
+      const invoke = op.func.invokeContract();
+      assert.equal(invoke.functionName().toString(), "create_booking");
+      capturedArgs = invoke.args().map((arg, index) =>
         index >= 1 && index <= 4 ? Address.fromScVal(arg).toString() : arg,
       );
       return simulationSuccess();

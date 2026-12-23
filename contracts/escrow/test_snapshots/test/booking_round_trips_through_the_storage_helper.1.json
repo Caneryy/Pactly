@@ -72,14 +72,6 @@
                   },
                   {
                     "key": {
-                      "symbol": "payer"
-                    },
-                    "val": {
-                      "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
-                    }
-                  },
-                  {
-                    "key": {
                       "symbol": "dispute_opener"
                     },
                     "val": "void"
@@ -89,6 +81,14 @@
                       "symbol": "disputed_at"
                     },
                     "val": "void"
+                  },
+                  {
+                    "key": {
+                      "symbol": "payer"
+                    },
+                    "val": {
+                      "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                    }
                   },
                   {
                     "key": {
