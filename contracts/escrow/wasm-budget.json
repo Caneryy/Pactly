@@ -1,0 +1,5 @@
+{
+  "maxBytes": 35000,
+  "toleranceBytes": 512,
+  "reason": "Release wasm measured 34,601 bytes on Rust 1.97.1; 35,000 leaves small headroom for dependency updates."
+}

@@ -3,19 +3,18 @@
 use soroban_sdk::{
     symbol_short,
     testutils::{
-        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth,
-        MockAuthInvoke,
+        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
     token::{StellarAssetClient, TokenClient},
     vec, Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Symbol, Val, Vec,
 };
 
 use crate::events;
+use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::storage::{self, DataKey, BUMP_LEDGERS, BUMP_THRESHOLD_LEDGERS};
 use crate::types::{Booking, BookingId, BookingState};
-use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::{
-    EscrowContract, EscrowContractClient, Error, MAX_DEADLINE_AHEAD_SECONDS,
+    Error, EscrowContract, EscrowContractClient, MAX_DEADLINE_AHEAD_SECONDS,
     SETTLEMENT_MARGIN_SECONDS,
 };
 
@@ -67,7 +66,9 @@ impl Fixture {
         client_contract.initialize(&Address::generate(&env));
 
         let token_admin = Address::generate(&env);
-        let token = env.register_stellar_asset_contract_v2(token_admin).address();
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
         let client = Address::generate(&env);
         StellarAssetClient::new(&env, &token).mint(&client, &funding);
 
@@ -123,7 +124,10 @@ impl Fixture {
 
     /// Only the escrow's own events; the token contract emits its own transfer.
     fn own_events(&self) -> soroban_sdk::testutils::ContractEvents {
-        self.env.events().all().filter_by_contract(&self.contract_id)
+        self.env
+            .events()
+            .all()
+            .filter_by_contract(&self.contract_id)
     }
 
     /// The one money event this fixture's booking produces under `name`.
@@ -453,9 +457,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
     assert_eq!(client.get_pending_admin(), None);
     assert!(!client.is_paused());
     assert_eq!(client.try_propose_admin(&new_admin), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminProposed {
-        admin: old_admin.clone(), new_admin: new_admin.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminProposed {
+            admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        },
+    );
     assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
 
     env.mock_auths(&[MockAuth {
@@ -481,9 +490,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
         },
     }]);
     assert_eq!(client.try_accept_admin(), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminAccepted {
-        old_admin: old_admin.clone(), new_admin: new_admin.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminAccepted {
+            old_admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        },
+    );
     assert_eq!(client.get_admin(), new_admin.clone());
     assert_eq!(client.get_pending_admin(), None);
 
@@ -509,9 +523,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
         },
     }]);
     assert_eq!(client.try_set_paused(&true), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin: new_admin.clone(), paused: true,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin: new_admin.clone(),
+            paused: true,
+        },
+    );
     assert!(client.is_paused());
 }
 
@@ -525,8 +544,14 @@ fn proposal_can_be_replaced_or_cancelled_and_invalid_targets_are_rejected() {
     client.initialize(&admin);
 
     assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
-    assert_eq!(client.try_propose_admin(&admin), Err(Ok(Error::InvalidAdmin)));
-    assert_eq!(client.try_propose_admin(&contract_id), Err(Ok(Error::InvalidAdmin)));
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(Error::InvalidAdmin))
+    );
+    assert_eq!(
+        client.try_propose_admin(&contract_id),
+        Err(Ok(Error::InvalidAdmin))
+    );
     assert_eq!(client.get_pending_admin(), None);
 
     client.propose_admin(&first);
@@ -546,9 +571,14 @@ fn proposal_can_be_replaced_or_cancelled_and_invalid_targets_are_rejected() {
 
     env.mock_all_auths();
     assert_eq!(client.try_cancel_admin_proposal(), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminCancelled {
-        admin: admin.clone(), proposed_admin: second.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminCancelled {
+            admin: admin.clone(),
+            proposed_admin: second.clone(),
+        },
+    );
     assert_eq!(client.get_pending_admin(), None);
     assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
     assert_eq!(client.get_admin(), admin);
@@ -563,7 +593,10 @@ fn admin_actions_require_authorization_and_repeated_pause_is_a_no_op() {
     client.initialize(&admin);
 
     env.set_auths(&[]);
-    assert_eq!(client.try_propose_admin(&next), Err(Err(InvokeError::Abort)));
+    assert_eq!(
+        client.try_propose_admin(&next),
+        Err(Err(InvokeError::Abort))
+    );
     assert_eq!(client.try_set_paused(&true), Err(Err(InvokeError::Abort)));
     assert_eq!(client.get_pending_admin(), None);
     assert!(!client.is_paused());
@@ -571,25 +604,43 @@ fn admin_actions_require_authorization_and_repeated_pause_is_a_no_op() {
     env.mock_all_auths();
     client.propose_admin(&next);
     env.set_auths(&[]);
-    assert_eq!(client.try_cancel_admin_proposal(), Err(Err(InvokeError::Abort)));
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Err(InvokeError::Abort))
+    );
     assert_eq!(client.get_pending_admin(), Some(next));
 
     env.mock_all_auths();
     client.set_paused(&true);
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin: admin.clone(), paused: true,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin: admin.clone(),
+            paused: true,
+        },
+    );
     assert!(client.is_paused());
     env.set_auths(&[]);
     assert_eq!(client.try_set_paused(&true), Err(Err(InvokeError::Abort)));
     assert!(client.is_paused());
     env.mock_all_auths();
     assert_eq!(client.try_set_paused(&true), Ok(Ok(())));
-    assert!(env.events().all().filter_by_contract(&contract_id).events().is_empty());
+    assert!(env
+        .events()
+        .all()
+        .filter_by_contract(&contract_id)
+        .events()
+        .is_empty());
     client.set_paused(&false);
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin, paused: false,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin,
+            paused: false,
+        },
+    );
     assert!(!client.is_paused());
 }
 
@@ -868,7 +919,9 @@ fn create_booking_before_initialize_reports_not_initialized() {
     env.ledger().set_timestamp(NOW);
 
     let token_admin = Address::generate(&env);
-    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let client = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&client, &1_000_000_000);
 
@@ -1399,14 +1452,16 @@ fn releasing_one_booking_leaves_another_untouched() {
 /// The three paths this story adds, for the matrix rows that hold for all of
 /// them. `release` joins them in [`EVERY_SETTLEMENT_PATH`] where the row covers
 /// every way a deposit can leave the escrow.
-const CANCELLATION_PATHS: [(&str, fn(&Fixture) -> CallResult); 3] = [
+type SettlementPath = (&'static str, fn(&Fixture) -> CallResult);
+
+const CANCELLATION_PATHS: [SettlementPath; 3] = [
     ("cancel_by_professional", Fixture::cancel_by_professional),
     ("cancel_by_client", Fixture::cancel_by_client),
     ("claim_no_show", Fixture::claim_no_show),
 ];
 
 /// Every way a deposit leaves the escrow: the three above plus `release`.
-const EVERY_SETTLEMENT_PATH: [(&str, fn(&Fixture) -> CallResult); 4] = [
+const EVERY_SETTLEMENT_PATH: [SettlementPath; 4] = [
     ("cancel_by_professional", Fixture::cancel_by_professional),
     ("cancel_by_client", Fixture::cancel_by_client),
     ("claim_no_show", Fixture::claim_no_show),

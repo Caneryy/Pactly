@@ -27,6 +27,7 @@ import {
 import { PasskeyServer } from "passkey-kit/server";
 
 import { config } from "../config.js";
+import { outboundFetch } from "../http/outbound.js";
 import { encryptSecret, passkeyKitRailKeypair } from "../custodial/keys.js";
 import type { Db } from "../db/client.js";
 import { getUserByWalletAddress, insertUser, updateUserWalletAndSecret, saveVerifiedWalletCredential, deleteWalletCredential } from "../db/users.js";
@@ -35,7 +36,6 @@ import { issuePactlyJwt } from "./challenge.js";
 /** Stored on `users.encrypted_secret` so `/me/sign` knows there is no seed. */
 export const PASSKEY_KIT_SECRET_MARKER = "passkey-kit";
 
-const FRIENDBOT_TIMEOUT_MS = 20_000;
 const SUBMIT_POLL_MS = 2_000;
 const SUBMIT_POLL_ATTEMPTS = 20;
 
@@ -85,7 +85,7 @@ async function ensureFeePayerFunded(payer: Keypair): Promise<void> {
     // Not on ledger yet — friendbot, then retry the load.
   }
   const url = `${config.friendbotUrl}${config.friendbotUrl.includes("?") ? "&" : "?"}addr=${encodeURIComponent(payer.publicKey())}`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(FRIENDBOT_TIMEOUT_MS) });
+  const response = await outboundFetch(url);
   if (!response.ok) {
     throw new PasskeyKitSubmitError(`Friendbot refused to fund the passkey fee-payer (HTTP ${response.status}).`);
   }

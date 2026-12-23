@@ -9,6 +9,7 @@
  * its failure rows ("Anchor unreachable" for the discovery leg is covered
  * in `anchor-stellar-toml.test.ts`; this file covers the exchange itself).
  */
+import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, Transaction, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";

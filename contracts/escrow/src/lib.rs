@@ -460,3 +460,9 @@ mod test;
 
 #[cfg(test)]
 mod proptests;
+
+#[cfg(test)]
+mod encoding_fixtures;
+
+#[cfg(test)]
+mod auth_matrix;

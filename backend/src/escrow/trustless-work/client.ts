@@ -54,6 +54,7 @@ import {
 } from "@trustless-work/escrow-js";
 
 import { config } from "../../config.js";
+import { outboundFetchForLibrary } from "../../http/outbound.js";
 import type {
   ApproveEscrowInput,
   CompleteEscrowInput,
@@ -77,10 +78,6 @@ const ESCROW_TYPE = "single-release" as const;
  * module's top doc comment), not a value the Trustless Work SDK exposes. */
 const ASSET_DECIMALS = 7;
 const SMALLEST_UNIT_SCALE = 10 ** ASSET_DECIMALS;
-
-/** The SDK waits forever unless told otherwise. Long enough for a submit,
- * which answers only once the ledger has closed. */
-export const TRUSTLESS_WORK_TIMEOUT_MS = 60_000;
 
 export interface EscrowCallDeps {
   apiUrl: string;
@@ -112,7 +109,7 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
-  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
+  const timeoutMs = overrides.timeoutMs ?? config.outboundMaxRequestTimeoutMs;
 
   // Constructed lazily, and only once: a caller who overrides every stage
   // it exercises (every unit test) never causes this to be built, let
@@ -131,7 +128,12 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
           "(see .env.example) -- refused up front rather than sent as a blank credential.",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
+    client ??= new TrustlessWorkClient({
+      baseURL: apiUrl,
+      apiKey,
+      timeoutMs,
+      fetch: outboundFetchForLibrary(timeoutMs),
+    });
     return client;
   };
 

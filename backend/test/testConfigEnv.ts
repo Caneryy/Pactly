@@ -41,6 +41,10 @@ writeFileSync(
     "TRUSTLESS_WORK_PLATFORM_ID=",
     "TRUSTLESS_WORK_PLATFORM_ADDRESS=",
     "DATABASE_PATH=./data/pactly-test.db",
+    // Tests run local fake servers over http://127.0.0.1; production leaves
+    // this unset, so outboundFetch still refuses plain http by default.
+    "PACTLY_OUTBOUND_ALLOW_INSECURE_HTTP=true",
+    "PACTLY_OUTBOUND_ALLOW_PRIVATE_HOSTS=true",
     "",
   ].join("\n"),
 );

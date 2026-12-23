@@ -12,12 +12,10 @@
  */
 import { parse } from "smol-toml";
 
+import { outboundFetch } from "../http/outbound.js";
 import { AnchorDiscoveryError } from "./errors.js";
 
 const STELLAR_TOML_PATH = "/.well-known/stellar.toml";
-// A host that accepts the connection and never answers must not hang the
-// caller forever with no output and no exit.
-const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Minimal shape this module needs from `fetch`, so a test can stub it
  * without touching the network -- same shape as `scripts/src/anchor.ts`'s
@@ -25,7 +23,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
 export type FetchLike = (url: string) => Promise<Pick<Response, "ok" | "status" | "text">>;
 
 function defaultFetch(url: string): Promise<Pick<Response, "ok" | "status" | "text">> {
-  return fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url);
 }
 
 /** Fetches `homeDomain`'s `stellar.toml` body. Throws

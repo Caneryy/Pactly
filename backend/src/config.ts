@@ -191,6 +191,16 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Outbound HTTP defaults (`http/outbound.ts`): default and maximum per-call
+   * timeouts, the streaming response body cap, and the manual redirect limit. */
+  outboundRequestTimeoutMs: number;
+  outboundMaxRequestTimeoutMs: number;
+  outboundMaxResponseBytes: number;
+  outboundMaxRedirects: number;
+  /** Development-only switches: accept plain `http:` plus loopback hosts, and
+   * accept private/reserved-range hosts. Both are false in production. */
+  outboundAllowInsecureHttp: boolean;
+  outboundAllowPrivateHosts: boolean;
 }
 
 function loadConfig(): Config {
@@ -219,6 +229,12 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    outboundRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_TIMEOUT_MS", 10_000),
+    outboundMaxRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_MAX_TIMEOUT_MS", 60_000),
+    outboundMaxResponseBytes: optionalPositiveInt("PACTLY_OUTBOUND_MAX_RESPONSE_BYTES", 2_000_000),
+    outboundMaxRedirects: optionalPositiveInt("PACTLY_OUTBOUND_MAX_REDIRECTS", 5),
+    outboundAllowInsecureHttp: optionalBoolean("PACTLY_OUTBOUND_ALLOW_INSECURE_HTTP", false),
+    outboundAllowPrivateHosts: optionalBoolean("PACTLY_OUTBOUND_ALLOW_PRIVATE_HOSTS", false),
   };
 }
 

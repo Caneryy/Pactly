@@ -3,18 +3,18 @@
  * (SEP-10 already has its own copies; SEP-12 and SEP-6 share these so a
  * 502 page never escapes as a raw JSON parse error).
  */
+import { outboundFetch } from "../http/outbound.js";
+
 export type AnchorFetchLike = (
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ) => Promise<Pick<Response, "ok" | "status" | "json" | "text">>;
 
-const REQUEST_TIMEOUT_MS = 10_000;
-
 export function defaultAnchorFetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url, init);
 }
 
 export function anchorReason(body: unknown): string | undefined {

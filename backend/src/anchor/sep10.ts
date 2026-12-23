@@ -13,9 +13,8 @@
  */
 import { Keypair, TransactionBuilder, WebAuth, type Transaction } from "@stellar/stellar-sdk";
 
+import { outboundFetch } from "../http/outbound.js";
 import { AnchorAuthError } from "./errors.js";
-
-const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Minimal shape this module needs from `fetch` -- request in, response out
  * -- so a test can stub both the GET (challenge) and POST (submit) legs of
@@ -29,7 +28,7 @@ function defaultFetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url, init);
 }
 
 export interface AnchorSep10ChallengeParams {
