@@ -122,6 +122,8 @@ export function BookingPage() {
   const { providerId } = useParams<{ providerId: string }>();
   const [searchParams] = useSearchParams();
   const slotStartsAt = parseIntegerSlot(searchParams.get("slot"));
+  // Issue #359: the member the client picked on the shop page, if any.
+  const staffId = searchParams.get("staff") || undefined;
 
   const { data: profile, isLoading: profileLoading, error: profileError } = usePublicProviderProfile(providerId);
 
@@ -525,6 +527,7 @@ export function BookingPage() {
         tzOffsetMinutes: new Date().getTimezoneOffset(),
         ...(clientEmail.trim() ? { clientEmail: clientEmail.trim() } : {}),
         renewExpired: holdEndedWhileIdle,
+        ...(staffId ? { staffId } : {}),
       });
       if (result.isExpiredHold) {
         setHold(undefined);

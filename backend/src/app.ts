@@ -251,6 +251,16 @@ import {
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
+import {
+  InvalidStaffError,
+  StaffNotFoundError,
+  TooManyStaffError,
+  createStaff,
+  listBookingsForStaffWallet,
+  listOwnStaff,
+  setStaffAvailability,
+  updateStaff,
+} from "./services/staff.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -1383,6 +1393,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     const clientEmail = typeof body?.clientEmail === "string" ? body.clientEmail : undefined;
     const renewExpired = body?.renewExpired === true;
     const intakeAnswers: unknown = body?.intakeAnswers;
+    const staffId = typeof body?.staffId === "string" ? body.staffId : undefined;
     if (!providerId || slotStartsAt === undefined) {
       return c.json(
         { code: "invalid_request", message: "providerId and slotStartsAt are required." },
@@ -1401,6 +1412,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         clientEmail,
         renewExpired,
         intakeAnswers,
+        staffId,
       });
       return c.json(result, 201);
     } catch (error) {
@@ -2117,10 +2129,65 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * shop's own USDC trustline readiness so the dashboard can warn before a
    * client discovers it by failing to lock; a failed check is `null` and
    * never hides the bookings below it. */
+  // Issue #359: staff members. Every route resolves the shop from the caller's
+  // own wallet, so another shop's member is indistinguishable from a missing one.
+  function staffErrorResponse(error: unknown, c: Context<{ Variables: Variables }>) {
+    if (error instanceof NotAProviderError) {
+      return c.json({ code: "NOT_A_PROVIDER", message: error.message }, 404);
+    }
+    if (error instanceof StaffNotFoundError) {
+      return c.json({ code: "STAFF_NOT_FOUND", message: error.message }, 404);
+    }
+    if (error instanceof InvalidStaffError) {
+      return c.json({ code: "INVALID_STAFF", message: error.message, details: error.details }, 400);
+    }
+    if (error instanceof TooManyStaffError) {
+      return c.json({ code: "TOO_MANY_STAFF", message: error.message }, 409);
+    }
+    if (error instanceof InvalidAvailabilitySlotsError) {
+      return c.json({ code: "INVALID_SLOTS", message: error.message, details: error.details }, 400);
+    }
+    throw error;
+  }
+  app.get("/me/provider/staff", requirePactlyAuth, async (c) => {
+    try {
+      return c.json({ staff: await listOwnStaff(db, c.get("walletAddress")) });
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.post("/me/provider/staff", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json({ staff: await createStaff(db, c.get("walletAddress"), body) }, 201);
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.patch("/me/provider/staff/:id", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json(await updateStaff(db, c.get("walletAddress"), c.req.param("id") ?? "", body));
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.put("/me/provider/staff/:id/availability", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json({ staff: await setStaffAvailability(db, c.get("walletAddress"), c.req.param("id") ?? "", body?.slots) });
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.get("/me/staff/bookings", requirePactlyAuth, async (c) => {
+    return c.json({ bookings: await listBookingsForStaffWallet(db, c.get("walletAddress")) });
+  });
+
   app.get("/me/provider/bookings", requirePactlyAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
     try {
-      const bookingsList = await listBookingsForProvider(db, walletAddress);
+      const bookingsList = await listBookingsForProvider(db, walletAddress, undefined, c.req.query("staffId") || undefined);
       const trustline = await getProviderTrustlineStatus(walletAddress, usdcTrustlineDeps);
       return c.json({ bookings: bookingsList, trustline });
     } catch (error) {

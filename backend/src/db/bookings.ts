@@ -46,6 +46,9 @@ export interface NewBooking {
   holdExpiresAt?: number;
   /** Issues #146-#148: JSON-encoded intake answers (see the schema). */
   intakeAnswers?: string;
+  /** Issue #359: the staff member the slot belongs to; null/absent for the
+   * shop's default calendar. */
+  staffId?: string | null;
   createdAt: number;
 }
 
@@ -104,12 +107,12 @@ export async function insertBookingHoldIfSlotFree(
     INSERT INTO bookings (
       id, provider_profile_id, client_wallet_address, client_email, token_address,
       deposit_amount, balance_amount, cancel_deadline, slot_id, hold_expires_at,
-      balance_state, intake_answers, created_at
+      balance_state, intake_answers, staff_id, created_at
     )
     SELECT
       ${values.id}, ${values.providerProfileId}, ${values.clientWalletAddress}, ${values.clientEmail ?? null}, ${values.tokenAddress},
       ${values.depositAmount}, ${values.balanceAmount ?? "0"}, ${values.cancelDeadline}, ${values.slotId}, ${values.holdExpiresAt},
-      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.createdAt}
+      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.staffId ?? null}, ${values.createdAt}
     WHERE NOT EXISTS (
       SELECT 1 FROM bookings existing
       WHERE existing.slot_id = ${values.slotId}

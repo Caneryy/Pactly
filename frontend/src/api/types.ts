@@ -42,7 +42,30 @@ export interface ProviderBreak {
   endMinute: number;
 }
 
+/** Issue #359: a staff member as the public sees them, with the times they offer. */
+export interface PublicStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  /** UTC epoch seconds, ascending. */
+  slots: number[];
+}
+
+/** Issue #359: a staff member as the shop owner manages them. */
+export interface OwnStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  isActive: boolean;
+  walletAddress: string | null;
+  bufferMinutes: number | null;
+  minimumNoticeMinutes: number | null;
+  slots: number[];
+}
+
 export interface ProviderProfile {
+  /** Issue #359: the shop's active staff members; absent when it has none. */
+  staff?: PublicStaff[];
   id: string;
   displayName: string;
   title: string;
@@ -120,6 +143,8 @@ export interface CategoriesResponse {
  * `slots`; adds `providerCancellationCount` and the capped
  * `earliestSlots`. */
 export interface ProviderCard {
+  /** Issue #359: the shop's active staff members, when it has any. */
+  staff?: Array<{ id: string; displayName: string }>;
   id: string;
   displayName: string;
   title: string;
@@ -215,6 +240,8 @@ export interface IntakeAnswer {
 }
 
 export interface HoldSlotResponse {
+  /** Issue #359: who the hold is with; null for the shop's own calendar. */
+  staff?: { id: string; displayName: string } | null;
   bookingId: string;
   /** The questions this booking asks, with the client's answers so far. */
   intakeAnswers: IntakeAnswer[];

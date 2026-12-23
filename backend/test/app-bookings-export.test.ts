@@ -60,7 +60,7 @@ test("exports two bookings and never another shop's row", async () => {
     const { csv, fileName } = await exportProviderBookings(result.db, shopWallet, { from: 1000, to: 2000 });
 
     const lines = csv.trim().split("\r\n");
-    assert.equal(lines[0], "booking_id,start,status,deposit_amount,currency,contract_id");
+    assert.equal(lines[0], "booking_id,start,status,deposit_amount,currency,contract_id,staff");
     assert.equal(lines.length, 3);
     assert.ok(lines[1]!.startsWith(`${"a".repeat(32)},`));
     assert.ok(lines[2]!.startsWith(`${"b".repeat(32)},`));

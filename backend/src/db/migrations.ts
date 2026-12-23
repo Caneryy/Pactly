@@ -60,6 +60,18 @@ const STATEMENTS: readonly string[] = [
     provider_cancellation_count INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS shop_staff (
+    id TEXT PRIMARY KEY,
+    provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+    display_name TEXT NOT NULL,
+    bio TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    wallet_address TEXT,
+    buffer_minutes INTEGER,
+    minimum_notice_minutes INTEGER,
+    created_at INTEGER NOT NULL,
+    deactivated_at INTEGER
+  )`,
   `CREATE TABLE IF NOT EXISTS availability_slots (
     id TEXT PRIMARY KEY,
     provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
@@ -326,7 +338,22 @@ const STATEMENTS: readonly string[] = [
  * (client_wallet_address, provider_profile_id)` serves saved shops by
  * wallet. A second copy would only add write cost.
  */
-export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+export const INDEXES: ReadonlyArray<{ name: string; sql: string; unique?: true }> = [
+  // Issue #359: a shop's staff members.
+  { name: "idx_shop_staff_provider", sql: "ON shop_staff(provider_profile_id)" },
+  // Issue #359: every slot listing reads one shop's slots by start time.
+  { name: "idx_availability_slots_provider_start", sql: "ON availability_slots(provider_profile_id, starts_at)" },
+  // Issue #359: one slot per calendar per start (the shop's own, and each member's).
+  {
+    name: "availability_slots_own_start",
+    sql: "ON availability_slots(provider_profile_id, starts_at) WHERE staff_id IS NULL",
+    unique: true,
+  },
+  {
+    name: "availability_slots_member_start",
+    sql: "ON availability_slots(provider_profile_id, staff_id, starts_at) WHERE staff_id IS NOT NULL",
+    unique: true,
+  },
   // Hold path: the slot-taken check in `insertBookingHoldIfSlotFree`.
   { name: "idx_bookings_slot_id", sql: "ON bookings(slot_id)" },
   // `/me/bookings` and the per-wallet pending-hold cap.
@@ -383,7 +410,7 @@ function createIndexes(sqlite: Database): void {
   sqlite
     .transaction(() => {
       for (const index of missing) {
-        sqlite.exec(`CREATE INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
+        sqlite.exec(`CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
       }
     })
     .immediate();
@@ -707,7 +734,48 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  // Issue #359: staff members. `availability_slots` carried a table-level
+  // UNIQUE (provider_profile_id, starts_at), which SQLite cannot drop in
+  // place, so the table is rebuilt once (SQLite's documented create / copy /
+  // drop / rename procedure, with foreign keys off for the swap and a
+  // foreign-key check afterwards). Every existing row keeps its id, so every
+  // `bookings.slot_id` still resolves, and gets a null `staff_id` (the shop's
+  // default calendar): behaviour is unchanged until a shop adds a member.
+  if (!hasColumn(sqlite, "availability_slots", "staff_id")) {
+    rebuildAvailabilitySlotsWithStaff(sqlite);
+  }
+  if (!hasColumn(sqlite, "bookings", "staff_id")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN staff_id TEXT REFERENCES shop_staff(id)`);
+  }
   // Issue #261: last, so every column an index names already exists on a
   // database created before that column did.
   createIndexes(sqlite);
+}
+
+function rebuildAvailabilitySlotsWithStaff(sqlite: Database): void {
+  sqlite.pragma("foreign_keys = OFF");
+  try {
+    sqlite
+      .transaction(() => {
+        sqlite.exec(`CREATE TABLE availability_slots_rebuilt (
+          id TEXT PRIMARY KEY,
+          provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+          starts_at INTEGER NOT NULL,
+          withdrawn_at INTEGER,
+          created_at INTEGER NOT NULL,
+          staff_id TEXT REFERENCES shop_staff(id)
+        )`);
+        sqlite.exec(`INSERT INTO availability_slots_rebuilt (id, provider_profile_id, starts_at, withdrawn_at, created_at)
+          SELECT id, provider_profile_id, starts_at, withdrawn_at, created_at FROM availability_slots`);
+        sqlite.exec(`DROP TABLE availability_slots`);
+        sqlite.exec(`ALTER TABLE availability_slots_rebuilt RENAME TO availability_slots`);
+      })
+      .immediate();
+    const broken = sqlite.pragma("foreign_key_check") as unknown[];
+    if (broken.length > 0) {
+      throw new Error(`availability_slots rebuild left ${broken.length} broken foreign key(s)`);
+    }
+  } finally {
+    sqlite.pragma("foreign_keys = ON");
+  }
 }
