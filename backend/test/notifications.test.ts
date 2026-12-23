@@ -9,9 +9,8 @@ import {
   getNotification,
   getNotificationPreferences,
   setNotificationPreference,
-  signUnsubscribeToken,
-  verifyUnsubscribeToken,
 } from "../src/notifications/repository.js";
+import { signUnsubscribeToken, verifyUnsubscribeToken } from "../src/notifications/unsubscribe.js";
 import { processNotifications } from "../src/notifications/job.js";
 import { createWebhookTransport, verifyWebhookSignature } from "../src/notifications/transports.js";
 import { cancelBookingNotificationsSync } from "../src/notifications/bookingHooks.js";

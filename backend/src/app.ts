@@ -25,9 +25,9 @@ import { logger, requestLogStorage } from "./observability/logger.js";
 import {
   getNotificationPreferences,
   setNotificationPreference,
-  verifyUnsubscribeToken,
   type NotificationPreferencesView,
 } from "./notifications/repository.js";
+import { verifyUnsubscribeToken } from "./notifications/unsubscribe.js";
 import {
   OPERATIONS_CAUSES,
   adminAcknowledgeAnomaly,
