@@ -6,7 +6,7 @@
  */
 import { and, desc, eq } from "drizzle-orm";
 
-import type { Db } from "./client.js";
+import type { Db, DbOrTx } from "./client.js";
 import { cashOuts, type CashOutState } from "./schema.js";
 
 export type CashOutRow = typeof cashOuts.$inferSelect;
@@ -29,8 +29,8 @@ export interface NewCashOut {
   updatedAt: number;
 }
 
-export async function insertCashOut(db: Db, values: NewCashOut): Promise<void> {
-  await db.insert(cashOuts).values(values);
+export function insertCashOutSync(db: DbOrTx, values: NewCashOut): void {
+  db.insert(cashOuts).values(values).run();
 }
 
 export async function getCashOutById(db: Db, id: string): Promise<CashOutRow | undefined> {
@@ -62,8 +62,8 @@ export interface CashOutPatch {
   updatedAt: number;
 }
 
-export async function updateCashOut(db: Db, id: string, patch: CashOutPatch): Promise<void> {
-  await db.update(cashOuts).set(patch).where(eq(cashOuts.id, id));
+export function updateCashOutSync(db: DbOrTx, id: string, patch: CashOutPatch): void {
+  db.update(cashOuts).set(patch).where(eq(cashOuts.id, id)).run();
 }
 
 /** Newest first, by the panel's own `createdAt` ordering. */

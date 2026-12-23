@@ -18,7 +18,7 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 60,
-      "includeFiles": "backend/src/**"
+      "includeFiles": "{backend/src/**,frontend/dist/embed.html}"
     }
   },
   "rewrites": [

@@ -6,6 +6,7 @@
  * `services-profile.test.ts` covers the same matrix's logic underneath.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -375,7 +376,7 @@ test("GET /me/provider returns the caller's own profile including while unapprov
     const walletAddress = "GHTTPPROVIDER1";
     await seedProviderProfile(result, { walletAddress, isApproved: false });
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const response = await app.request("/me/provider", { headers: { authorization: `Bearer ${token}` } });
     assert.equal(response.status, 200);
     const body = (await response.json()) as { isApproved: boolean };
@@ -389,7 +390,7 @@ test("GET /me/provider gives 404 NOT_A_PROVIDER for a wallet with no profile", a
   const result = openTestDatabase();
   try {
     const app = createApp(result.db);
-    const token = await issuePactlyJwt("GNOPROFILEWALLET");
+    const token = await sessionJwt("GNOPROFILEWALLET");
     const response = await app.request("/me/provider", { headers: { authorization: `Bearer ${token}` } });
     assert.equal(response.status, 404);
     const body = (await response.json()) as { code: string };
@@ -432,7 +433,7 @@ test("GET /me/provider gives 401 for an expired token, even for a wallet that ow
     const app = createApp(result.db);
     // Issued as if two hours ago -- past the token's own one-hour TTL, so
     // it verifies as expired against the real, current clock below.
-    const expiredToken = await issuePactlyJwt(walletAddress, { now: () => new Date(Date.now() - 2 * 60 * 60 * 1000) });
+    const expiredToken = await sessionJwt(walletAddress, { now: () => new Date(Date.now() - 2 * 60 * 60 * 1000) });
     const response = await app.request("/me/provider", { headers: { authorization: `Bearer ${expiredToken}` } });
     assert.equal(response.status, 401);
     const body = (await response.json()) as { code: string };
@@ -448,7 +449,7 @@ test("PUT /me/provider/rules saves and returns the updated profile with the reco
     const walletAddress = "GHTTPRULES1";
     await seedProviderProfile(result, { walletAddress, priceAmount: "10000000", depositRateBps: 2000, cancellationWindowHours: 24 });
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const response = await app.request("/me/provider/rules", {
       method: "PUT",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -469,7 +470,7 @@ test("PUT /me/provider/rules gives 400 INVALID_RULES with details, saving nothin
     const walletAddress = "GHTTPRULES2";
     await seedProviderProfile(result, { walletAddress, priceAmount: "10000000", depositRateBps: 2000, cancellationWindowHours: 24 });
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const response = await app.request("/me/provider/rules", {
       method: "PUT",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -492,7 +493,7 @@ test("PUT /me/provider/rules gives 404 NOT_A_PROVIDER for a wallet with no profi
   const result = openTestDatabase();
   try {
     const app = createApp(result.db);
-    const token = await issuePactlyJwt("GNOPROFILEWALLET2");
+    const token = await sessionJwt("GNOPROFILEWALLET2");
     const response = await app.request("/me/provider/rules", {
       method: "PUT",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -512,7 +513,7 @@ test("PUT /me/provider/availability saves a valid set and returns it on the upda
     const walletAddress = "GHTTPAVAIL1";
     await seedProviderProfile(result, { walletAddress, sessionLengthMinutes: 50 });
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const now = Math.floor(Date.now() / 1000) + 3600;
     const boundarySlot = now - (now % 900) + 900; // next 15-minute boundary after now
     const response = await app.request("/me/provider/availability", {
@@ -534,7 +535,7 @@ test("PUT /me/provider/availability gives 400 INVALID_SLOTS with the offending v
     const walletAddress = "GHTTPAVAIL2";
     await seedProviderProfile(result, { walletAddress, sessionLengthMinutes: 50 });
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const pastSlot = Math.floor(Date.now() / 1000) - 3600;
     const response = await app.request("/me/provider/availability", {
       method: "PUT",
@@ -558,7 +559,7 @@ test("PUT /me/provider/availability gives 404 NOT_A_PROVIDER for a wallet with n
   const result = openTestDatabase();
   try {
     const app = createApp(result.db);
-    const token = await issuePactlyJwt("GNOPROFILEWALLET3");
+    const token = await sessionJwt("GNOPROFILEWALLET3");
     const response = await app.request("/me/provider/availability", {
       method: "PUT",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Editing a pending provider application in place: the applicant can correct
  * the fields the form collected, the admin queue reads the corrected values,
@@ -47,7 +48,7 @@ function correctedApplication(categoryId: string) {
 }
 
 async function bearer(walletAddress: string): Promise<{ authorization: string; "content-type": string }> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 test("a pending application can be edited; the admin queue and panel see the new fields, and it stays unapproved", async () => {

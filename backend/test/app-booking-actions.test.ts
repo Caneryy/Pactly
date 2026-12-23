@@ -1,3 +1,4 @@
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 /**
  * Story 3.6's own routes (`POST /bookings/:id/{complete,approve,release,
  * dispute}`, `POST /admin/bookings/:id/resolve`, `GET /admin/disputes`),
@@ -45,8 +46,8 @@ function buildFakeTransactionXdr(): { xdr: string; hash: string } {
  * `app-money-assertion.test.ts`'s own job; complete/approve simply ignore
  * the extra header. */
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
-  const assertionToken = await issueMoneyAssertionToken(walletAddress);
+  const token = await sessionJwt(walletAddress);
+  const assertionToken = await sessionAssertion(walletAddress);
   return { authorization: `Bearer ${token}`, "x-pactly-assertion": assertionToken, "content-type": "application/json" };
 }
 

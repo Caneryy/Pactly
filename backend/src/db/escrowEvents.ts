@@ -14,7 +14,7 @@ import { desc, and, eq, inArray } from "drizzle-orm";
 import type { Db } from "./client.js";
 import { escrowEvents } from "./schema.js";
 
-export type EscrowEventType = "lock" | "release" | "dispute" | "resolve";
+export type EscrowEventType = "lock" | "release" | "dispute" | "resolve" | "deposit-received";
 
 export interface NewEscrowEvent {
   bookingId: string;

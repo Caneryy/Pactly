@@ -55,6 +55,12 @@ export function normalizeEmbedOrigin(input: unknown, allowLocalHttp: boolean = p
   if (!secure && !localHttp) {
     throw new InvalidEmbedOriginError("Only https addresses are allowed.");
   }
+  // Only plain host names and ports: the origin is written into a
+  // Content-Security-Policy header, where `;` or `,` would start a new
+  // directive or policy.
+  if (!/^([a-z0-9-]+\.)*[a-z0-9-]+$|^\[::1\]$/.test(url.hostname) || (url.port !== "" && !/^\d+$/.test(url.port))) {
+    throw new InvalidEmbedOriginError("That is not a valid address. Use the form https://example.com.");
+  }
   if (url.hostname === "" || (url.origin !== text.toLowerCase() && url.origin !== text)) {
     throw new InvalidEmbedOriginError("Give only the scheme and host, with no path, for example https://example.com.");
   }

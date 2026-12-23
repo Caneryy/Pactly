@@ -9,6 +9,7 @@ import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 
+import { config } from "../src/config.js";
 import { getBookingById } from "../src/db/bookings.js";
 import { createEscrowAdapter } from "../src/escrow/trustless-work/client.js";
 import { EscrowApiError, EscrowRequestError } from "../src/escrow/trustless-work/errors.js";
@@ -354,7 +355,8 @@ test("a reconciler pass that hits a 5xx changes nothing, and the next pass catch
     await flow.submit(deploy, client, "client");
     await flow.submit(await fundDeposit(result.db, flow.bookingId, adapter), client, "client");
 
-    fake.failNext("list-escrows", { kind: "status", status: 500 });
+    // A single 5xx is retried. Fail every attempt of this pass so the reconcile still rejects.
+    fake.failNext("list-escrows", { kind: "status", status: 500 }, 1 + config.trustlessWorkReadRetries);
     await assert.rejects(flow.reconciled(), EscrowRequestError);
     assert.equal((await getBookingById(result.db, flow.bookingId))?.escrowState, null);
     assert.equal((await flow.reconciled()).state, "locked");

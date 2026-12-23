@@ -7,7 +7,8 @@ use soroban_sdk::{contracttype, Address, BytesN};
 
 /// Where a booking's deposit stands.
 ///
-/// `Locked` is the only state a booking is created in. `Released` and
+/// `Locked` is the only state a booking is created in. `Disputed` freezes its
+/// deposit until withdrawal or admin resolution. `Released` and
 /// `Refunded` are terminal: once a booking reaches either one, no further
 /// transition is legal.
 #[contracttype]
@@ -19,6 +20,8 @@ pub enum BookingState {
     Released = 1,
     /// The deposit was returned to the client.
     Refunded = 2,
+    /// The deposit is frozen until the opener withdraws or the admin resolves it.
+    Disputed = 3,
 }
 
 /// A single escrowed booking.
@@ -43,8 +46,18 @@ pub struct Booking {
     pub amount: i128,
     /// UTC epoch seconds; before it the client may cancel for a refund.
     pub cancel_deadline: u64,
+    /// UTC epoch seconds of the booked session. Zero until a reschedule
+    /// records one: `create_booking` still takes only `cancel_deadline`, so
+    /// an unmoved booking keeps the original no-show rule.
+    pub appointment_at: u64,
+    /// How many times this booking has been moved through `reschedule`.
+    pub reschedule_count: u32,
     /// Current state of the deposit.
     pub state: BookingState,
+    /// The party who last opened a dispute, if any, retained for audit.
+    pub dispute_opener: Option<Address>,
+    /// Ledger timestamp at which the last dispute was opened.
+    pub disputed_at: Option<u64>,
 }
 
 /// The id a booking is stored under: a 16-byte off-chain ULID.

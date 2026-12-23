@@ -7,15 +7,16 @@ use soroban_sdk::{
         MockAuthInvoke,
     },
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Symbol, Val, Vec,
+    vec, Address, BytesN, ConversionError, Env, Event, IntoVal, InvokeError, Map, Symbol, Val, Vec,
 };
 
+use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::events;
 use crate::storage::{self, DataKey, BUMP_LEDGERS, BUMP_THRESHOLD_LEDGERS};
 use crate::types::{Booking, BookingId, BookingState};
-use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::{
-    EscrowContract, EscrowContractClient, Error, MAX_DEADLINE_AHEAD_SECONDS,
+    Error, EscrowContract, EscrowContractClient, MAX_DEADLINE_AHEAD_SECONDS, MAX_GET_BOOKINGS,
+    MAX_RESCHEDULES,
     SETTLEMENT_MARGIN_SECONDS,
 };
 
@@ -67,7 +68,9 @@ impl Fixture {
         client_contract.initialize(&Address::generate(&env));
 
         let token_admin = Address::generate(&env);
-        let token = env.register_stellar_asset_contract_v2(token_admin).address();
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
         let client = Address::generate(&env);
         StellarAssetClient::new(&env, &token).mint(&client, &funding);
 
@@ -117,21 +120,71 @@ impl Fixture {
         self.client_contract.try_claim_no_show(&self.booking_id)
     }
 
+    fn reschedule(&self, new_cancel_deadline: u64, new_appointment_at: u64) -> CallResult {
+        self.client_contract
+            .try_reschedule(&self.booking_id, &new_cancel_deadline, &new_appointment_at)
+    }
+
     fn token_client(&self) -> TokenClient<'_> {
         TokenClient::new(&self.env, &self.token)
     }
 
     /// Only the escrow's own events; the token contract emits its own transfer.
     fn own_events(&self) -> soroban_sdk::testutils::ContractEvents {
-        self.env.events().all().filter_by_contract(&self.contract_id)
+        self.env
+            .events()
+            .all()
+            .filter_by_contract(&self.contract_id)
     }
 
     /// The one money event this fixture's booking produces under `name`.
     ///
     /// All five money events share a wire shape by design — topics
-    /// `(name, booking_id)`, data `amount` — so one builder describes every one
-    /// of them, and a divergence in any would fail here.
-    fn expected_event(&self, name: Symbol) -> Vec<(Address, Vec<Val>, Val)> {
+    /// `(name, "v1", booking_id)` and a structured payload — so one builder
+    /// describes every one of them, and a divergence in any would fail here.
+    fn expected_event(
+        &self,
+        name: Symbol,
+        state: BookingState,
+        timestamp: u64,
+    ) -> Vec<(Address, Vec<Val>, Val)> {
+        let topics: Vec<Val> =
+            (name, symbol_short!("v1"), self.booking_id.clone()).into_val(&self.env);
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (
+                    Symbol::new(&self.env, "amount"),
+                    self.amount.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "client"),
+                    self.client.clone().into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "professional"),
+                    self.professional.clone().into_val(&self.env),
+                ),
+                (Symbol::new(&self.env, "state"), state.into_val(&self.env)),
+                (
+                    Symbol::new(&self.env, "timestamp"),
+                    timestamp.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "token"),
+                    self.token.clone().into_val(&self.env),
+                ),
+            ],
+        );
+        vec![
+            &self.env,
+            (self.contract_id.clone(), topics, data.into_val(&self.env)),
+        ]
+    }
+
+    /// The dispute events keep the original layout: topics `(name,
+    /// booking_id)` and the bare amount as data.
+    fn expected_single_value_event(&self, name: Symbol) -> Vec<(Address, Vec<Val>, Val)> {
         let topics: Vec<Val> = (name, self.booking_id.clone()).into_val(&self.env);
         vec![
             &self.env,
@@ -144,23 +197,60 @@ impl Fixture {
     }
 
     fn expected_locked_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("locked"))
+        self.expected_event(
+            symbol_short!("locked"),
+            BookingState::Locked,
+            self.cancel_deadline,
+        )
     }
 
     fn expected_released_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("released"))
+        self.expected_event(
+            symbol_short!("released"),
+            BookingState::Released,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_refunded_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("refunded"))
+        self.expected_event(
+            symbol_short!("refunded"),
+            BookingState::Refunded,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_cancelled_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("cancelled"))
+        self.expected_event(
+            symbol_short!("cancelled"),
+            BookingState::Refunded,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_forfeited_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("forfeited"))
+        self.expected_event(
+            symbol_short!("forfeited"),
+            BookingState::Released,
+            self.env.ledger().timestamp(),
+        )
+    }
+
+    fn expected_rescheduled_xdr(
+        &self,
+        old_cancel_deadline: u64,
+        new_cancel_deadline: u64,
+        old_appointment_at: u64,
+        new_appointment_at: u64,
+    ) -> soroban_sdk::xdr::ContractEvent {
+        crate::events::Rescheduled {
+            booking_id: self.booking_id.clone(),
+            old_cancel_deadline,
+            new_cancel_deadline,
+            old_appointment_at,
+            new_appointment_at,
+        }
+        .to_xdr(&self.env, &self.contract_id)
     }
 
     /// Everything a rejected call must leave exactly as it found it.
@@ -253,6 +343,255 @@ fn initialize_without_authorization_stores_nothing() {
     });
 }
 
+// Dispute transitions keep the deposit in escrow until an admin distributes it.
+#[test]
+fn either_party_can_open_a_dispute_with_a_timestamp_and_event() {
+    for professional_opens in [false, true] {
+        let f = locked_fixture();
+        let opener = if professional_opens {
+            &f.professional
+        } else {
+            &f.client
+        };
+        f.env.ledger().set_timestamp(NOW + 10);
+        assert_eq!(
+            f.client_contract.try_open_dispute(&f.booking_id, opener),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            f.own_events(),
+            f.expected_single_value_event(Symbol::new(&f.env, "dispute_opened"))
+        );
+        let stored = f.env.as_contract(&f.contract_id, || {
+            storage::get_booking(&f.env, &f.booking_id).unwrap()
+        });
+        assert_eq!(stored.state, BookingState::Disputed);
+        assert_eq!(stored.dispute_opener, Some(opener.clone()));
+        assert_eq!(stored.disputed_at, Some(NOW + 10));
+        assert_eq!(f.token_client().balance(&f.contract_id), f.amount);
+        f.env.as_contract(&f.contract_id, || {
+            assert_eq!(
+                f.env
+                    .storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Booking(f.booking_id.clone())),
+                BUMP_LEDGERS
+            );
+        });
+    }
+}
+
+#[test]
+fn a_stranger_cannot_open_a_dispute_even_with_their_own_signature() {
+    let f = locked_fixture();
+    let stranger = Address::generate(&f.env);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &stranger,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "open_dispute",
+            args: (f.booking_id.clone(), stranger.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract.try_open_dispute(&f.booking_id, &stranger),
+        Err(Ok(Error::InvalidDisputeOpener))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn a_dispute_blocks_every_settlement_even_after_the_deadline() {
+    let f = locked_fixture();
+    f.env.ledger().set_timestamp(f.cancel_deadline - 1);
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.ledger().set_timestamp(f.cancel_deadline + 1);
+    for (name, call) in EVERY_SETTLEMENT_PATH {
+        assert_eq!(call(&f), Err(Ok(Error::InvalidState)), "{name}");
+        assert_nothing_changed(&f, &before);
+    }
+    f.env.set_auths(&[]);
+    assert_eq!(f.release(), Err(Err(InvokeError::Abort)));
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn dispute_resolution_distributes_exactly_the_deposit_and_is_terminal() {
+    for (to_client, to_professional) in [
+        (250_000_000, 0),
+        (0, 250_000_000),
+        (100_000_000, 150_000_000),
+    ] {
+        let f = locked_fixture();
+        f.client_contract
+            .open_dispute(&f.booking_id, &f.professional);
+        let admin = f.client_contract.get_admin();
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Ok(Ok(()))
+        );
+        let topics: Vec<Val> = (
+            Symbol::new(&f.env, "dispute_resolved"),
+            f.booking_id.clone(),
+        )
+            .into_val(&f.env);
+        assert_eq!(
+            f.own_events(),
+            vec![
+                &f.env,
+                (
+                    f.contract_id.clone(),
+                    topics,
+                    to_professional.into_val(&f.env)
+                )
+            ]
+        );
+        let token = f.token_client();
+        assert_eq!(token.balance(&f.contract_id), 0);
+        assert_eq!(token.balance(&f.client), FUNDING - f.amount + to_client);
+        assert_eq!(token.balance(&f.professional), to_professional);
+        let stored = f.env.as_contract(&f.contract_id, || {
+            storage::get_booking(&f.env, &f.booking_id).unwrap()
+        });
+        assert_eq!(
+            stored.state,
+            if to_professional == 0 {
+                BookingState::Refunded
+            } else {
+                BookingState::Released
+            }
+        );
+        assert_eq!(stored.dispute_opener, Some(f.professional.clone()));
+        assert_eq!(stored.disputed_at, Some(NOW));
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Ok(Error::InvalidState))
+        );
+        // A different signer cannot use the admin-only entry, even after settlement.
+        f.env.set_auths(&[]);
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Err(InvokeError::Abort))
+        );
+        assert_eq!(f.client_contract.get_admin(), admin);
+    }
+}
+
+#[test]
+fn resolution_rejects_invalid_splits_before_any_transfer() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    for (to_client, to_professional) in [(1, 1), (-1, f.amount + 1), (i128::MAX, 1)] {
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Ok(Error::InvalidResolutionAmounts))
+        );
+        assert_nothing_changed(&f, &before);
+    }
+}
+
+#[test]
+fn a_non_admin_signature_cannot_resolve_a_dispute() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &f.client,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "resolve_dispute",
+            args: (f.booking_id.clone(), f.amount, 0_i128).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn dispute_entries_check_authorization_before_state() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    f.env.set_auths(&[]);
+    assert_eq!(
+        f.client_contract.try_open_dispute(&f.booking_id, &f.client),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+
+    f.env.mock_all_auths();
+    f.client_contract.withdraw_dispute(&f.booking_id);
+    f.env.set_auths(&[]);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Err(Err(InvokeError::Abort))
+    );
+}
+
+#[test]
+fn only_the_opener_can_withdraw_a_dispute_and_resolution_then_fails() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &f.professional,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "withdraw_dispute",
+            args: (f.booking_id.clone(),).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+
+    f.env.mock_all_auths();
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        f.own_events(),
+        f.expected_single_value_event(Symbol::new(&f.env, "dispute_withdrawn"))
+    );
+    let stored = f.env.as_contract(&f.contract_id, || {
+        storage::get_booking(&f.env, &f.booking_id).unwrap()
+    });
+    assert_eq!(stored.state, BookingState::Locked);
+    assert_eq!(stored.dispute_opener, Some(f.client.clone()));
+    assert_eq!(stored.disputed_at, Some(NOW));
+    assert_eq!(f.token_client().balance(&f.contract_id), f.amount);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
 // `require_auth` runs before the already-initialized check, so an unauthorized
 // second call fails on auth and never reveals that an admin exists.
 #[test]
@@ -307,6 +646,33 @@ fn initialize_requires_the_admins_own_authorization() {
 
 // Matrix row: admin read after initialize.
 #[test]
+fn extend_booking_ttl_is_permissionless_and_bumps_the_entry() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    f.env.set_auths(&[]);
+
+    f.client_contract.extend_booking_ttl(&f.booking_id);
+
+    let ttl = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&storage::DataKey::Booking(f.booking_id.clone()))
+    });
+    assert!(ttl >= BUMP_THRESHOLD_LEDGERS);
+}
+
+#[test]
+fn extend_booking_ttl_reports_booking_not_found_for_an_unknown_id() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
+    assert_eq!(
+        f.client_contract.try_extend_booking_ttl(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
+}
+
+#[test]
 fn get_admin_returns_the_stored_admin() {
     let (env, _contract_id, client) = setup();
     env.mock_all_auths();
@@ -315,6 +681,29 @@ fn get_admin_returns_the_stored_admin() {
     client.initialize(&admin);
 
     assert_eq!(client.try_get_admin(), Ok(Ok(admin)));
+}
+
+#[test]
+fn get_booking_returns_the_stored_record_without_authorization() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    let stored = f.client_contract.get_booking(&f.booking_id);
+    assert_eq!(stored.professional, f.professional);
+    assert_eq!(stored.client, f.client);
+    assert_eq!(stored.token, f.token);
+    assert_eq!(stored.amount, f.amount);
+    assert_eq!(stored.cancel_deadline, f.cancel_deadline);
+    assert_eq!(stored.state, BookingState::Locked);
+}
+
+#[test]
+fn get_booking_reports_booking_not_found_for_an_unknown_id() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
+    assert_eq!(
+        f.client_contract.try_get_booking(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
 }
 
 // Matrix row: admin read before initialize.
@@ -336,7 +725,11 @@ fn booking_round_trips_through_the_storage_helper() {
         token: Address::generate(&env),
         amount: 250_000_000_i128,
         cancel_deadline: 1_767_225_600_u64,
+        appointment_at: 0,
+        reschedule_count: 0,
         state: BookingState::Locked,
+        dispute_opener: None,
+        disputed_at: None,
     };
 
     env.as_contract(&contract_id, || {
@@ -384,7 +777,11 @@ fn writes_extend_the_persistent_ttl_to_the_bump_window() {
         token: Address::generate(&env),
         amount: 1_i128,
         cancel_deadline: 1_767_225_600_u64,
+        appointment_at: 0,
+        reschedule_count: 0,
         state: BookingState::Locked,
+        dispute_opener: None,
+        disputed_at: None,
     };
 
     env.as_contract(&contract_id, || {
@@ -407,6 +804,7 @@ fn booking_state_discriminants_are_stable() {
     assert_eq!(BookingState::Locked as u32, 0);
     assert_eq!(BookingState::Released as u32, 1);
     assert_eq!(BookingState::Refunded as u32, 2);
+    assert_eq!(BookingState::Disputed as u32, 3);
 }
 
 // Error discriminants are part of the off-chain contract: they must not shift.
@@ -421,9 +819,19 @@ fn error_discriminants_are_stable() {
     assert_eq!(Error::InvalidDeadline as u32, 7);
     assert_eq!(Error::InvalidParties as u32, 8);
     assert_eq!(Error::TooEarly as u32, 9);
+    assert_eq!(Error::BatchTooLarge as u32, 103);
+    assert_eq!(Error::InvalidDisputeOpener as u32, 16);
+    assert_eq!(Error::InvalidResolutionAmounts as u32, 17);
+    assert_eq!(Error::DeadlinePassed as u32, 18);
+    assert_eq!(Error::RescheduleLimitReached as u32, 19);
     assert_eq!(Error::NoPendingAdmin as u32, 100);
     assert_eq!(Error::InvalidAdmin as u32, 101);
     assert_eq!(Error::Paused as u32, 102);
+}
+
+#[test]
+fn the_reschedule_cap_is_stable() {
+    assert_eq!(MAX_RESCHEDULES, 3);
 }
 
 #[test]
@@ -669,7 +1077,11 @@ fn deposit_is_locked_and_the_balances_move() {
                 token: f.token.clone(),
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
+                appointment_at: 0,
+                reschedule_count: 0,
                 state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
@@ -868,7 +1280,9 @@ fn create_booking_before_initialize_reports_not_initialized() {
     env.ledger().set_timestamp(NOW);
 
     let token_admin = Address::generate(&env);
-    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let client = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&client, &1_000_000_000);
 
@@ -1128,7 +1542,11 @@ fn deposit_is_released_and_the_professional_is_paid() {
                 token: f.token.clone(),
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
+                appointment_at: 0,
+                reschedule_count: 0,
                 state: BookingState::Released,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
@@ -1425,7 +1843,11 @@ fn assert_only_the_state_moved(f: &Fixture, state: BookingState) {
                 token: f.token.clone(),
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
+                appointment_at: 0,
+                reschedule_count: 0,
                 state,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
@@ -2082,4 +2504,424 @@ fn claiming_one_no_show_leaves_another_booking_untouched() {
             BookingState::Locked
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// Issue #215 — public getters and versioned events
+// ---------------------------------------------------------------------------
+
+fn booking_of(f: &Fixture) -> Booking {
+    Booking {
+        professional: f.professional.clone(),
+        client: f.client.clone(),
+        token: f.token.clone(),
+        amount: f.amount,
+        cancel_deadline: f.cancel_deadline,
+        appointment_at: 0,
+        reschedule_count: 0,
+        state: BookingState::Locked,
+        dispute_opener: None,
+        disputed_at: None,
+    }
+}
+
+fn booking_id_n(env: &Env, n: u8) -> BookingId {
+    BytesN::from_array(env, &[n; 16])
+}
+
+#[test]
+fn get_booking_returns_the_full_record_without_auth_or_writes() {
+    let f = locked_fixture();
+    f.env.set_auths(&[]);
+
+    let ttl_before = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()))
+    });
+
+    assert_eq!(f.client_contract.get_booking(&f.booking_id), booking_of(&f));
+
+    let ttl_after = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()))
+    });
+    assert_eq!(ttl_after, ttl_before, "a view read must not bump TTL");
+}
+
+#[test]
+fn get_booking_for_an_unknown_id_reports_booking_not_found() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = booking_id_n(&f.env, 0xaa);
+
+    assert_eq!(
+        f.client_contract.try_get_booking(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
+}
+
+#[test]
+fn get_bookings_returns_none_for_an_unknown_id_among_known_ids() {
+    let f = locked_fixture();
+    let unknown = booking_id_n(&f.env, 0xbb);
+    let ids = vec![&f.env, f.booking_id.clone(), unknown, f.booking_id.clone()];
+
+    let got = f.client_contract.get_bookings(&ids);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got.get(0).unwrap(), Some(booking_of(&f)));
+    assert_eq!(got.get(1).unwrap(), None);
+    assert_eq!(got.get(2).unwrap(), Some(booking_of(&f)));
+}
+
+#[test]
+fn get_bookings_rejects_a_batch_larger_than_the_bound() {
+    let f = Fixture::new(1_000_000_000);
+    let mut ids = Vec::new(&f.env);
+    for n in 0..=MAX_GET_BOOKINGS {
+        ids.push_back(booking_id_n(&f.env, n as u8));
+    }
+    assert_eq!(ids.len(), MAX_GET_BOOKINGS + 1);
+    assert_eq!(
+        f.client_contract.try_get_bookings(&ids),
+        Err(Ok(Error::BatchTooLarge))
+    );
+}
+
+#[test]
+fn get_bookings_accepts_a_batch_at_the_bound() {
+    let f = Fixture::new(1_000_000_000);
+    let mut ids = Vec::new(&f.env);
+    for n in 0..MAX_GET_BOOKINGS {
+        ids.push_back(booking_id_n(&f.env, n as u8));
+    }
+    let got = f.client_contract.get_bookings(&ids);
+    assert_eq!(got.len(), MAX_GET_BOOKINGS);
+}
+
+#[test]
+fn get_bookings_near_ttl_expiry_does_not_fail_the_whole_batch() {
+    let f = locked_fixture();
+    let second_id = booking_id_n(&f.env, 0x2e);
+    f.client_contract.create_booking(
+        &second_id,
+        &f.professional,
+        &f.client,
+        &f.token,
+        &f.amount,
+        &f.cancel_deadline,
+    );
+
+    let sequence = f.env.ledger().sequence();
+    f.env
+        .ledger()
+        .set_sequence_number(sequence + BUMP_LEDGERS - 1);
+
+    f.env.as_contract(&f.contract_id, || {
+        let ttl = f
+            .env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()));
+        assert_eq!(
+            ttl, 1,
+            "the fixture booking should be one ledger from expiry"
+        );
+    });
+
+    let unknown = booking_id_n(&f.env, 0xcc);
+    let ids = vec![&f.env, f.booking_id.clone(), unknown, second_id.clone()];
+    let got = f.client_contract.get_bookings(&ids);
+
+    assert_eq!(got.get(0).unwrap(), Some(booking_of(&f)));
+    assert_eq!(got.get(1).unwrap(), None);
+    assert_eq!(
+        got.get(2).unwrap().map(|booking| booking.amount),
+        Some(f.amount)
+    );
+
+    f.env.as_contract(&f.contract_id, || {
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Booking(f.booking_id.clone())),
+            1,
+            "a near-TTL read must stay read-only"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Reschedule a locked booking
+// ---------------------------------------------------------------------------
+
+/// A later slot both parties can move to: deadline three days out, appointment
+/// two days after that, both inside the TTL-derived window.
+fn later_slot(f: &Fixture) -> (u64, u64) {
+    let new_cancel_deadline = f.cancel_deadline + 3 * 86_400;
+    let new_appointment_at = new_cancel_deadline + 48 * 3_600;
+    (new_cancel_deadline, new_appointment_at)
+}
+
+fn stored_booking(f: &Fixture) -> Booking {
+    f.env.as_contract(&f.contract_id, || {
+        storage::get_booking(&f.env, &f.booking_id).unwrap()
+    })
+}
+
+#[test]
+fn both_parties_can_reschedule_a_locked_booking() {
+    let f = locked_fixture();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+    let old_cancel_deadline = f.cancel_deadline;
+
+    // Advance past the bump threshold first so a write that never bumped
+    // would still look like a full TTL if we only checked straight after lock.
+    let sequence = f.env.ledger().sequence();
+    f.env
+        .ledger()
+        .set_sequence_number(sequence + 2 * (BUMP_LEDGERS - BUMP_THRESHOLD_LEDGERS));
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Ok(Ok(()))
+    );
+
+    assert_eq!(
+        f.own_events(),
+        [f.expected_rescheduled_xdr(
+            old_cancel_deadline,
+            new_cancel_deadline,
+            0,
+            new_appointment_at,
+        )]
+    );
+
+    let stored = stored_booking(&f);
+    assert_eq!(stored.professional, f.professional);
+    assert_eq!(stored.client, f.client);
+    assert_eq!(stored.token, f.token);
+    assert_eq!(stored.amount, f.amount);
+    assert_eq!(stored.cancel_deadline, new_cancel_deadline);
+    assert_eq!(stored.appointment_at, new_appointment_at);
+    assert_eq!(stored.reschedule_count, 1);
+    assert_eq!(stored.state, BookingState::Locked);
+
+    let token = f.token_client();
+    assert_eq!(token.balance(&f.contract_id), f.amount);
+    assert_eq!(token.balance(&f.client), FUNDING - f.amount);
+    assert_eq!(token.balance(&f.professional), 0);
+
+    f.env.as_contract(&f.contract_id, || {
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Booking(f.booking_id.clone())),
+            BUMP_LEDGERS
+        );
+    });
+}
+
+#[test]
+fn reschedule_with_only_the_clients_authorization_is_rejected() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+    let args: Vec<Val> = (f.booking_id.clone(), new_cancel_deadline, new_appointment_at)
+        .into_val(&f.env);
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.client,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "reschedule",
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn reschedule_with_only_the_professionals_authorization_is_rejected() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+    let args: Vec<Val> = (f.booking_id.clone(), new_cancel_deadline, new_appointment_at)
+        .into_val(&f.env);
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.professional,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "reschedule",
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn reschedule_one_second_after_the_current_deadline_is_rejected() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+
+    f.env.ledger().set_timestamp(f.cancel_deadline + 1);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn reschedule_rejects_a_new_deadline_that_is_not_in_the_future() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (_, new_appointment_at) = later_slot(&f);
+
+    for new_cancel_deadline in [0_u64, NOW - 1, NOW] {
+        assert_eq!(
+            f.reschedule(new_cancel_deadline, new_appointment_at),
+            Err(Ok(Error::InvalidDeadline)),
+            "deadline {new_cancel_deadline}"
+        );
+        assert_nothing_changed(&f, &before);
+    }
+}
+
+#[test]
+fn reschedule_rejects_timestamps_beyond_the_ttl_window() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (new_cancel_deadline, _) = later_slot(&f);
+
+    assert_eq!(
+        f.reschedule(
+            NOW + MAX_DEADLINE_AHEAD_SECONDS + 1,
+            new_cancel_deadline + 1
+        ),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    assert_nothing_changed(&f, &before);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, NOW + MAX_DEADLINE_AHEAD_SECONDS + 1),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn reschedule_rejects_an_appointment_that_is_not_after_the_new_deadline() {
+    let f = locked_fixture();
+    let before = f.snapshot();
+    let (new_cancel_deadline, _) = later_slot(&f);
+
+    for new_appointment_at in [new_cancel_deadline, new_cancel_deadline - 1] {
+        assert_eq!(
+            f.reschedule(new_cancel_deadline, new_appointment_at),
+            Err(Ok(Error::InvalidDeadline)),
+            "appointment {new_appointment_at}"
+        );
+        assert_nothing_changed(&f, &before);
+    }
+}
+
+#[test]
+fn reschedule_is_capped_by_the_contract_constant() {
+    let f = locked_fixture();
+
+    for n in 1..=MAX_RESCHEDULES {
+        let new_cancel_deadline = f.cancel_deadline + (n as u64) * 86_400;
+        let new_appointment_at = new_cancel_deadline + 48 * 3_600;
+        assert_eq!(
+            f.reschedule(new_cancel_deadline, new_appointment_at),
+            Ok(Ok(())),
+            "reschedule {n}"
+        );
+    }
+
+    let before = f.snapshot();
+    let stored = stored_booking(&f);
+    assert_eq!(stored.reschedule_count, MAX_RESCHEDULES);
+
+    let next_deadline = stored.cancel_deadline + 86_400;
+    assert_eq!(
+        f.reschedule(next_deadline, next_deadline + 48 * 3_600),
+        Err(Ok(Error::RescheduleLimitReached))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn a_no_show_claim_follows_the_rescheduled_appointment_time() {
+    let f = locked_fixture();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Ok(Ok(()))
+    );
+
+    // Past the new cancellation deadline, but the appointment itself has not
+    // started: the professional still cannot claim a no-show.
+    f.env.ledger().set_timestamp(new_cancel_deadline + 1);
+    let before = f.snapshot();
+    assert_eq!(f.claim_no_show(), Err(Ok(Error::TooEarly)));
+    assert_nothing_changed(&f, &before);
+
+    f.env.ledger().set_timestamp(new_appointment_at);
+    assert_eq!(f.claim_no_show(), Err(Ok(Error::TooEarly)));
+    assert_nothing_changed(&f, &before);
+
+    f.env.ledger().set_timestamp(new_appointment_at + 1);
+    assert_eq!(f.claim_no_show(), Ok(Ok(())));
+    assert_eq!(f.own_events(), f.expected_forfeited_event());
+    assert_the_professional_was_paid(&f);
+}
+
+#[test]
+fn reschedule_of_a_released_booking_is_rejected() {
+    let f = locked_fixture();
+    f.release().unwrap().unwrap();
+    let before = f.snapshot();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn reschedule_of_a_refunded_booking_is_rejected() {
+    let f = locked_fixture();
+    f.cancel_by_professional().unwrap().unwrap();
+    let before = f.snapshot();
+    let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
+
+    assert_eq!(
+        f.reschedule(new_cancel_deadline, new_appointment_at),
+        Err(Ok(Error::InvalidState))
+    );
+    assert_nothing_changed(&f, &before);
 }

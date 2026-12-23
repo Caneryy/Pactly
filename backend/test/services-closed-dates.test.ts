@@ -5,6 +5,7 @@
  * still offers its slots.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -132,7 +133,7 @@ test("the closure routes scope to the caller's own shop and name a conflicting b
     await replaceFutureSlots(result.db, otherId, [TUESDAY], NOW);
 
     const app = createApp(result.db);
-    const headers = async (wallet: string) => ({ authorization: `Bearer ${await issuePactlyJwt(wallet)}` });
+    const headers = async (wallet: string) => ({ authorization: `Bearer ${await sessionJwt(wallet)}` });
 
     const closed = await app.request(`/me/provider/closed-dates/${TUESDAY_DATE}`, {
       method: "PUT",

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { desc } from "drizzle-orm";
 
+import { computeReasonHash } from "../audit/chain.js";
+import { appendAuditEntrySync } from "./auditLog.js";
 import type { Db, DbOrTx } from "./client.js";
 import { adminDecisionAudit, type AdminDecisionAction } from "./schema.js";
 
@@ -15,6 +17,8 @@ export interface NewAdminDecisionAudit {
 
 export type AdminDecisionAuditRow = typeof adminDecisionAudit.$inferSelect;
 
+/** Keeps the decision with its written reason here, and adds the matching
+ * entry to the audit chain. */
 export function insertAdminDecisionAuditSync(db: DbOrTx, values: NewAdminDecisionAudit): string {
   const id = randomUUID();
   db.insert(adminDecisionAudit)
@@ -27,6 +31,14 @@ export function insertAdminDecisionAuditSync(db: DbOrTx, values: NewAdminDecisio
       decidedAt: values.decidedAt,
     })
     .run();
+  appendAuditEntrySync(db, {
+    actorWallet: values.adminWallet,
+    role: "admin",
+    action: `admin.${values.action}`,
+    target: { type: values.action === "resolve-dispute" ? "booking" : "application", id: values.targetId },
+    detail: { decisionId: id, ...(values.reason === null ? {} : { reasonHash: computeReasonHash(id, values.reason) }) },
+    createdAt: values.decidedAt,
+  });
   return id;
 }
 

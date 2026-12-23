@@ -6,6 +6,7 @@
  * timezone/date maths is also exercised directly.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -28,7 +29,7 @@ const FAKE_USDC_DEPS = {
 };
 
 async function bearer(walletAddress: string): Promise<Record<string, string>> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 test("closing a date releases its unpaid hold but not a funded booking or next week's hold", async () => {

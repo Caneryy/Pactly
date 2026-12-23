@@ -12,7 +12,7 @@ import { getSession, signOut, type Session } from "../../wallet";
 /** `GET /me/bookings` also carries these fields for settled bookings; the
  * shared list type predates them, so widen only this page's local view. */
 type ClientBookingWithDetails = ClientBookingListItem & {
-  holdReleasedReason?: "shop-closed-date" | null;
+  holdReleasedReason?: "shop-closed-date" | "transfer-failed" | "transfer-expired" | "transfer-refunded" | null;
   review?: ProviderReview;
 };
 

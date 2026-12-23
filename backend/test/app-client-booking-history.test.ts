@@ -5,6 +5,7 @@
  * must never appear in the client's list.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -26,7 +27,7 @@ interface ListItem {
 }
 
 async function headers(wallet: string): Promise<Record<string, string>> {
-  return { authorization: `Bearer ${await issuePactlyJwt(wallet)}` };
+  return { authorization: `Bearer ${await sessionJwt(wallet)}` };
 }
 
 test("GET /me/bookings lists two shops' bookings for one client but never a third wallet's", async () => {

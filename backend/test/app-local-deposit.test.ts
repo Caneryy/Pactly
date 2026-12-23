@@ -4,6 +4,7 @@
  * `tr-mock-anchor.fly.dev`. Covers the I/O matrix's HTTP-boundary rows.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Account, Keypair, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";
@@ -16,6 +17,8 @@ import type { AnchorFetchLike } from "../src/anchor/http.js";
 import { upsertAnchorJwt } from "../src/db/anchorJwts.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { holdSlot } from "../src/services/booking.js";
+import { pollAnchorTransfersOnce } from "../src/services/anchorPoller.js";
+import { getBookingById } from "../src/db/bookings.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
 
 const NETWORK = "Test SDF Network ; September 2015";
@@ -71,6 +74,15 @@ function transactionBody(status: string) {
       status,
       more_info_url: `https://${HOME}/sep6/tx/dep-1`,
       amount_in: "97.51",
+      amount_in_asset: "iso4217:TRY",
+      ...(status === "completed"
+        ? {
+            amount_out: "2.0000000",
+            amount_fee: "0.0500000",
+            amount_out_asset: `stellar:USDC:${USDC_ISSUER}`,
+            amount_fee_asset: `stellar:USDC:${USDC_ISSUER}`,
+          }
+        : {}),
       instructions: DEPOSIT_OPEN_BODY.instructions,
     },
   };
@@ -153,7 +165,7 @@ function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike 
 }
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 
@@ -382,7 +394,64 @@ test("POST /bookings/:id/deposit/local returns needsTrustline when the wallet ha
   }
 });
 
-test("GET /bookings/:id/deposit/local maps completed to Money received and extends the hold while pending", async () => {
+test("GET /bookings/:id/deposit/local reads stored state and the runner poll updates it", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 120_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = { depositCalls: 0, simulateCalls: 0, txStatus: "pending_user_transfer_start" };
+    let nowMs = Date.now();
+    const fetchImpl = makeRouter(anchorServer, state);
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl, hasTrustline: async () => true, now: () => nowMs },
+    });
+    await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers: await authHeader(client) });
+    nowMs += 20_000;
+    await pollAnchorTransfersOnce(result.db, { fetchImpl, now: () => nowMs });
+    const pending = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
+    assert.equal(pending.status, 200);
+    const pendingBody = (await pending.json()) as { status: string; holdExpiresAt: number };
+    assert.equal(pendingBody.status, "waiting");
+    const afterPending = await getBookingById(result.db, hold.bookingId);
+    assert.ok((afterPending?.holdExpiresAt ?? 0) > Math.floor(nowMs / 1000));
+
+    state.txStatus = "pending_anchor";
+    nowMs += 20_000;
+    await pollAnchorTransfersOnce(result.db, { fetchImpl, now: () => nowMs });
+    const paying = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
+    const payingBody = (await paying.json()) as { status: string; statusLabel: string };
+    assert.equal(payingBody.status, "paying");
+    assert.equal(payingBody.statusLabel, "Paying into your wallet");
+
+    state.txStatus = "completed";
+    nowMs += 20_000;
+    await pollAnchorTransfersOnce(result.db, { fetchImpl, now: () => nowMs });
+    const done = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
+    const doneBody = (await done.json()) as {
+      status: string;
+      statusLabel: string;
+      amountIn?: string;
+      amountOut?: string;
+      amountFee?: string;
+      amountInAsset?: string;
+      amountOutAsset?: string;
+    };
+    assert.equal(doneBody.status, "received");
+    assert.equal(doneBody.statusLabel, "Money received");
+    assert.equal(doneBody.amountIn, "97.51");
+    assert.equal(doneBody.amountOut, "2.0000000");
+    assert.equal(doneBody.amountFee, "0.0500000");
+    assert.equal(doneBody.amountInAsset, "iso4217:TRY");
+    assert.equal(doneBody.amountOutAsset, `stellar:USDC:${USDC_ISSUER}`);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /bookings/:id/deposit/local makes no anchor call", async () => {
   resetCaches();
   const result = openTestDatabase();
   try {
@@ -391,36 +460,26 @@ test("GET /bookings/:id/deposit/local maps completed to Money received and exten
     await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
     const anchorServer = Keypair.random();
     const state: RouterState = { depositCalls: 0, simulateCalls: 0, txStatus: "pending_user_transfer_start" };
-    let nowMs = Date.now();
+    let calls = 0;
+    const inner = makeRouter(anchorServer, state);
+    const fetchImpl: AnchorFetchLike = async (url, init) => {
+      calls += 1;
+      return inner(url, init);
+    };
     const app = createApp(result.db, {
-      localDepositDeps: { fetchImpl: makeRouter(anchorServer, state), hasTrustline: async () => true, now: () => nowMs },
+      localDepositDeps: { fetchImpl, hasTrustline: async () => true },
     });
     await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers: await authHeader(client) });
-    nowMs += 5_000;
-    const pending = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
-    assert.equal(pending.status, 200);
-    const pendingBody = (await pending.json()) as { status: string; holdExpiresAt: number };
-    assert.equal(pendingBody.status, "waiting");
-    assert.equal(pendingBody.holdExpiresAt, Math.floor(nowMs / 1000) + 600);
-
-    state.txStatus = "pending_anchor";
-    nowMs += 5_000;
-    const paying = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
-    const payingBody = (await paying.json()) as { status: string; statusLabel: string };
-    assert.equal(payingBody.status, "paying");
-    assert.equal(payingBody.statusLabel, "Paying into your wallet");
-
-    state.txStatus = "completed";
-    const done = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
-    const doneBody = (await done.json()) as { status: string; statusLabel: string };
-    assert.equal(doneBody.status, "received");
-    assert.equal(doneBody.statusLabel, "Money received");
+    const before = calls;
+    const response = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
+    assert.equal(response.status, 200);
+    assert.equal(calls, before);
   } finally {
     closeDatabase(result);
   }
 });
 
-test("GET /bookings/:id/deposit/local returns stale: true when the anchor is unreachable", async () => {
+test("GET /bookings/:id/deposit/local returns the last stored status when the anchor is unreachable", async () => {
   resetCaches();
   const result = openTestDatabase();
   try {
@@ -434,10 +493,13 @@ test("GET /bookings/:id/deposit/local returns stale: true when the anchor is unr
     });
     await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers: await authHeader(client) });
     state.txFail = true;
+    await pollAnchorTransfersOnce(result.db, {
+      fetchImpl: makeRouter(anchorServer, state),
+      now: () => Date.now() + 20_000,
+    });
     const response = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { stale: boolean; status: string };
-    assert.equal(body.stale, true);
+    const body = (await response.json()) as { status: string };
     assert.equal(body.status, "waiting");
   } finally {
     closeDatabase(result);

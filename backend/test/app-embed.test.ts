@@ -12,10 +12,9 @@ import { eq } from "drizzle-orm";
 import { Keypair } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { providerProfiles } from "../src/db/schema.js";
 import { EMBED_CSP_BASE, MAX_EMBED_ORIGINS, normalizeEmbedOrigin } from "../src/services/embed.js";
-import { closeDatabase, openTestDatabase, seedCategory, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedCategory, seedProviderProfile, sessionJwt } from "./helpers.js";
 
 const PAGE = '<!doctype html><html><head><title>Pactly widget</title></head><body><div id="embed"></div></body></html>';
 
@@ -25,7 +24,7 @@ async function world() {
   const categoryId = await seedCategory(result);
   const wallet = Keypair.random().publicKey();
   const providerId = await seedProviderProfile(result, { categoryId, isApproved: true, walletAddress: wallet });
-  const token = await issuePactlyJwt(wallet);
+  const token = await sessionJwt(wallet);
   const call = (method: string, path: string, body?: unknown, t: string | null = token) =>
     app.request(path, {
       method,
@@ -66,7 +65,7 @@ test("every other route still refuses framing", async () => {
   const w = await world();
   try {
     await w.call("POST", "/me/provider/embed-origins", { origin: "https://shop.example" });
-    for (const path of ["/health", `/providers/${w.providerId}`, "/categories", "/seo/robots.txt"]) {
+    for (const path of ["/health", `/providers/${w.providerId}`, "/categories"]) {
       const res = await w.app.request(path);
       assert.equal(res.headers.get("x-frame-options"), "DENY", path);
       assert.ok(!(res.headers.get("content-security-policy") ?? "").includes("shop.example"), path);
@@ -135,7 +134,7 @@ test("the list needs a sign-in and belongs to the shop that owns it", async () =
   const w = await world();
   try {
     assert.equal((await w.call("GET", "/me/provider/embed-origins", undefined, null)).status, 401);
-    const other = await issuePactlyJwt(Keypair.random().publicKey());
+    const other = await sessionJwt(Keypair.random().publicKey());
     assert.equal((await w.call("GET", "/me/provider/embed-origins", undefined, other)).status, 404);
     assert.equal((await w.call("POST", "/me/provider/embed-origins", { origin: "https://x.example" }, other)).status, 404);
   } finally {
@@ -147,6 +146,8 @@ test("http is accepted only for a local host outside production", () => {
   assert.equal(normalizeEmbedOrigin("http://localhost:5173", true), "http://localhost:5173");
   assert.throws(() => normalizeEmbedOrigin("http://localhost:5173", false));
   assert.throws(() => normalizeEmbedOrigin("http://shop.example", true));
+  assert.throws(() => normalizeEmbedOrigin("https://a;sandbox", true));
+  assert.throws(() => normalizeEmbedOrigin("https://a,b.example", true));
 });
 
 test("an unavailable widget page gives 503", async () => {

@@ -10,7 +10,7 @@
  */
 import "./testConfigEnv.js";
 import { randomBytes } from "node:crypto";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import {
@@ -28,8 +28,15 @@ import {
   type SingleReleaseStartDisputePayload,
 } from "@trustless-work/escrow-js";
 
-import { approve, complete, deploy, fund, release, resolveDispute, startDispute, submit, type EscrowCallDeps } from "../src/escrow/trustless-work/client.js";
-import { EscrowApiError, EscrowConfigError, EscrowRequestError } from "../src/escrow/trustless-work/errors.js";
+import { approve, callTrustlessWork, complete, deploy, fund, release, resolveDispute, startDispute, submit, type EscrowCallDeps } from "../src/escrow/trustless-work/client.js";
+import { EscrowApiError, EscrowCircuitOpenError, EscrowConfigError, EscrowRequestError } from "../src/escrow/trustless-work/errors.js";
+import {
+  configureTrustlessWorkCircuit,
+  isTrustlessWorkCircuitBlocking,
+  resetTrustlessWorkCircuit,
+} from "../src/escrow/trustless-work/circuit.js";
+import { loadCircuitRecord } from "../src/db/trustlessWorkCircuit.js";
+import { closeDatabase, openTestDatabase } from "./helpers.js";
 import type {
   ApproveEscrowInput,
   CompleteEscrowInput,
@@ -79,6 +86,10 @@ function unreachableStages(): Pick<
     },
   };
 }
+
+beforeEach(() => {
+  resetTrustlessWorkCircuit();
+});
 
 function baseDeployInput(overrides: Partial<DeployEscrowInput> = {}): DeployEscrowInput {
   return {
@@ -431,4 +442,169 @@ test("submit translates a Trustless Work API refusal the same way every other mu
     assert.equal(error.code, "INVALID_TRANSACTION");
     return true;
   });
+});
+
+test("a Trustless Work call that exceeds the timeout becomes a typed EscrowRequestError", async () => {
+  configureTrustlessWorkCircuit({ timeoutMs: 20, retryDelayMs: 0, failureThreshold: 5 });
+  await assert.rejects(
+    () => callTrustlessWork(() => new Promise(() => undefined), { timeoutMs: 20 }),
+    (error: unknown) => {
+      assert.ok(error instanceof EscrowRequestError);
+      assert.match(error.message, /timed out/);
+      return true;
+    },
+  );
+});
+
+test("an idempotent read is retried and can succeed on a later attempt", async () => {
+  configureTrustlessWorkCircuit({ timeoutMs: 200, readRetries: 2, retryDelayMs: 0, failureThreshold: 5 });
+  let attempts = 0;
+  const result = await callTrustlessWork(
+    async () => {
+      attempts += 1;
+      if (attempts < 3) throw new TrustlessWorkNetworkError("fetch failed", 0, undefined);
+      return "ok";
+    },
+    { idempotentRead: true, readRetries: 2, retryDelayMs: 0 },
+  );
+  assert.equal(result, "ok");
+  assert.equal(attempts, 3);
+});
+
+test("submit is never retried automatically", async () => {
+  configureTrustlessWorkCircuit({ timeoutMs: 200, readRetries: 2, retryDelayMs: 0, failureThreshold: 5 });
+  let attempts = 0;
+  const deps: Partial<EscrowCallDeps> = {
+    ...unreachableStages(),
+    sendTransaction: async () => {
+      attempts += 1;
+      throw new TrustlessWorkNetworkError("fetch failed", 0, undefined);
+    },
+  };
+  await assert.rejects(() => submit("signed-xdr", deps), EscrowRequestError);
+  assert.equal(attempts, 1);
+});
+
+test("a 401 is not retried and does not open the breaker the way a timeout does", async () => {
+  configureTrustlessWorkCircuit({ timeoutMs: 200, readRetries: 2, retryDelayMs: 0, failureThreshold: 2, openMs: 1_000 });
+  const problem: ApiProblemDetails = {
+    type: "https://trustlesswork.dev/errors/unauthorized",
+    title: "Unauthorized",
+    status: 401,
+    code: "UNAUTHORIZED" as ApiProblemDetails["code"],
+    detail: "bad api key",
+  };
+  let attempts = 0;
+  await assert.rejects(
+    () =>
+      callTrustlessWork(
+        async () => {
+          attempts += 1;
+          throw new TrustlessWorkApiError(problem);
+        },
+        { idempotentRead: true, readRetries: 2, retryDelayMs: 0 },
+      ),
+    EscrowApiError,
+  );
+  assert.equal(attempts, 1);
+  assert.equal(await isTrustlessWorkCircuitBlocking(), false);
+
+  configureTrustlessWorkCircuit({ timeoutMs: 15, retryDelayMs: 0, failureThreshold: 2, openMs: 1_000 });
+  await assert.rejects(() => callTrustlessWork(() => new Promise(() => undefined), { timeoutMs: 15 }), EscrowRequestError);
+  await assert.rejects(() => callTrustlessWork(() => new Promise(() => undefined), { timeoutMs: 15 }), EscrowRequestError);
+  assert.equal(await isTrustlessWorkCircuitBlocking(), true);
+});
+
+test("the breaker opens, fails fast, probes once while half-open, and closes after recovery", async () => {
+  let now = 1_000;
+  const logs: string[] = [];
+  configureTrustlessWorkCircuit({
+    clock: { now: () => now },
+    timeoutMs: 200,
+    retryDelayMs: 0,
+    failureThreshold: 2,
+    openMs: 50,
+    log: (message) => logs.push(message),
+  });
+
+  await assert.rejects(() => callTrustlessWork(async () => {
+    throw new TrustlessWorkNetworkError("down", 0, undefined);
+  }), EscrowRequestError);
+  await assert.rejects(() => callTrustlessWork(async () => {
+    throw new TrustlessWorkNetworkError("down", 0, undefined);
+  }), EscrowRequestError);
+  assert.equal(await isTrustlessWorkCircuitBlocking(), true);
+
+  await assert.rejects(() => callTrustlessWork(async () => "should-not-run"), EscrowCircuitOpenError);
+
+  now = 1_060;
+  let probeCalls = 0;
+  const recovered = await callTrustlessWork(async () => {
+    probeCalls += 1;
+    return "recovered";
+  });
+  assert.equal(recovered, "recovered");
+  assert.equal(probeCalls, 1);
+  assert.equal(await isTrustlessWorkCircuitBlocking(), false);
+  assert.ok(logs.some((message) => message.includes("closed -> open")));
+  assert.ok(logs.some((message) => message.includes("open -> half-open")));
+  assert.ok(logs.some((message) => message.includes("half-open -> closed")));
+});
+
+test("while half-open, concurrent callers admit only one probe", async () => {
+  let now = 5_000;
+  configureTrustlessWorkCircuit({
+    clock: { now: () => now },
+    timeoutMs: 500,
+    retryDelayMs: 0,
+    failureThreshold: 1,
+    openMs: 10,
+  });
+  await assert.rejects(() => callTrustlessWork(async () => {
+    throw new TrustlessWorkNetworkError("down", 0, undefined);
+  }), EscrowRequestError);
+  now = 5_020;
+
+  let releaseProbe: (() => void) | undefined;
+  const probeStarted = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  const first = callTrustlessWork(async () => {
+    releaseProbe?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    return "probe";
+  });
+  await probeStarted;
+  await assert.rejects(() => callTrustlessWork(async () => "second"), EscrowCircuitOpenError);
+  assert.equal(await first, "probe");
+});
+
+test("breaker state is stored in the database and a missing or corrupt row is treated as closed", async () => {
+  const result = openTestDatabase();
+  try {
+    configureTrustlessWorkCircuit({
+      db: result.db,
+      timeoutMs: 200,
+      retryDelayMs: 0,
+      failureThreshold: 1,
+      openMs: 10_000,
+    });
+    const missing = await loadCircuitRecord(result.db);
+    assert.equal(missing.state, "closed");
+
+    result.sqlite.exec(
+      `INSERT INTO trustless_work_circuit (id, state, consecutive_failures, opened_at_ms, probe_in_flight, last_reconcile_at_ms)
+       VALUES ('trustless-work', 'not-a-state', -3, NULL, 7, NULL)`,
+    );
+    const repaired = await loadCircuitRecord(result.db);
+    assert.equal(repaired.state, "closed");
+
+    await assert.rejects(() => callTrustlessWork(async () => {
+      throw new TrustlessWorkNetworkError("down", 0, undefined);
+    }), EscrowRequestError);
+    const stored = await loadCircuitRecord(result.db);
+    assert.equal(stored.state, "open");
+  } finally {
+    closeDatabase(result);
+  }
 });
