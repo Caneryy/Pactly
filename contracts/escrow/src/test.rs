@@ -694,6 +694,29 @@ fn get_admin_returns_the_stored_admin() {
     assert_eq!(client.try_get_admin(), Ok(Ok(admin)));
 }
 
+#[test]
+fn get_booking_returns_the_stored_record_without_authorization() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    let stored = f.client_contract.get_booking(&f.booking_id);
+    assert_eq!(stored.professional, f.professional);
+    assert_eq!(stored.client, f.client);
+    assert_eq!(stored.token, f.token);
+    assert_eq!(stored.amount, f.amount);
+    assert_eq!(stored.cancel_deadline, f.cancel_deadline);
+    assert_eq!(stored.state, BookingState::Locked);
+}
+
+#[test]
+fn get_booking_reports_booking_not_found_for_an_unknown_id() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
+    assert_eq!(
+        f.client_contract.try_get_booking(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
+}
+
 // Matrix row: admin read before initialize.
 #[test]
 fn get_admin_before_initialize_reports_not_initialized() {

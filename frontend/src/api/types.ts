@@ -273,7 +273,7 @@ export interface BookingView {
   holdExpiresAt: number | null;
   /** `"shop-closed-date"` only when the shop closed this date and released
    * this unpaid hold early -- no deposit was taken. */
-  holdReleasedReason: "shop-closed-date" | null;
+  holdReleasedReason: "shop-closed-date" | "transfer-failed" | "transfer-expired" | "transfer-refunded" | null;
   contractId: string | null;
   /** Issue #5: `true` once the deploy behind `contractId` is confirmed on
    * chain -- the booking then has a real escrow that simply has no deposit
@@ -427,7 +427,7 @@ export interface ProviderBookingsResponse {
 // Issue #31: the in-app event list (lock, release, dispute, resolve).
 // ---------------------------------------------------------------------------
 
-export type EscrowEventType = "lock" | "release" | "dispute" | "resolve";
+export type EscrowEventType = "lock" | "release" | "dispute" | "resolve" | "deposit-received";
 
 export interface EscrowEvent {
   id: string;

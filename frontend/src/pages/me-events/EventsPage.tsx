@@ -16,6 +16,7 @@ const EVENT_LABEL: Record<EscrowEvent["type"], string> = {
   release: "Deposit released",
   dispute: "Dispute opened",
   resolve: "Dispute resolved",
+  "deposit-received": "Deposit received",
 };
 
 

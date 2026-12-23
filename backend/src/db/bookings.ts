@@ -395,6 +395,12 @@ export async function getBookingById(db: Db, id: string): Promise<BookingRow | u
   return rows[0];
 }
 
+/** Every booking id, oldest first -- the re-index snapshot pass walks this list. */
+export async function listBookingIds(db: Db): Promise<string[]> {
+  const rows = await db.select({ id: bookings.id }).from(bookings).orderBy(asc(bookings.id));
+  return rows.map((row) => row.id);
+}
+
 /** Story 3.6: every booking named in `ids`, in one query -- the admin
  * disputes list's own N+1 avoidance (same discipline as
  * `getEscrowLifecycleForBookings`). Empty input short-circuits to an empty
