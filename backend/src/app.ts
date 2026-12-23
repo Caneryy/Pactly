@@ -251,6 +251,7 @@ import {
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
+import { SeoCache, renderProviderPage, renderRobots, renderSitemap } from "./services/seo.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -429,6 +430,11 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  /** Issue #361: link previews. `publicOrigin` is the canonical site origin
+   * (defaults to the first `PACTLY_RP_ORIGIN`); `loadIndexHtml` returns the
+   * built `index.html` the tags are inserted into (defaults to fetching it
+   * from that origin). */
+  seo?: { publicOrigin?: string; loadIndexHtml?: () => Promise<string> };
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -449,6 +455,35 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+
+  // Issue #361: link previews, robots and the sitemap. Reached through the
+  // rewrites in `vercel.json`; never changes state.
+  const seoCache = new SeoCache();
+  const seoOrigin = (options.seo?.publicOrigin ?? config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+  let indexHtmlCache: { html: string; expires: number } | undefined;
+  const loadIndexHtml = async (): Promise<string> => {
+    if (options.seo?.loadIndexHtml) return options.seo.loadIndexHtml();
+    if (indexHtmlCache && indexHtmlCache.expires > Date.now()) return indexHtmlCache.html;
+    const response = await fetch(`${seoOrigin}/index.html`);
+    if (!response.ok) throw new Error(`index.html unavailable (${response.status})`);
+    const html = await response.text();
+    indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  const sendSeo = (c: Context<{ Variables: Variables }>, result: { status: number; headers: Record<string, string>; body: string }) => {
+    for (const [name, value] of Object.entries(result.headers)) c.header(name, value);
+    return c.body(result.body, result.status as 200);
+  };
+  app.get("/seo/provider/:id", async (c) => {
+    try {
+      return sendSeo(c, await renderProviderPage(db, c.req.param("id"), seoOrigin, await loadIndexHtml(), seoCache));
+    } catch {
+      // Never break the page for the sake of a preview: serve it untagged.
+      return c.text("Preview unavailable", 503);
+    }
+  });
+  app.get("/seo/sitemap.xml", async (c) => sendSeo(c, await renderSitemap(db, seoOrigin, seoCache)));
+  app.get("/seo/robots.txt", (c) => sendSeo(c, renderRobots(seoOrigin)));
 
   // Security headers middleware -- sets three API headers (AC1) and ensures
   // no wildcard CORS origin (AC3). Runs before every route.
