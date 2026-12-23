@@ -840,6 +840,15 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!hasColumn(sqlite, "bookings", "escrow_live_until")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_live_until INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_extend_tx_hash")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_extend_tx_hash TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_entry_archived")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_entry_archived INTEGER NOT NULL DEFAULT 0`);
+  }
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_needs_reauth")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_needs_reauth INTEGER NOT NULL DEFAULT 0`);
   }

@@ -62,12 +62,13 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "notifications"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "notifications"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
 export const ANCHOR_POLL_INTERVAL_MS = 15_000;
+export const TTL_KEEPER_INTERVAL_MS = 60_000;
 /** Issue #278: how often due notifications are delivered. */
 export const NOTIFICATION_INTERVAL_MS = 10_000;
 
@@ -89,6 +90,11 @@ export interface JobRegistryDeps {
   anchorPollIntervalMs?: number;
   anchorFetch?: AnchorFetchLike;
   now?: () => number;
+  ttlKeeperIntervalMs?: number;
+  /** Issue #219: whether the booking TTL keeper has what it needs. */
+  ttlKeeperEnabled?: () => boolean;
+  /** One keeper pass (`chain/ttl-keeper.ts`). */
+  runTtlKeeper?: () => Promise<void>;
   /** When set, reconcile only this booking instead of every open booking. */
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
@@ -177,6 +183,22 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   });
 
 
+  let warnedTtlKeeperSkipped = false;
+  // Several ledger reads and transactions per pass: give it a few minutes.
+  const ttlKeeper = definition("ttl-keeper", deps.ttlKeeperIntervalMs ?? TTL_KEEPER_INTERVAL_MS, 5 * 60_000, async (context) => {
+    if (!deps.runTtlKeeper || !deps.ttlKeeperEnabled?.()) {
+      if (!warnedTtlKeeperSkipped) {
+        log("[runner] ttl-keeper tick skipped: native adapter is not selected or operations account is not configured");
+        warnedTtlKeeperSkipped = true;
+      }
+      return;
+    }
+    warnedTtlKeeperSkipped = false;
+    context.assertLease();
+    await deps.runTtlKeeper();
+  });
+
+
   // Issue #278: one instance at a time holds this lease, so a due
   // notification is never claimed by two runners at once.
   const notificationsJob = definition(
@@ -189,5 +211,5 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     },
   );
 
-  return [reconciler, holdExpiry, anchorPoll, notificationsJob];
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, notificationsJob];
 }

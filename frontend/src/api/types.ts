@@ -297,6 +297,9 @@ export interface BookingView {
   /** UTC epoch seconds when the chain state was last reconciled successfully,
    * or `null` if it has never been checked successfully. */
   lastReconciledAt: number | null;
+  /** True when the contract entry is archived: the deposit is safe, but the
+   * entry is temporarily unreadable. */
+  entryArchived?: boolean;
   provider: BookingProviderSummary;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the

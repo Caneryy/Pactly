@@ -320,6 +320,12 @@ export const bookings = sqliteTable("bookings", {
    /** UTC epoch seconds of the most recent user-requested reconcile attempt,
     * used to enforce the per-booking refresh interval across app instances. */
    escrowReconcileAttemptedAt: integer("escrow_reconcile_attempted_at"),
+  /** Last live-until ledger observed for this booking's persistent entry. */
+  escrowLiveUntil: integer("escrow_live_until"),
+  /** Hash of the last successful TTL-extension transaction for this booking. */
+  escrowExtendTxHash: text("escrow_extend_tx_hash"),
+  /** `true` when the last ledger-entry read found the booking entry archived. */
+  escrowEntryArchived: integer("escrow_entry_archived", { mode: "boolean" }).notNull().default(false),
   /**
    * Issue #7: the SEP-38 quote id that was used to generate the local-currency
    * deposit amount. Persisted at lock time so the booking retains its reference
