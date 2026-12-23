@@ -2487,6 +2487,9 @@ export interface BookingView {
   /** UTC epoch seconds of the booking's last successful chain reconcile,
    * or `null` when no successful chain read has completed yet. */
   lastReconciledAt: number | null;
+  /** `true` when the booking's contract entry is archived: the deposit is
+   * still held, but the entry is temporarily unreadable until it is restored. */
+  entryArchived: boolean;
   /** True when Trustless Work is unavailable and this view is the last
    * database snapshot rather than a fresh chain read. */
   stale: boolean;
@@ -2681,6 +2684,7 @@ export async function getBookingView(
     cancelDeadline: booking.cancelDeadline,
     serverTime: now,
     lastReconciledAt: booking.escrowReconciledAt,
+    entryArchived: booking.escrowEntryArchived,
     stale: await isTrustlessWorkUnavailable(),
     provider: profile
       ? { id: profile.id, displayName: profile.displayName, title: profile.title }

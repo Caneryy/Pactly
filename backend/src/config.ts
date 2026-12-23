@@ -203,6 +203,18 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** `native` selects the Pactly contract adapter. Anything else leaves the
+   * TTL keeper idle, which is the current Trustless Work deployment. */
+  escrowProvider: string;
+  /** Secret of the operations account that pays TTL extensions. Empty
+   * disables the keeper. Never a user's key. */
+  escrowOpsSecret: string;
+  /** Extend an entry once its live-until is within this many ledgers. */
+  ttlMarginLedgers: number;
+  /** Ledger-entry reads per keeper batch. */
+  ttlBatchSize: number;
+  /** Maximum bookings one keeper tick will touch. */
+  ttlTickCeiling: number;
   /** Per-call Trustless Work timeout. */
   trustlessWorkTimeoutMs: number;
   /** Extra attempts after the first for an idempotent Trustless Work read. */
@@ -262,6 +274,11 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
+    escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
+    ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
+    ttlBatchSize: optionalPositiveInt("ESCROW_TTL_BATCH_SIZE", 50),
+    ttlTickCeiling: optionalPositiveInt("ESCROW_TTL_TICK_CEILING", 400),
     trustlessWorkTimeoutMs: optionalPositiveInt("TRUSTLESS_WORK_TIMEOUT_MS", 10_000),
     trustlessWorkReadRetries: optionalPositiveInt("TRUSTLESS_WORK_READ_RETRIES", 2),
     trustlessWorkBreakerThreshold: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_THRESHOLD", 5),

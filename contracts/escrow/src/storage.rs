@@ -154,3 +154,24 @@ fn bump(env: &Env, key: &DataKey) {
         .persistent()
         .extend_ttl(key, BUMP_THRESHOLD_LEDGERS, BUMP_LEDGERS);
 }
+
+/// Permissionless TTL extension for one booking. Reads stay read-only;
+/// this is the write the backend keeper calls when an open booking is
+/// inside the expiry margin.
+pub fn extend_booking_ttl(env: &Env, booking_id: &BookingId) -> Result<(), Error> {
+    let key = DataKey::Booking(booking_id.clone());
+    if !env.storage().persistent().has(&key) {
+        return Err(Error::BookingNotFound);
+    }
+    bump(env, &key);
+    extend_instance(env);
+    Ok(())
+}
+
+/// Keep the contract instance itself from being archived. Instance TTL is
+/// independent of any one booking entry.
+pub fn extend_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(BUMP_THRESHOLD_LEDGERS, BUMP_LEDGERS);
+}

@@ -642,6 +642,22 @@ impl EscrowContract {
 
         Ok(())
     }
+
+    /// Extend one booking's persistent TTL and the contract instance TTL.
+    ///
+    /// Permissionless: anyone may pay the fee. Returns
+    /// [`Error::BookingNotFound`] when the contract has never stored
+    /// `booking_id`. Terminal bookings may still be extended; the backend
+    /// keeper simply stops calling this once a booking is released or
+    /// refunded.
+    pub fn extend_booking_ttl(env: Env, booking_id: BookingId) -> Result<(), Error> {
+        storage::extend_booking_ttl(&env, &booking_id)
+    }
+
+    /// Extend the contract instance TTL without touching a booking entry.
+    pub fn extend_instance_ttl(env: Env) {
+        storage::extend_instance(&env);
+    }
 }
 
 /// Whether `timestamp` is strictly in the future and inside the TTL-derived

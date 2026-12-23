@@ -1071,6 +1071,36 @@ export function claimEscrowReconcileSync(db: DbOrTx, bookingId: string, now: num
   return result.changes > 0;
 }
 
+/** Open native bookings whose contract entry the TTL keeper must keep alive:
+ * locked and disputed deposits. Terminal bookings are left to expire.
+ * Closest to expiry first (never observed before anything else), so a tick
+ * that hits its ceiling still reaches the entries that need it most. */
+export async function listOpenNativeBookings(db: Db, limit: number): Promise<BookingRow[]> {
+  return db
+    .select()
+    .from(bookings)
+    .where(inArray(bookings.escrowState, ["locked", "disputed"]))
+    .orderBy(sql`${bookings.escrowLiveUntil} IS NOT NULL`, asc(bookings.escrowLiveUntil), asc(bookings.id))
+    .limit(limit);
+}
+
+/** Records the last ledger-entry observation and, when an extension landed,
+ * its transaction hash. */
+export function recordTtlObservationSync(
+  db: DbOrTx,
+  bookingId: string,
+  values: { liveUntil: number | null; archived: boolean; extendTxHash?: string },
+): void {
+  db.update(bookings)
+    .set({
+      escrowLiveUntil: values.liveUntil,
+      escrowEntryArchived: values.archived,
+      ...(values.extendTxHash !== undefined ? { escrowExtendTxHash: values.extendTxHash } : {}),
+    })
+    .where(eq(bookings.id, bookingId))
+    .run();
+}
+
 /** Marks the time a booking's chain read and reconciliation completed. */
 export function recordEscrowReconciledAtSync(db: DbOrTx, bookingId: string, contractId: string, now: number): void {
   db.run(sql`

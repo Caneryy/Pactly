@@ -684,6 +684,33 @@ fn initialize_requires_the_admins_own_authorization() {
 
 // Matrix row: admin read after initialize.
 #[test]
+fn extend_booking_ttl_is_permissionless_and_bumps_the_entry() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    f.env.set_auths(&[]);
+
+    f.client_contract.extend_booking_ttl(&f.booking_id);
+
+    let ttl = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&storage::DataKey::Booking(f.booking_id.clone()))
+    });
+    assert!(ttl >= BUMP_THRESHOLD_LEDGERS);
+}
+
+#[test]
+fn extend_booking_ttl_reports_booking_not_found_for_an_unknown_id() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
+    assert_eq!(
+        f.client_contract.try_extend_booking_ttl(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
+}
+
+#[test]
 fn get_admin_returns_the_stored_admin() {
     let (env, _contract_id, client) = setup();
     env.mock_all_auths();

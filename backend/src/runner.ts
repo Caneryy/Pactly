@@ -26,7 +26,7 @@ import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
 import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
-export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
+export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS, TTL_KEEPER_INTERVAL_MS } from "./jobs/registry.js";
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -39,6 +39,28 @@ function defaultLog(message: string): void {
  * `reconciler.ts` already enforce at the call level. */
 function defaultTrustlessWorkConfigComplete(): boolean {
   return Boolean(config.trustlessWorkApiUrl && config.trustlessWorkApiKey && config.trustlessWorkPlatformAddress);
+}
+
+/** Issue #219: the keeper only runs against the native contract, with an
+ * operations account to pay the fees. */
+function defaultTtlKeeperEnabled(): boolean {
+  return config.escrowProvider === "native" && Boolean(config.escrowOpsSecret && config.escrowContractId);
+}
+
+async function runLiveTtlKeeper(db: Db, log: (message: string) => void): Promise<void> {
+  const { runTtlKeeperOnce } = await import("./chain/ttl-keeper.js");
+  const live = await import("./chain/ttl-keeper-live.js");
+  await runTtlKeeperOnce({
+    db,
+    readEntries: live.liveReadEntries(config.escrowContractId),
+    restoreEntry: live.liveRestoreEntry(config.escrowContractId),
+    extendBooking: live.liveExtendBooking(config.escrowContractId),
+    extendInstance: live.liveExtendInstance(config.escrowContractId),
+    marginLedgers: config.ttlMarginLedgers,
+    batchSize: config.ttlBatchSize,
+    ceiling: config.ttlTickCeiling,
+    log,
+  });
 }
 
 export interface StartRunnerOptions {
@@ -58,6 +80,11 @@ export interface StartRunnerOptions {
   reconcilerPlatformAddress?: string;
   anchorPollIntervalMs?: number;
   anchorFetch?: AnchorFetchLike;
+  ttlKeeperIntervalMs?: number;
+  /** Overrides the skip check. Defaults to native provider + ops secret + contract id. */
+  ttlKeeperEnabled?: () => boolean;
+  /** Replaces the keeper pass itself (tests only). */
+  runTtlKeeper?: () => Promise<void>;
   /** When set, reconcile only this booking instead of every open booking. */
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
@@ -176,6 +203,9 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.anchorPollIntervalMs !== undefined ? { anchorPollIntervalMs: options.anchorPollIntervalMs } : {}),
       ...(options.anchorFetch !== undefined ? { anchorFetch: options.anchorFetch } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.ttlKeeperIntervalMs !== undefined ? { ttlKeeperIntervalMs: options.ttlKeeperIntervalMs } : {}),
+      ttlKeeperEnabled: options.ttlKeeperEnabled ?? defaultTtlKeeperEnabled,
+      runTtlKeeper: options.runTtlKeeper ?? (() => runLiveTtlKeeper(db, log)),
       ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
       ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
     })
