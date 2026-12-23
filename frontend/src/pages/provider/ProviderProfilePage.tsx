@@ -7,6 +7,7 @@ import {
   submitShopReport,
   unsaveShop,
   useIsShopSaved,
+  useOwnProviderProfile,
   usePublicProviderProfile,
   useVerifiedSessionBookings,
 } from "../../api/hooks";
@@ -28,12 +29,12 @@ export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [session] = useState<Session | undefined>(() => getSession());
-  const profileQuery = usePublicProviderProfile(id);
-  const profile = profileQuery.data;
-  const isLoading = profileQuery.isLoading;
-  const error = profileQuery.error;
+  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
+  // The list behind the verified-session count is the shop owner's alone.
+  const { data: ownProfile } = useOwnProviderProfile(session);
+  const isOwner = ownProfile !== undefined && ownProfile.id === id;
+  const verifiedSessionsQuery = useVerifiedSessionBookings(isOwner ? session : undefined);
   const [showVerifiedSessions, setShowVerifiedSessions] = useState(false);
-  const verifiedSessionsQuery = useVerifiedSessionBookings(session);
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
@@ -220,6 +221,17 @@ export function ProviderProfilePage() {
         providerCancellationCount={profile.providerCancellationCount}
         photoSrc={providerPhotoSrc(profile.id)}
       />
+
+      {isOwner && (
+        <button
+          type="button"
+          className="button-ghost"
+          style={{ marginTop: "var(--space-4)" }}
+          onClick={() => setShowVerifiedSessions(true)}
+        >
+          See verified sessions
+        </button>
+      )}
 
       {profile.bookingsPaused && (
         <div className="banner banner--notice" style={{ marginTop: "var(--space-4)" }}>

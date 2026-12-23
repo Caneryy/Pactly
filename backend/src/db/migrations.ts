@@ -11,7 +11,36 @@
  */
 import type { Database } from "better-sqlite3";
 
+import { computeAuditHash, computeReasonHash, GENESIS_HASH, type HashedAuditFields } from "../audit/chain.js";
+
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS idempotency_responses (
+    wallet_address TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    status INTEGER,
+    response_body TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sponsor_submissions (
+    id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    reserved_fee INTEGER NOT NULL,
+    charged_fee INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending'
+  )`,
+  `CREATE TABLE IF NOT EXISTS wallet_login_failures (
+    bucket TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    blocked_until INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -138,6 +167,19 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pactly_sessions (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    renewal_hash TEXT NOT NULL UNIQUE,
+    revoked_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS rotated_renewals (
+    renewal_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES pactly_sessions(id)
+  )`,
   `CREATE TABLE IF NOT EXISTS anchor_jwts (
     wallet_address TEXT PRIMARY KEY,
     jwt TEXT NOT NULL,
@@ -165,6 +207,13 @@ const STATEMENTS: readonly string[] = [
     deployed_at INTEGER NOT NULL,
     PRIMARY KEY (booking_id, contract_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS custodial_signature_audit (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    transaction_hash TEXT NOT NULL,
+    signed_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_events (
     id TEXT PRIMARY KEY,
     booking_id TEXT NOT NULL REFERENCES bookings(id),
@@ -182,10 +231,33 @@ const STATEMENTS: readonly string[] = [
     processed_at INTEGER NOT NULL,
     PRIMARY KEY (contract_id, lifecycle_action)
   )`,
+  // Issue #264: background job leases and history (see schema.ts).
+  `CREATE TABLE IF NOT EXISTS jobs (
+    name TEXT PRIMARY KEY,
+    lease_owner TEXT,
+    lease_expires_at INTEGER,
+    next_run_at INTEGER,
+    last_started_at INTEGER,
+    last_finished_at INTEGER,
+    last_succeeded_at INTEGER,
+    last_duration_ms INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    run_count INTEGER NOT NULL DEFAULT 0
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_reconciler_watermarks (
     contract_id TEXT PRIMARY KEY,
     last_ledger_seq TEXT NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS trustless_work_circuit (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL,
+    opened_at_ms INTEGER,
+    probe_in_flight INTEGER NOT NULL,
+    last_reconcile_at_ms INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS escrow_dispute_resolutions (
     booking_id TEXT PRIMARY KEY,
@@ -205,12 +277,6 @@ const STATEMENTS: readonly string[] = [
     note TEXT,
     evidence_hash TEXT,
     opened_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
-    booking_id TEXT NOT NULL,
-    contract_id TEXT NOT NULL,
-    deployed_at INTEGER NOT NULL,
-    PRIMARY KEY (booking_id, contract_id)
   )`,
   `CREATE TABLE IF NOT EXISTS saved_shops (
     id TEXT PRIMARY KEY,
@@ -322,14 +388,101 @@ const STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
   )`,
-  `CREATE TABLE IF NOT EXISTS escrow_events (
-    id TEXT PRIMARY KEY,
-    booking_id TEXT NOT NULL REFERENCES bookings(id),
-    wallet_address TEXT NOT NULL,
-    type TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  )`,
 ];
+
+/**
+ * Issue #261: every secondary index, by name. Each one is also declared on
+ * its table in `schema.ts` (same name, same columns, same `WHERE`), and
+ * `test/db-query-plans.test.ts` proves through `EXPLAIN QUERY PLAN` that
+ * the query each one exists for actually uses it.
+ *
+ * None is `UNIQUE`, so building one over an existing database can never
+ * fail on duplicate rows. Partial indexes (`WHERE ...`) cover queries that
+ * only ever read open rows, so they stay small as finished bookings pile
+ * up -- and they are the only useful shape for a low-cardinality flag like
+ * `provider_profiles.is_approved`, where a plain index would barely narrow
+ * anything. The open-escrow predicate must stay character-for-character
+ * equivalent to `getReconcilableBookings` (`bookings.ts`): SQLite only uses
+ * a partial index when it can prove the query's `WHERE` implies the
+ * index's.
+ *
+ * Indexes the existing constraints already provide are not repeated here:
+ * `availability_slots UNIQUE (provider_profile_id, starts_at)` serves every
+ * slot lookup by provider and start time, and `saved_shops UNIQUE
+ * (client_wallet_address, provider_profile_id)` serves saved shops by
+ * wallet. A second copy would only add write cost.
+ */
+export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+  // Hold path: the slot-taken check in `insertBookingHoldIfSlotFree`.
+  { name: "idx_bookings_slot_id", sql: "ON bookings(slot_id)" },
+  // `/me/bookings` and the per-wallet pending-hold cap.
+  {
+    name: "idx_bookings_client_wallet",
+    sql: "ON bookings(client_wallet_address, escrow_state, hold_expires_at)",
+  },
+  // `/me/provider/bookings`, the CSV export and reviews by provider.
+  { name: "idx_bookings_provider_state", sql: "ON bookings(provider_profile_id, escrow_state)" },
+  // The 15-second reconcile poll and the double-sale detector: open escrows only.
+  {
+    name: "idx_bookings_open_escrow",
+    sql: "ON bookings(escrow_state, hold_expires_at) WHERE escrow_contract_id IS NOT NULL AND (escrow_state IS NULL OR escrow_state NOT IN ('released', 'refunded'))",
+  },
+  // Discover: approved, unsuspended shops, by category.
+  {
+    name: "idx_provider_profiles_discoverable",
+    sql: "ON provider_profiles(category_id) WHERE is_approved = 1 AND suspended_at IS NULL",
+  },
+  // Booking timelines: a wallet's events for a set of bookings.
+  { name: "idx_escrow_events_booking_wallet", sql: "ON escrow_events(booking_id, wallet_address)" },
+  // A shop's waitlist for one date, and a client's own waitlist.
+  { name: "idx_waitlist_entries_provider_date", sql: "ON waitlist_entries(provider_profile_id, date)" },
+  { name: "idx_waitlist_entries_client", sql: "ON waitlist_entries(client_wallet_address)" },
+  // Challenge rows by expiry, for sweeping spent and stale challenges.
+  { name: "idx_used_challenge_nonces_expires_at", sql: "ON used_challenge_nonces(expires_at)" },
+  { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
+  // Admin audit log, newest first.
+  { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #237: a wallet's sessions, for the device list.
+  { name: "idx_pactly_sessions_wallet", sql: "ON pactly_sessions(wallet_address)" },
+  // Issue #281: one booking's audit trail, and entries by transaction.
+  { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
+  { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },
+  // Issue #229: the purge of expired idempotency responses.
+  { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
+  // Issue #286: the daily sponsorship budget sum.
+  { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
+];
+
+/**
+ * Creates every missing index in {@link INDEXES} inside one `BEGIN
+ * IMMEDIATE` transaction. On an already-migrated database nothing is
+ * missing and no write lock is taken at all. Otherwise the lock is taken
+ * once, up front, waiting at most the connection's busy timeout
+ * (better-sqlite3's default is 5 seconds) for another writer -- never
+ * part-way through. Readers keep reading while the indexes build and are
+ * held only for the commit itself; another writer waits for the build,
+ * which `npm run -w backend bench:queries` times at a realistic row count
+ * so it can be checked against that 5-second budget. A failure rolls every
+ * new index back together.
+ */
+function createIndexes(sqlite: Database): void {
+  const existing = new Set(
+    (sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>).map(
+      (row) => row.name,
+    ),
+  );
+  const missing = INDEXES.filter((index) => !existing.has(index.name));
+  if (missing.length === 0) {
+    return;
+  }
+  sqlite
+    .transaction(() => {
+      for (const index of missing) {
+        sqlite.exec(`CREATE INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
+      }
+    })
+    .immediate();
+}
 
 /** `true` when `table` already has a column named `column` -- `PRAGMA
  * table_info` is SQLite's own way to ask, and the only reliable one: a
@@ -464,8 +617,6 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "availability_slots", "withdrawn_at")) {
     sqlite.exec(`ALTER TABLE availability_slots ADD COLUMN withdrawn_at INTEGER`);
   }
-  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_bookings_slot_id ON bookings(slot_id)`);
-  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_admin_decision_audit_decided_at ON admin_decision_audit(decided_at DESC, id DESC)`);
   // Story 3.6: one stored txHash per new action, mirroring the escrow_deploy_
   // tx_hash/escrow_fund_tx_hash columns Story 3.4 already added this same way.
   if (!hasColumn(sqlite, "bookings", "escrow_complete_tx_hash")) {
@@ -554,6 +705,21 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in TEXT`);
   }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee_asset TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_updated_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_updated_at INTEGER`);
   }
@@ -604,8 +770,17 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "provider_profiles", "intake_questions")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_questions TEXT NOT NULL DEFAULT '[]'`);
   }
+  // Issue #145: declared in CREATE TABLE above, so only a database older than
+  // that column needs it added here.
   if (!hasColumn(sqlite, "provider_profiles", "intake_answers")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // Issue #134: failed passkey sign-in tracking.
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER`);
   }
   if (!hasColumn(sqlite, "bookings", "intake_answers")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
@@ -654,11 +829,101 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
-  // Issue #134: failed passkey attempt counter and its reset timestamp.
+  if (!hasColumn(sqlite, "webauthn_challenges", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN wallet_contract TEXT");
+  }
+  if (!hasColumn(sqlite, "webauthn_challenges", "credential_id")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN credential_id TEXT");
+  }
   if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
-    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`);
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0");
   }
   if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
-    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER`);
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER");
   }
+  if (!hasColumn(sqlite, "passkey_credentials", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN wallet_contract TEXT");
+  }
+
+  createAuditLog(sqlite);
+  // Issue #261: last, so every column an index names already exists on a
+  // database created before that column did.
+  createIndexes(sqlite);
+}
+
+/** Issue #281: the hash-chained audit log. The decisions already recorded in
+ * `admin_decision_audit` become its first entries; that table stays as it is
+ * and keeps the reasons admins wrote. */
+function createAuditLog(sqlite: Database): void {
+  sqlite
+    .transaction(() => {
+      if (sqlite.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_log'`).get()) return;
+      sqlite.exec(`
+        CREATE TABLE audit_log (
+          seq INTEGER PRIMARY KEY,
+          actor_wallet TEXT,
+          role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          target_type TEXT,
+          target_id TEXT,
+          tx_hash TEXT,
+          request_id TEXT,
+          created_at INTEGER NOT NULL,
+          detail TEXT NOT NULL,
+          prev_hash TEXT NOT NULL,
+          hash TEXT NOT NULL UNIQUE
+        );
+        CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        -- Also stops INSERT OR REPLACE, which skips the delete trigger.
+        CREATE TRIGGER audit_log_extends_chain BEFORE INSERT ON audit_log
+          WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM audit_log)
+            OR NEW.prev_hash IS NOT COALESCE((SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1), '${GENESIS_HASH}')
+          BEGIN SELECT RAISE(ABORT, 'audit_log entry does not extend the chain'); END;
+      `);
+
+      const decisions = sqlite
+        .prepare(`SELECT id, admin_wallet, action, target_id, reason, decided_at FROM admin_decision_audit ORDER BY decided_at, id`)
+        .iterate() as IterableIterator<{
+        id: string;
+        admin_wallet: string;
+        action: string;
+        target_id: string;
+        reason: string | null;
+        decided_at: number;
+      }>;
+      const entries: (HashedAuditFields & { hash: string })[] = [];
+      let prevHash = GENESIS_HASH;
+      for (const decision of decisions) {
+        const fields: HashedAuditFields = {
+          seq: entries.length + 1,
+          prevHash,
+          actorWallet: decision.admin_wallet,
+          role: "admin",
+          action: `admin.${decision.action}`,
+          targetType: decision.action === "resolve-dispute" ? "booking" : "application",
+          targetId: decision.target_id,
+          txHash: null,
+          requestId: null,
+          createdAt: decision.decided_at,
+          detail: JSON.stringify({
+            decisionId: decision.id,
+            ...(decision.reason === null ? {} : { reasonHash: computeReasonHash(decision.id, decision.reason) }),
+            imported: true,
+          }),
+        };
+        prevHash = computeAuditHash(fields);
+        entries.push({ ...fields, hash: prevHash });
+      }
+      const insert = sqlite.prepare(`
+        INSERT INTO audit_log
+          (seq, actor_wallet, role, action, target_type, target_id, tx_hash, request_id, created_at, detail, prev_hash, hash)
+        VALUES
+          (@seq, @actorWallet, @role, @action, @targetType, @targetId, @txHash, @requestId, @createdAt, @detail, @prevHash, @hash)
+      `);
+      for (const entry of entries) insert.run(entry);
+    })
+    .immediate();
 }

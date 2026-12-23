@@ -32,6 +32,30 @@ pub enum Error {
     /// A timing refusal, not an illegal state: the same call becomes legal once
     /// the booking's `cancel_deadline` has passed.
     TooEarly = 9,
+    // Codes 10-15 are used by the built-in Stellar asset contract. Reusing
+    // them would make its transfer failures look like escrow refusals.
+    /// The signer is neither the booking's client nor professional.
+    InvalidDisputeOpener = 16,
+    /// The resolution is negative or does not distribute the full deposit.
+    InvalidResolutionAmounts = 17,
+    /// A reschedule was attempted after the booking's current `cancel_deadline`.
+    /// The free-cancellation window is the only time a locked booking may move.
+    ///
+    /// Numbered from 18 so it cannot collide with the Stellar Asset Contract's
+    /// builtin codes (1–15). Code 10 is the token's `BalanceError`; mapping it
+    /// here would turn an underfunded `create_booking` into a reschedule error.
+    DeadlinePassed = 18,
+    /// The booking has already been rescheduled as many times as the contract
+    /// allows. Distinct from [`Self::InvalidState`]: the booking is still
+    /// `Locked`, it simply cannot move again.
+    RescheduleLimitReached = 19,
+    /// `get_bookings` was asked for more ids than [`crate::MAX_GET_BOOKINGS`].
+    /// The call is rejected rather than truncated, so a caller never mistakes a
+    /// partial batch for a complete one.
+    ///
+    /// Discriminant 103, clear of the Stellar asset contract's own codes
+    /// (10 and up), which `try_create_booking` would otherwise decode as ours.
+    BatchTooLarge = 103,
     // Keep new codes clear of the Stellar Asset Contract's BalanceError (10):
     // the generated client otherwise decodes an underfunded transfer as ours.
     /// No administrator proposal exists to accept or cancel.

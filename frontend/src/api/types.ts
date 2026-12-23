@@ -75,15 +75,13 @@ export interface ProviderProfile {
   isSuspended?: boolean;
   /** Issue #140: admin's reason for the suspension, if suspended. */
   suspensionReason?: string | null;
+  /** Issue #128: a short notice and the epoch second it stops showing. */
+  noticeText?: string;
+  noticeEndDate?: number | null;
   /** UTC epoch seconds, ascending. */
   slots: number[];
   /** Issue #65: present on the owner's own profile only. */
   breaks?: ProviderBreak[];
-  /** Issue #128: notice shown on the public profile. */
-  noticeText?: string;
-  noticeEndDate?: number;
-  /** Issue #145: intake questions defined by the shop. */
-  intakeQuestions?: Array<{ id: string; text: string; isRequired: boolean }>;
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
 }
@@ -113,8 +111,6 @@ export interface ProviderProfileEditInput {
   languages: string[];
   sessionLengthMinutes: number;
   location: string;
-  noticeText?: string;
-  noticeEndDate?: number;
 }
 
 export interface CategoriesResponse {
@@ -614,6 +610,12 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
@@ -906,26 +908,6 @@ export interface VerifiedSessionBooking {
 export interface VerifiedSessionsResponse {
   count: number;
   bookings: VerifiedSessionBooking[];
-}
-
-/** `PUT /me/provider/profile` -- only the copy an approved shop owns. */
-export interface ProviderProfileEditInput {
-  title: string;
-  bio: string;
-  languages: string[];
-  sessionLengthMinutes: number;
-  location: string;
-  noticeText?: string;
-  noticeEndDate?: number;
-}
-
-/** A verified review on a public profile (issue #3). */
-export interface ProviderReview {
-  id: string;
-  bookingId: string;
-  rating: number;
-  comment: string;
-  createdAt: number;
 }
 
 // ---------------------------------------------------------------------------

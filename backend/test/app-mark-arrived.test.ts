@@ -2,6 +2,7 @@
  * Test for marking a client as arrived.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -16,7 +17,7 @@ import { createBookingHold } from "../src/services/booking.js";
 /** Every route here is behind `requirePactlyAuth`, which wants a Pactly
  * token -- never the bare wallet address. */
 async function authHeaders(walletAddress: string): Promise<{ Authorization: string }> {
-  return { Authorization: `Bearer ${await issuePactlyJwt(walletAddress)}` };
+  return { Authorization: `Bearer ${await sessionJwt(walletAddress)}` };
 }
 
 function arrivedAt(sqlite: ReturnType<typeof openTestDatabase>["sqlite"], bookingId: string): number | null {
@@ -52,7 +53,9 @@ test("POST /bookings/:id/arrived refuses before appointment start", async () => 
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const futureSlot = now + 3600; // 1 hour in future
+    // Create the slot
     await addSlot(result, "slot-future", providerProfileId, futureSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED",
@@ -65,8 +68,6 @@ test("POST /bookings/:id/arrived refuses before appointment start", async () => 
 
     // Force escrowState to locked (normally set by reconciler)
     await lockBooking(result, bookingId);
-
-    // Create the slot
 
     const app = createApp(result.db);
     const response = await app.request(`/bookings/${bookingId}/arrived`, {
@@ -90,7 +91,9 @@ test("POST /bookings/:id/arrived accepts at or after appointment start", async (
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const pastSlot = now - 300; // 5 minutes ago
+    // Create the slot
     await addSlot(result, "slot-past", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED2",
@@ -103,8 +106,6 @@ test("POST /bookings/:id/arrived accepts at or after appointment start", async (
 
     // Force escrowState to locked
     await lockBooking(result, bookingId);
-
-    // Create the slot
 
     const app = createApp(result.db);
     const response = await app.request(`/bookings/${bookingId}/arrived`, {
@@ -134,6 +135,7 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
 
     const pastSlot = now - 300;
     await addSlot(result, "slot-past2", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED3",
@@ -145,7 +147,6 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
     });
 
     await lockBooking(result, bookingId);
-
     const app = createApp(result.db);
     const headers = await authHeaders(providerWallet);
 
@@ -182,6 +183,7 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
 
     const pastSlot = now - 300;
     await addSlot(result, "slot-past3", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: clientWallet,
@@ -193,7 +195,6 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
     });
 
     await lockBooking(result, bookingId);
-
     const app = createApp(result.db);
 
     // Client tries to mark arrived

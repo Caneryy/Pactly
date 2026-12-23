@@ -14,6 +14,11 @@ import {
 } from "../db/schema.js";
 import type { NotificationPayload } from "./types.js";
 
+/** Stored in `notifications.recipient_address` instead of a client's email:
+ * the address is read from the booking at delivery time, so the queue never
+ * holds a plain copy and the booking's retention rules still apply. */
+export const BOOKING_CLIENT_EMAIL = "booking:client-email";
+
 export type NotificationRow = typeof notifications.$inferSelect;
 
 export interface EnqueueNotificationInput {

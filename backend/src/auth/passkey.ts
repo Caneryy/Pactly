@@ -32,18 +32,17 @@ import {
 import { config } from "../config.js";
 import { createCustodialAccount, encryptSecret } from "../custodial/keys.js";
 import type { Db } from "../db/client.js";
-import { passkeyCredentials } from "../db/schema.js";
 import {
   consumeWebauthnChallenge,
   getPasskeyCredentialById,
   getUserById,
   insertUserWithCredentialSync,
   insertWebauthnChallenge,
-  updatePasskeyCounter,
+  updatePasskeyCounterSync,
 } from "../db/users.js";
+import { passkeyCredentials } from "../db/schema.js";
 import { issuePactlyJwt } from "./challenge.js";
 import { PasskeyChallengeExpiredError, PasskeyInvalidError, PasskeyUnknownError } from "./errors.js";
-import { db } from "../db/client.js";
 
 const RP_NAME = "Pactly";
 /** How long a ceremony's challenge stays valid between `/options` and
@@ -63,8 +62,8 @@ const WAIT_MULTIPLIER_SECONDS = 30;
  * the limit the user is and the WAIT_MULTIPLIER_SECONDS constant. */
 function checkPasskeyFailureLimit(
   failedAttempts: number,
-  failuresResetAt: number | undefined,
-): { overLimit: boolean; waitMs: number | null } {
+  failuresResetAt: number | null,
+): { overLimit: false; waitMs: null } | { overLimit: true; waitMs: number } {
   if (failedAttempts <= MAX_FAILED_ATTEMPTS) {
     return { overLimit: false, waitMs: null };
   }
@@ -245,7 +244,7 @@ export async function finishPasskeyLogin(
     throw new PasskeyInvalidError();
   }
   const credential = await getPasskeyCredentialById(db, credentialId);
-  if (!credential) {
+  if (!credential || credential.walletContract) {
     throw new PasskeyUnknownError();
   }
 
@@ -290,12 +289,12 @@ export async function finishPasskeyLogin(
     // guarded anyway rather than issuing a JWT for nobody.
     throw new PasskeyUnknownError();
   }
-  await updatePasskeyCounter(db, credential.id, verification.authenticationInfo.newCounter);
+  updatePasskeyCounterSync(db, credential.id, verification.authenticationInfo.newCounter);
 
   // Issue #134: track failed passkey attempts; clear on success
   if (credential.userId) {
     await db.update(passkeyCredentials)
-      .set({ failedAttempts: 0, failuresResetAt: Date.now() })
+      .set({ failedAttempts: 0, failuresResetAt: Number(new Date()) })
       .where(eq(passkeyCredentials.id, credential.id));
   }
 
@@ -324,8 +323,8 @@ export async function finishPasskeyLoginWithLimit(
 
   // Check failure limit before attempting verification
   const failureCheck = checkPasskeyFailureLimit(
-    credential.failedAttempts ?? 0,
-    credential.failuresResetAt ?? undefined,
+    credential.failedAttempts,
+    credential.failuresResetAt,
   );
   if (failureCheck.overLimit) {
     return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
@@ -337,14 +336,13 @@ export async function finishPasskeyLoginWithLimit(
   } catch (error) {
     if (error instanceof PasskeyInvalidError) {
       // Issue #134: increment failure counter on sign-in failure
-      const nextFailedAttempts = (credential.failedAttempts ?? 0) + 1;
       await db.update(passkeyCredentials)
-        .set({ failedAttempts: nextFailedAttempts, failuresResetAt: Date.now() })
+        .set({ failedAttempts: credential.failedAttempts + 1, failuresResetAt: Number(new Date()) })
         .where(eq(passkeyCredentials.id, credential.id));
       // Check if we just exceeded the limit
       const newFailureCheck = checkPasskeyFailureLimit(
-        nextFailedAttempts,
-        Date.now(),
+        credential.failedAttempts + 1,
+        Number(new Date()),
       );
       if (newFailureCheck.overLimit) {
         return { overLimit: true, waitMs: newFailureCheck.waitMs ?? 0 };

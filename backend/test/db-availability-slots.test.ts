@@ -4,7 +4,6 @@
  * atomic delete-then-insert, dedup+sort, and "past slots untouched"
  * guarantee (Story 3.1's I/O matrix).
  */
-import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 

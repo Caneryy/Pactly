@@ -8,12 +8,19 @@
   },
   "scripts": {
     "dev": "tsx watch --include ../.env src/index.ts",
+    "dev:fake": "tsx test/fakeTrustlessWork/dev.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
+    "audit:verify": "tsx src/audit/verify.ts",
+    "e2e": "tsx e2e/run.ts",
     "seed:demo": "tsx src/seed/demo.ts",
-    "demo:reset": "tsx src/seed/reset.ts"
+    "demo:reset": "tsx src/seed/reset.ts",
+    "db:backup": "tsx src/db/maintenanceCli.ts backup",
+    "db:check": "tsx src/db/maintenanceCli.ts check",
+    "db:restore": "tsx src/db/maintenanceCli.ts restore",
+    "bench:queries": "tsx scripts/bench-queries.ts"
   },
   "dependencies": {
     "@hono/node-server": "2.1.1",

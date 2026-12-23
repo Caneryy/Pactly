@@ -61,7 +61,7 @@ export function EventsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        <SignInPanel onSignedIn={handleSignedIn}  />
+        <SignInPanel onSignedIn={handleSignedIn} />
       </div>
     );
   }

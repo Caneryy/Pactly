@@ -9,7 +9,7 @@ import type { Db, DbOrTx } from "../db/client.js";
 import { availabilitySlots, bookings, notifications, providerProfiles } from "../db/schema.js";
 import type { BookingRow } from "../db/bookings.js";
 import type { NotificationKindValue } from "../db/schema.js";
-import { cancelPendingRemindersSync, enqueueNotificationSync } from "./repository.js";
+import { cancelPendingRemindersSync, enqueueNotificationSync, BOOKING_CLIENT_EMAIL } from "./repository.js";
 
 export interface TransitionNotificationContext {
   booking: BookingRow;
@@ -78,7 +78,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
     enqueueFor(tx, {
       booking,
       recipientWallet: booking.clientWalletAddress,
-      recipientAddress: booking.clientEmail ?? null,
+      recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
       kind: "deposit_locked",
       action,
       now,
@@ -91,7 +91,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
       enqueueFor(tx, {
         booking,
         recipientWallet: booking.clientWalletAddress,
-        recipientAddress: booking.clientEmail ?? null,
+        recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
         kind: "reminder",
         action: "reminder-client",
         now,
@@ -113,7 +113,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
     enqueueFor(tx, {
       booking,
       recipientWallet: booking.clientWalletAddress,
-      recipientAddress: booking.clientEmail ?? null,
+      recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
       kind: "approval_needed",
       action,
       now,
@@ -122,7 +122,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
     enqueueFor(tx, {
       booking,
       recipientWallet: booking.clientWalletAddress,
-      recipientAddress: booking.clientEmail ?? null,
+      recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
       kind: "dispute_opened",
       action,
       now,
@@ -139,7 +139,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
     enqueueFor(tx, {
       booking,
       recipientWallet: booking.clientWalletAddress,
-      recipientAddress: booking.clientEmail ?? null,
+      recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
       kind: "released",
       action,
       now,
@@ -149,7 +149,7 @@ export function enqueueTransitionNotificationsSync(tx: DbOrTx, context: Transiti
     enqueueFor(tx, {
       booking,
       recipientWallet: booking.clientWalletAddress,
-      recipientAddress: booking.clientEmail ?? null,
+      recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
       kind,
       action,
       now,
@@ -176,7 +176,7 @@ export function scheduleHoldExpiringSync(tx: DbOrTx, bookingId: string, holdExpi
   if (!booking) return;
   enqueueNotificationSync(tx, {
     recipientWallet: booking.clientWalletAddress,
-    recipientAddress: booking.clientEmail ?? null,
+    recipientAddress: booking.clientEmail ? BOOKING_CLIENT_EMAIL : null,
     kind: "hold_about_to_end",
     bookingId: booking.id,
     payload: { bookingId: booking.id, kind: "hold_about_to_end", state: "hold_taken" },

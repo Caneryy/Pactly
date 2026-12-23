@@ -283,6 +283,8 @@ test("lockDeposit: two concurrent first-deploy calls deploy exactly once -- the 
       ...unreachableEscrowAdapter(),
       deploy: async () => {
         deployCalls += 1;
+        // A real deploy is a network call, so the other request arrives during it.
+        await new Promise((resolve) => setImmediate(resolve));
         return { contractId, unsignedXdr: "unsigned-xdr", txHash: "tx-hash" };
       },
     };
@@ -499,7 +501,7 @@ test("fundDeposit refuses when the slot has already started (SlotInPastError)", 
     await result.db.update(bookings).set({ slotId }).where(eq(bookings.id, bookingId));
     const contractId = fakeContractId();
     await updateEscrowContractId(result.db, bookingId, contractId, "unsigned-xdr", "deploy-tx-hash");
-    await recordDeploySubmission(result.db, bookingId, contractId, "deploy-tx-hash", now - 100, now - 700);
+    await recordDeploySubmission(result.db, bookingId, contractId, "deploy-tx-hash", now + 700, now - 100);
 
     // The slot started an hour ago: even with a persisted deploy, funding
     // must be refused rather than writing XDR against a time that has passed.

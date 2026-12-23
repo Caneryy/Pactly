@@ -5,8 +5,7 @@ import { eq } from "drizzle-orm";
 import { Keypair } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
-import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile, sessionJwt } from "./helpers.js";
 import { bookings, availabilitySlots } from "../src/db/schema.js";
 import { recordReconcilerAnomalySync } from "../src/db/reconcilerAnomalies.js";
 import { listAdminDecisionAudit } from "../src/db/adminDecisionAudit.js";
@@ -71,8 +70,8 @@ test("admin operations groups causes, paginates, filters, audits actions, and re
       reconcilerListEscrows: async () => ({ data: [], hasMore: false, nextCursor: null }),
       reconcilerPlatformAddress: Keypair.random().publicKey(),
     });
-    const adminToken = await issuePactlyJwt(DISPUTE_RESOLVER_ADMIN_WALLET);
-    const nonAdminToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const adminToken = await sessionJwt(DISPUTE_RESOLVER_ADMIN_WALLET);
+    const nonAdminToken = await sessionJwt(Keypair.random().publicKey());
     const headers = { authorization: `Bearer ${adminToken}` };
 
     const list = await app.request("/admin/operations", { headers });

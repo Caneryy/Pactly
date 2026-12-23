@@ -251,8 +251,10 @@ export function useUpdateProviderBreaks(session: Session | undefined) {
 export function useUpdateProviderAvailability(session: Session | undefined) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: number[] | { slots: number[]; weekday?: number }) =>
-      apiPut<ProviderProfile>("/me/provider/availability", Array.isArray(input) ? { slots: input } : input, session?.token),
+    // `weekday` limits the save to that one day of the week; without it every
+    // future slot is replaced.
+    mutationFn: (input: { slots: number[]; weekday?: number }) =>
+      apiPut<ProviderProfile>("/me/provider/availability", input, session?.token),
     onSuccess: (profile) => {
       queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
     },
@@ -299,6 +301,7 @@ export function useUpdateProviderProfile(session: Session | undefined) {
     onSuccess: (profile) => {
       queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
       queryClient.invalidateQueries({ queryKey: ["providers"] });
+      void queryClient.invalidateQueries({ queryKey: PROVIDER_INSIGHTS_KEY(session?.walletAddress) });
     },
   });
 }
@@ -1082,7 +1085,6 @@ export function useBookingStreamSession(): void {
 // ---------------------------------------------------------------------------
 // Issue #280: admin operations
 // ---------------------------------------------------------------------------
-
 
 export function useAdminOperations(
   session: Session | undefined,

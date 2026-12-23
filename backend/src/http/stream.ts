@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 
-import type { Db } from "../db/client.js";
+import type { Db, DbOrTx } from "../db/client.js";
 import {
   insertStreamEventSync,
   listStreamBookingIdsForWallet,
@@ -58,7 +58,7 @@ export function notifyStreamSubscribers(bookingId: string): void {
 /** Records a stream event and notifies the in-process bus. The event carries
  * identifiers and the new state only, never amounts or personal data. */
 export function publishStreamEventSync(
-  db: Db,
+  db: DbOrTx,
   bookingId: string,
   type: string,
   state: Record<string, unknown>,

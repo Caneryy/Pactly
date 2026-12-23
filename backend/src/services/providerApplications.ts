@@ -15,6 +15,7 @@
 import { randomUUID } from "node:crypto";
 
 import { getCategoryById, type CategoryRow } from "../db/categories.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
 import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import {
@@ -23,14 +24,13 @@ import {
   getProviderApplicationById,
   insertProviderApplication,
   listPendingProviderApplications,
-  setPendingProviderApplicationAdminNote,
+  setPendingProviderApplicationAdminNoteSync,
   updatePendingProviderApplication,
   type ProviderApplicationRow,
 } from "../db/providerApplications.js";
 import {
   getProviderProfileByWallet,
   insertProviderProfile,
-  setProviderProfileApproved,
   setProviderProfileApprovedSync,
   updateProviderProfileFromApplication,
 } from "../db/providerProfiles.js";
@@ -473,7 +473,7 @@ export async function decideApplication(
   const state: Exclude<ProviderApplicationState, "pending"> = outcome === "approve" ? "approved" : "rejected";
   const auditReason = outcome === "reject" ? cleanReason : cleanReason.length > 0 ? cleanReason : null;
 
-  db.transaction((tx) => {
+  auditedTransaction(db, (tx) => {
     if (outcome === "approve" && profile) {
       setProviderProfileApprovedSync(tx, profile.id, true);
     }
@@ -503,7 +503,12 @@ export async function decideApplication(
  * pending application. The note is trimmed; an empty (or missing) note
  * clears it. It is never returned to the applicant -- see
  * {@link AdminProviderApplicationView}. */
-export async function setApplicationAdminNote(db: Db, id: string, note: unknown): Promise<AdminProviderApplicationView> {
+export async function setApplicationAdminNote(
+  db: Db,
+  id: string,
+  note: unknown,
+  adminWallet: string,
+): Promise<AdminProviderApplicationView> {
   if (note !== null && note !== undefined && typeof note !== "string") {
     throw new InvalidProviderApplicationError({ note: "Note must be text." });
   }
@@ -518,7 +523,18 @@ export async function setApplicationAdminNote(db: Db, id: string, note: unknown)
   if (row.state !== "pending") {
     throw new ProviderApplicationDecidedError();
   }
-  const written = await setPendingProviderApplicationAdminNote(db, id, clean.length > 0 ? clean : null);
+  const written = auditedTransaction(db, (tx) => {
+    const changed = setPendingProviderApplicationAdminNoteSync(tx, id, clean.length > 0 ? clean : null);
+    if (changed) {
+      appendAuditEntrySync(tx, {
+        actorWallet: adminWallet,
+        role: "admin",
+        action: "admin.note-application",
+        target: { type: "application", id },
+      });
+    }
+    return changed;
+  });
   if (!written) {
     // Decided between the read above and this write.
     throw new ProviderApplicationDecidedError();

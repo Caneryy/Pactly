@@ -246,7 +246,7 @@ export function ResolutionsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        <SignInPanel onSignedIn={handleSignedIn}  />
+        <SignInPanel onSignedIn={handleSignedIn} />
       </div>
     );
   }
@@ -297,7 +297,6 @@ export function ResolutionsPage() {
         actions={
           <>
             <Link to="/admin/applications">Applications</Link>
-            <Link to="/admin/operations">Operations</Link>
             <button type="button" className="button-ghost" onClick={handleSignOut}>
               Sign out
             </button>

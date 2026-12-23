@@ -3,7 +3,7 @@
  * cause, their stored-row timelines, and safe repair actions. No action here
  * moves funds or builds a transaction for a user.
  */
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
 import { config } from "../config.js";
@@ -18,7 +18,6 @@ import {
 import { listConflictingSlotBookings } from "../db/bookings.js";
 import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import { acknowledgeReconcilerAnomaly } from "../db/reconcilerAnomalies.js";
-import { publishStreamEventSync } from "../http/stream.js";
 import { insertStreamEventSync } from "../db/streamEvents.js";
 import { notifyStreamSubscribers } from "../http/stream.js";
 import { cancelBookingNotificationsSync } from "../notifications/bookingHooks.js";
@@ -304,7 +303,7 @@ export async function buildAdminOperations(
       unconfirmedSubmissionSeconds: unconfirmedThreshold,
       staleReconcileSeconds: staleThreshold,
     },
-    jobs: listJobStatuses(),
+    jobs: listJobStatuses(db),
     feePayer: {
       address: config.trustlessWorkPlatformAddress || null,
       balance: null,
@@ -394,14 +393,23 @@ export async function adminReleaseHold(
   if (!booking) {
     throw new Error("BOOKING_NOT_FOUND");
   }
-  if (booking.escrowState !== null) {
+  // A hold whose deploy was submitted or whose fund is in flight may still
+  // lock a deposit on chain: only a hold with nothing submitted is released.
+  if (booking.escrowState !== null || booking.deploySubmittedAt !== null || booking.escrowFundTxHash !== null) {
     return false;
   }
   const updated = db.transaction((tx) => {
     const result = tx
       .update(bookings)
       .set({ holdExpiresAt: now - 1 })
-      .where(and(eq(bookings.id, bookingId), isNull(bookings.escrowState)))
+      .where(
+        and(
+          eq(bookings.id, bookingId),
+          isNull(bookings.escrowState),
+          isNull(bookings.deploySubmittedAt),
+          isNull(bookings.escrowFundTxHash),
+        ),
+      )
       .run();
     if (result.changes > 0) {
       insertStreamEventSync(tx, bookingId, "hold_released", { holdState: "released_by_admin" });
@@ -440,10 +448,4 @@ export async function adminAcknowledgeAnomaly(
     });
   }
   return updated;
-}
-
-/** Used by tests to silence unused import warnings while keeping the
- * helper available. */
-export function _unusedAdminOpsImports(): unknown[] {
-  return [publishStreamEventSync, isNotNull, inArray];
 }

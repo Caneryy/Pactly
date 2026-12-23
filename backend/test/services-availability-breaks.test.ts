@@ -43,7 +43,7 @@ test("offers 11:00 and 15:00 but not 13:30 when the break is 13:00-14:00", async
     const fifteen = eleven + 4 * 3600; // 15:00 Istanbul
 
     // A continuous working range, 11:00-15:00, with three candidate starts.
-    await updateProviderAvailability(result.db, walletAddress, [eleven, thirteenThirty, fifteen], now);
+    await updateProviderAvailability(result.db, walletAddress, { slots: [eleven, thirteenThirty, fifteen] }, now);
     const before = await getOwnProviderProfile(result.db, walletAddress, now);
     assert.deepEqual(before.slots, [eleven, thirteenThirty, fifteen]);
 
@@ -61,7 +61,7 @@ test("offers 11:00 and 15:00 but not 13:30 when the break is 13:00-14:00", async
     assert.deepEqual(publicView.slots, [eleven, fifteen]);
 
     // Saving the same three candidates again still drops the break's slot.
-    await updateProviderAvailability(result.db, walletAddress, [eleven, thirteenThirty, fifteen], now);
+    await updateProviderAvailability(result.db, walletAddress, { slots: [eleven, thirteenThirty, fifteen] }, now);
     const after = await getOwnProviderProfile(result.db, walletAddress, now);
     assert.deepEqual(after.slots, [eleven, fifteen]);
   } finally {
@@ -76,7 +76,7 @@ test("a break that starts before the range or ends after it is rejected", async 
     await seedProviderProfile(result, { walletAddress, isApproved: true });
     const now = Math.floor(Date.now() / 1000);
     const eleven = nextMondayAtUtcHour(8);
-    await updateProviderAvailability(result.db, walletAddress, [eleven, eleven + 4 * 3600], now);
+    await updateProviderAvailability(result.db, walletAddress, { slots: [eleven, eleven + 4 * 3600] }, now);
 
     await assert.rejects(
       () => setProviderBreaks(result.db, walletAddress, [{ weekday: MONDAY, startMinute: 10 * 60, endMinute: 11 * 60 + 30 }], now),
@@ -98,7 +98,7 @@ test("two breaks that overlap on the same weekday are rejected", async () => {
     await seedProviderProfile(result, { walletAddress, isApproved: true });
     const now = Math.floor(Date.now() / 1000);
     const eleven = nextMondayAtUtcHour(8);
-    await updateProviderAvailability(result.db, walletAddress, [eleven, eleven + 4 * 3600], now);
+    await updateProviderAvailability(result.db, walletAddress, { slots: [eleven, eleven + 4 * 3600] }, now);
 
     await assert.rejects(
       () =>

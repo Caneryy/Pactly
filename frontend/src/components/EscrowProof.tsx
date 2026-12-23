@@ -6,6 +6,8 @@ export interface EscrowProofProps {
   txHash?: string;
   serviceName?: string;
   slotStartsAt?: number;
+  /** Once released, the release transaction is linked -- or stated as not
+   * recorded yet when its hash is missing. */
   released?: boolean;
   releaseTxHash?: string | null;
 }

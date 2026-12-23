@@ -235,7 +235,6 @@ export function ApplicationsPage() {
         session ? (
           <>
             <Link to="/admin/resolutions">Resolutions</Link>
-            <Link to="/admin/operations">Operations</Link>
             <button type="button" className="button-ghost" onClick={handleSignOut}>
               Sign out
             </button>
@@ -254,7 +253,7 @@ export function ApplicationsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        <SignInPanel onSignedIn={handleSignedIn}  />
+        <SignInPanel onSignedIn={handleSignedIn} />
       </div>
     );
   }

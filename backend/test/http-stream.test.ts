@@ -6,10 +6,9 @@ import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import type { EscrowSummary, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { updateEscrowContractId } from "../src/db/bookings.js";
 import { runReconcilerOnce } from "../src/escrow/trustless-work/reconciler.js";
-import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile, sessionJwt } from "./helpers.js";
 
 function fakeContractId(): string {
   return StrKey.encodeContract(randomBytes(32));
@@ -125,8 +124,8 @@ test("authenticated client receives a transition event, stranger receives nothin
       streamHeartbeatIntervalMs: 50,
       streamPollIntervalMs: 10,
     });
-    const clientToken = await issuePactlyJwt(client);
-    const strangerToken = await issuePactlyJwt(stranger);
+    const clientToken = await sessionJwt(client);
+    const strangerToken = await sessionJwt(stranger);
 
     const clientStream = await app.request(`/me/stream?token=${encodeURIComponent(clientToken)}`);
     assert.equal(clientStream.status, 200);
@@ -183,7 +182,7 @@ test("heartbeat is sent while idle and serverless streaming returns 503", async 
   try {
     const client = Keypair.random().publicKey();
     const app = createApp(result.db, { streamHeartbeatIntervalMs: 20, streamPollIntervalMs: 10 });
-    const token = await issuePactlyJwt(client);
+    const token = await sessionJwt(client);
     const response = await app.request(`/me/stream?token=${encodeURIComponent(token)}`);
     assert.equal(response.status, 200);
     const { reader } = await readStreamUntil(response, (value) => value.includes("heartbeat"), 1500);

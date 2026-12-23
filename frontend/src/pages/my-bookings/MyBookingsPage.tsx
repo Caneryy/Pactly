@@ -51,7 +51,7 @@ export function MyBookingsPage() {
           title="My bookings"
           lede="Sign in to see the sessions you've locked a deposit for."
         />
-        <SignInPanel onSignedIn={setSession}  />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }
@@ -116,7 +116,6 @@ export function MyBookingsPage() {
               subheading={booking.provider.title}
               slotStartsAt={booking.slotStartsAt}
               disputeDeadline={booking.disputeDeadline}
-              serverTime={booking.serverTime}
               deposit={booking.deposit}
               balance={booking.balance}
               escrowState={booking.escrowState}
@@ -124,6 +123,7 @@ export function MyBookingsPage() {
               pendingAction={booking.pendingAction}
               balanceState={booking.balanceState}
               cancelDeadline={booking.cancelDeadline}
+              serverTime={booking.serverTime}
               arrivedAt={booking.arrivedAt}
               holdReleasedReason={booking.holdReleasedReason}
               contractId={booking.contractId}

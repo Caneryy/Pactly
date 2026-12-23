@@ -8,7 +8,9 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { openDatabase, closeDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+import { openDatabase, closeDatabase as closeOpenDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+import type { PactlyJwtOptions } from "../src/auth/challenge.js";
+
 export type { OpenDatabaseResult };
 import { availabilitySlots, categories, type BalanceState } from "../src/db/schema.js";
 import { insertProviderProfile } from "../src/db/providerProfiles.js";
@@ -29,10 +31,58 @@ export const FAKE_USDC: UsdcAsset = {
 /** A real, migrated, throwaway SQLite database -- `openDatabase(":memory:")`
  * per the story's own test convention. */
 export function openTestDatabase(): OpenDatabaseResult {
-  return openDatabase(":memory:");
+  return trackTestDatabase(openDatabase(":memory:"));
 }
 
-export { closeDatabase };
+/** Issue #237: every request needs a live `pactly_sessions` row. The test
+ * databases still open are tracked so {@link sessionJwt} can record the
+ * session in whichever one the app under test reads. */
+const openTestDatabases = new Set<OpenDatabaseResult>();
+
+export function trackTestDatabase(result: OpenDatabaseResult): OpenDatabaseResult {
+  openTestDatabases.add(result);
+  return result;
+}
+
+export function closeDatabase(result: OpenDatabaseResult): void {
+  openTestDatabases.delete(result);
+  closeOpenDatabase(result);
+}
+
+/** A Pactly JWT backed by a live session row in every open test database. */
+/** The session {@link sessionJwt} records for a wallet unless told
+ * otherwise, so a money assertion can name the same one. */
+export function testSessionId(walletAddress: string): string {
+  return `test-session-${walletAddress}`;
+}
+
+/** A money assertion bound to the wallet's {@link testSessionId}. */
+export async function sessionAssertion(
+  walletAddress: string,
+  options: Parameters<typeof import("../src/auth/assertion.js").issueMoneyAssertionToken>[1] = {},
+): Promise<string> {
+  const { issueMoneyAssertionToken } = await import("../src/auth/assertion.js");
+  return issueMoneyAssertionToken(walletAddress, { sessionId: testSessionId(walletAddress), ...options });
+}
+
+export async function sessionJwt(walletAddress: string, options: PactlyJwtOptions = {}): Promise<string> {
+  const sessionId = options.sessionId ?? testSessionId(walletAddress);
+  const now = Date.now();
+  for (const result of openTestDatabases) {
+    if (!result.sqlite.open) {
+      openTestDatabases.delete(result);
+      continue;
+    }
+    result.sqlite
+      .prepare(`INSERT OR IGNORE INTO pactly_sessions (id, wallet_address, created_at, last_seen_at, device, renewal_hash)
+        VALUES (?, ?, ?, ?, 'test', ?)`)
+      .run(sessionId, walletAddress, now, now, randomBytes(16).toString("hex"));
+  }
+  // Imported here, not at the top: `challenge.ts` reads the config, which a
+  // test file sets up only after importing this module.
+  const { issuePactlyJwt } = await import("../src/auth/challenge.js");
+  return issuePactlyJwt(walletAddress, { ...options, sessionId });
+}
 
 export async function seedCategory(
   result: OpenDatabaseResult,
@@ -119,8 +169,8 @@ export interface SeedBookingOptions {
   balanceState?: BalanceState;
   cancelDeadline?: number;
   slotStartsAt?: number;
-  /** Set to "none" to skip the default completed anchor deposit, or pass an
-   * amount string to seed a completed transfer. */
+  /** `"none"` skips the completed anchor snapshot. A string is stored as
+   * `amount_in`. Omitted, the helper records a completed transfer. */
   anchorDeposit?: string;
 }
 
@@ -180,6 +230,10 @@ export async function seedBooking(result: OpenDatabaseResult, options: SeedBooki
 export const USDC_READY_WALLET_DEPS: UsdcTrustlineDeps = {
   resolveUsdcAsset: async () => FAKE_USDC,
   hasTrustline: async () => true,
+  // A funded wallet: the lock path reads the balance with the trustline.
+  loadAccount: async () => ({
+    balances: [{ asset_type: "credit_alphanum4", asset_code: FAKE_USDC.code, asset_issuer: FAKE_USDC.issuer, balance: "100000.0000000" }],
+  }),
 };
 
 export const USDC_MISSING_WALLET_DEPS: UsdcTrustlineDeps = {

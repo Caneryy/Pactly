@@ -97,7 +97,7 @@ export function BookingsPage() {
           title="Bookings"
           lede="Sign in to see your incoming bookings."
         />
-        <SignInPanel onSignedIn={setSession}  />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }
@@ -286,9 +286,9 @@ export function BookingsPage() {
                         balanceState={booking.balanceState}
                         slotStartsAt={booking.slotStartsAt}
                         disputeDeadline={booking.disputeDeadline}
+                        arrivedAt={booking.arrivedAt}
                         cancelDeadline={booking.cancelDeadline}
                         serverTime={booking.serverTime}
-                        arrivedAt={booking.arrivedAt ?? null}
                         session={session}
                         receivingAddress={booking.receivingAddress}
                         onActionSubmitted={() => bookingsQuery.refetch()}

@@ -29,8 +29,6 @@ export interface BookingCardProps {
   slotStartsAt: number | null;
   /** UTC epoch seconds -- dispute opening deadline calculated by the server. */
   disputeDeadline: number | null;
-  /** UTC epoch seconds from the booking payload. */
-  serverTime: number;
   deposit: Money;
   balance: Money;
   escrowState: "locked" | "released" | "refunded" | null;
@@ -41,6 +39,9 @@ export interface BookingCardProps {
   balanceState: BalanceState;
   /** UTC epoch seconds. */
   cancelDeadline: number;
+  /** UTC epoch seconds from the booking payload -- keeps the free-cancel
+   * countdown and the cancel action aligned with the server's clock. */
+  serverTime: number;
   /** UTC epoch seconds -- when the provider marked the client as arrived. */
   arrivedAt?: number | null;
   /** `"shop-closed-date"` when the shop closed this date and released this
@@ -121,7 +122,6 @@ export function BookingCard({
   id,
   slotStartsAt,
   disputeDeadline,
-  serverTime,
   deposit,
   balance,
   escrowState,
@@ -129,6 +129,7 @@ export function BookingCard({
   pendingAction,
   balanceState,
   cancelDeadline,
+  serverTime,
   arrivedAt,
   holdReleasedReason,
   contractId,
@@ -265,9 +266,9 @@ export function BookingCard({
         balanceState={balanceState}
         slotStartsAt={slotStartsAt}
         disputeDeadline={disputeDeadline}
+        arrivedAt={arrivedAt ?? null}
         cancelDeadline={cancelDeadline}
         serverTime={serverTime}
-        arrivedAt={arrivedAt ?? null}
         session={session}
         receivingAddress={receivingAddress}
         onActionSubmitted={onActionSubmitted}

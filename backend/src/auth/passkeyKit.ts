@@ -7,30 +7,29 @@
  * this backend (1) fee-sponsors the `C…` deploy and (2) signs classic
  * envelopes with the rail via `/me/sign`.
  *
- * Relayer: if `PASSKEY_RELAYER_BASE_URL` + `PASSKEY_RELAYER_API_KEY` are
- * set, submission goes through `PasskeyServer`. Otherwise a deterministic
- * testnet fee-payer (derived from `PACTLY_AUTH_SIGNING_SECRET`, friendbot-
- * funded) wraps the envelope. Neither secret belongs in the browser bundle.
+ * The backend rebuilds only classified address-authorized calls and
+ * reserves their simulated maximum cost in the sponsorship ledger.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { isoCBOR } from "@simplewebauthn/server/helpers";
 import {
   BASE_FEE,
-  FeeBumpTransaction,
   Keypair,
-  Operation,
   StrKey,
-  Transaction,
+  type Transaction,
+  Networks,
+  Operation,
   TransactionBuilder,
   rpc as StellarRpc,
 } from "@stellar/stellar-sdk";
-import { PasskeyServer } from "passkey-kit/server";
 
 import { config } from "../config.js";
 import { encryptSecret, passkeyKitRailKeypair } from "../custodial/keys.js";
 import type { Db } from "../db/client.js";
-import { getUserByWalletAddress, insertUser, updateUserWalletAndSecret, upsertPasskeyCredential } from "../db/users.js";
+import { getUserByWalletAddress, insertUser, updateUserWalletAndSecret, saveVerifiedWalletCredential, deleteWalletCredential } from "../db/users.js";
 import { issuePactlyJwt } from "./challenge.js";
+import { findSponsorship, finishSponsorship, reserveSponsorship } from "../db/sponsorship.js";
+import { SponsorPolicyError, type SponsoredCall } from "./sponsorPolicy.js";
 
 /** Stored on `users.encrypted_secret` so `/me/sign` knows there is no seed. */
 export const PASSKEY_KIT_SECRET_MARKER = "passkey-kit";
@@ -59,6 +58,10 @@ export function isPasskeyKitUserSecret(encryptedSecret: string): boolean {
 
 /** Deterministic G… that pays fees on testnet. Not the user's wallet. */
 export function passkeyKitFeePayer(): Keypair {
+  if (config.passkeySponsorSecret) return Keypair.fromSecret(config.passkeySponsorSecret);
+  if (config.stellarNetworkPassphrase !== Networks.TESTNET) {
+    throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "The fee sponsor is not configured.", 503);
+  }
   const seed = createHash("sha256").update(`pactly-passkey-kit-fee-payer:${config.pactlyAuthSigningSecret}`).digest();
   return Keypair.fromRawEd25519Seed(seed);
 }
@@ -76,163 +79,77 @@ function rpcServer(): StellarRpc.Server {
   return new StellarRpc.Server(config.sorobanRpcUrl, { allowHttp: true });
 }
 
-async function ensureFeePayerFunded(payer: Keypair): Promise<void> {
-  const server = rpcServer();
+async function loadFeePayer(payer: Keypair, server: StellarRpc.Server) {
   try {
-    await server.getAccount(payer.publicKey());
-    return;
+    return await server.getAccount(payer.publicKey());
   } catch {
-    // Not on ledger yet — friendbot, then retry the load.
+    if (config.stellarNetworkPassphrase !== Networks.TESTNET || config.passkeySponsorSecret) {
+      throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "The fee sponsor account is unavailable.", 503);
+    }
   }
-  const url = `${config.friendbotUrl}${config.friendbotUrl.includes("?") ? "&" : "?"}addr=${encodeURIComponent(payer.publicKey())}`;
+  const url = new URL(config.friendbotUrl);
+  url.searchParams.set("addr", payer.publicKey());
   const response = await fetch(url, { signal: AbortSignal.timeout(FRIENDBOT_TIMEOUT_MS) });
-  if (!response.ok) {
-    throw new PasskeyKitSubmitError(`Friendbot refused to fund the passkey fee-payer (HTTP ${response.status}).`);
-  }
+  if (!response.ok) throw new PasskeyKitSubmitError("Friendbot could not fund the testnet fee sponsor.");
+  return server.getAccount(payer.publicKey());
 }
 
-function relayerServer(): PasskeyServer | undefined {
-  if (!config.passkeyRelayerBaseUrl || !config.passkeyRelayerApiKey) {
-    return undefined;
-  }
-  return new PasskeyServer({
-    networkPassphrase: config.stellarNetworkPassphrase,
-    rpcUrl: config.sorobanRpcUrl,
-    relayer: {
-      baseUrl: config.passkeyRelayerBaseUrl,
-      apiKey: config.passkeyRelayerApiKey,
-    },
-  });
-}
+export async function submitPasskeyKitXdr(db: Db, call: SponsoredCall): Promise<{ hash: string }> {
+  const prior = findSponsorship(db, call.id);
+  if (prior?.state === "confirmed") return { hash: prior.hash };
+  if (prior?.state === "failed") throw new SponsorPolicyError("SPONSOR_ALREADY_USED", "This wallet request already finished.", 409);
 
-async function pollUntilSuccess(hash: string): Promise<string> {
   const server = rpcServer();
-  for (let attempt = 0; attempt < SUBMIT_POLL_ATTEMPTS; attempt += 1) {
-    const result = await server.getTransaction(hash);
-    if (result.status === StellarRpc.Api.GetTransactionStatus.SUCCESS) {
-      return hash;
-    }
-    if (result.status === StellarRpc.Api.GetTransactionStatus.FAILED) {
-      throw new PasskeyKitSubmitError("The passkey wallet transaction failed on chain.");
-    }
-    await new Promise((resolve) => setTimeout(resolve, SUBMIT_POLL_MS));
-  }
-  throw new PasskeyKitSubmitError("The passkey wallet transaction is still pending.");
-}
+  let hash = prior?.hash;
+  try {
+    if (!hash) {
+      const payer = passkeyKitFeePayer();
+      const account = await loadFeePayer(payer, server);
+      const rebuilt = new TransactionBuilder(account, {
+        fee: BASE_FEE,
+        networkPassphrase: config.stellarNetworkPassphrase,
+      }).addOperation(Operation.invokeHostFunction({ func: call.operation.func, auth: call.operation.auth })).setTimeout(60).build();
+      const prepared: Transaction = await server.prepareTransaction(rebuilt);
+      const fee = Number(prepared.fee);
+      if (!Number.isSafeInteger(fee) || fee < Number(BASE_FEE) || fee > config.passkeySponsorMaxFee) {
+        throw new SponsorPolicyError("SPONSOR_FEE_LIMIT", "The simulated wallet fee exceeds the sponsorship limit.");
+      }
 
-/** The auth entry's credentials arm name, read across the two XDR object
- * shapes stellar-sdk ships: 16's js-xdr accessors (`credentials()`,
- * `switch()`) and 17's plain-property objects with a `toXdrObject()`
- * bridge back to the accessor form. `undefined` when neither fits. */
-function credentialsKindOf(entry: unknown): string | undefined {
-  const raw = entry as { toXdrObject?: () => unknown } | undefined;
-  const legacy = (typeof raw?.toXdrObject === "function" ? raw.toXdrObject() : raw) as
-    | { credentials?: unknown }
-    | undefined;
-  const credentials = typeof legacy?.credentials === "function" ? (legacy.credentials as () => unknown)() : legacy?.credentials;
-  const arm = credentials as { switch?: unknown } | undefined;
-  const sw = typeof arm?.switch === "function" ? (arm.switch as () => unknown)() : arm?.switch;
-  if (typeof sw === "string") return sw;
-  const named = sw as { name?: unknown } | undefined;
-  return typeof named?.name === "string" ? named.name : undefined;
-}
-
-/** Whether any invokeHostFunction op carries source-account auth -- such an
- * envelope can only be fee-bumped, never rebuilt around another source. */
-function hasSourceAccountAuth(transaction: Transaction): boolean {
-  for (const op of transaction.operations) {
-    if (op.type !== "invokeHostFunction") continue;
-    for (const entry of op.auth ?? []) {
-      if (credentialsKindOf(entry) === "sorobanCredentialsSourceAccount") {
-        return true;
+      prepared.sign(payer);
+      hash = Buffer.from(prepared.hash()).toString("hex");
+      const reserved = reserveSponsorship(db, {
+        id: call.id, day: new Date().toISOString().slice(0, 10), hash, reservedFee: fee,
+        caller: call.caller, classification: call.classification,
+      }, config.passkeySponsorDailyBudget);
+      if (!reserved) {
+        if (findSponsorship(db, call.id)) {
+          throw new SponsorPolicyError("SPONSOR_PENDING", "This wallet request is already processing.", 409);
+        }
+        throw new SponsorPolicyError("SPONSOR_BUDGET", "Today's fee sponsorship budget has been used. Try again tomorrow.", 503);
+      }
+      const sent = await server.sendTransaction(prepared);
+      if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+        finishSponsorship(db, call.id, "failed", 0);
+        throw new PasskeyKitSubmitError("The network rejected the wallet transaction.");
       }
     }
-  }
-  return false;
-}
 
-/**
- * What a passkey-kit relayer does with a `{ func, auth }` submission: the
- * kit's "deployment carrier" names the shared, sign-only deployer as its
- * envelope source, so it can never be submitted (or fee-bumped) as is.
- * Rebuild the single host function -- with the passkey/deployer-signed
- * auth entries the carrier already holds -- into a fresh envelope sourced
- * and paid by this backend's testnet fee-payer, simulate it for resources,
- * sign, submit and wait. A multi-op or source-account-auth envelope keeps
- * the plain fee-bump path.
- */
-async function feeBumpAndSend(unsignedOrSignedXdr: string): Promise<string> {
-  const payer = passkeyKitFeePayer();
-  await ensureFeePayerFunded(payer);
-  const parsed = TransactionBuilder.fromXDR(unsignedOrSignedXdr, config.stellarNetworkPassphrase);
-  const server = rpcServer();
-  let toSend: Transaction | FeeBumpTransaction;
-
-  const singleOp = parsed instanceof Transaction && parsed.operations.length === 1 ? parsed.operations[0] : undefined;
-  if (parsed instanceof Transaction && singleOp?.type === "invokeHostFunction" && !hasSourceAccountAuth(parsed)) {
-    const payerAccount = await server.getAccount(payer.publicKey());
-    const rebuilt = new TransactionBuilder(payerAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: config.stellarNetworkPassphrase,
-    })
-      .addOperation(Operation.invokeHostFunction({ func: singleOp.func, auth: singleOp.auth ?? [] }))
-      .setTimeout(60)
-      .build();
-    let prepared: Transaction;
-    try {
-      // The carrier's auth entries are already signed; `prepareTransaction`
-      // keeps them and only fills in the footprint and resource fee.
-      prepared = (await server.prepareTransaction(rebuilt)) as Transaction;
-    } catch (error) {
-      throw new PasskeyKitSubmitError(
-        `The passkey wallet transaction failed simulation${error instanceof Error && error.message ? `: ${error.message.slice(0, 300)}` : "."}`,
-      );
+    for (let attempt = 0; attempt < SUBMIT_POLL_ATTEMPTS; attempt += 1) {
+      const result = await server.getTransaction(hash);
+      if (result.status !== StellarRpc.Api.GetTransactionStatus.NOT_FOUND) {
+        const actualFee = Number(result.resultXdr.feeCharged);
+        const success = result.status === StellarRpc.Api.GetTransactionStatus.SUCCESS;
+        finishSponsorship(db, call.id, success ? "confirmed" : "failed", actualFee);
+        if (!success) throw new PasskeyKitSubmitError("The wallet transaction failed on chain.");
+        return { hash };
+      }
+      await new Promise(resolve => setTimeout(resolve, SUBMIT_POLL_MS));
     }
-    prepared.sign(payer);
-    toSend = prepared;
-  } else if (parsed instanceof Transaction) {
-    const bump = TransactionBuilder.buildFeeBumpTransaction(payer, "10000000", parsed, config.stellarNetworkPassphrase);
-    bump.sign(payer);
-    toSend = bump;
-  } else {
-    toSend = parsed;
-  }
-
-  const sent = await server.sendTransaction(toSend);
-  if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
-    throw new PasskeyKitSubmitError(sent.errorResult ? "The network rejected the passkey transaction." : "The network could not take the passkey transaction.");
-  }
-  return pollUntilSuccess(sent.hash);
-}
-
-/**
- * Submits a Passkey Kit envelope (wallet deploy or a later signed invoke).
- * Prefers the OpenZeppelin relayer when configured; otherwise fee-bumps.
- */
-export async function submitPasskeyKitXdr(xdr: string): Promise<{ hash: string }> {
-  const relayer = relayerServer();
-  if (relayer) {
-    const result = await relayer.send(xdr);
-    if (!result.success) {
-      const message =
-        "error" in result && result.error && typeof result.error === "object" && "message" in result.error
-          ? String(result.error.message)
-          : "The relayer rejected the passkey transaction.";
-      throw new PasskeyKitSubmitError(message);
-    }
-    return { hash: result.hash };
-  }
-  try {
-    const hash = await feeBumpAndSend(xdr);
-    return { hash };
+    throw new SponsorPolicyError("SPONSOR_PENDING", "The wallet transaction is still pending. Retry this request to check its status.", 409);
   } catch (error) {
-    if (error instanceof PasskeyKitSubmitError) {
-      throw error;
-    }
-    // RPC/SDK failures (bad XDR, network, simulation) are submission
-    // failures too -- name them rather than surfacing a bare 500.
-    const detail = error instanceof Error && error.message ? error.message.slice(0, 300) : String(error);
-    throw new PasskeyKitSubmitError(`Could not submit the passkey wallet transaction: ${detail}`);
+    if (error instanceof SponsorPolicyError || error instanceof PasskeyKitSubmitError) throw error;
+    // Leave reservations in place when RPC cannot say whether it accepted the transaction.
+    throw new PasskeyKitSubmitError("Could not submit or verify the wallet transaction.");
   }
 }
 
@@ -242,24 +159,13 @@ export interface PasskeyKitSession {
   contractId: string;
 }
 
-/** What the browser's Passkey Kit record holds about the credential behind
- * a smart wallet: the base64url credential id and the 65-byte uncompressed
- * P-256 public key. Sending it at session time is what lets a later money
- * action verify a fresh WebAuthn assertion server-side (issue #13). */
-export interface PasskeyKitCredentialInput {
-  id: string;
-  /** base64url of the SEC-1 uncompressed point (`0x04 || x || y`). */
-  publicKey: string;
-  transports?: string[];
-}
-
 /**
  * WebAuthn's stored credential key is a COSE_Key, not a raw SEC-1 point --
  * `verifyAuthenticationResponse` decodes the former. Rebuilds an EC2/P-256
  * COSE map (kty 2, alg ES256, crv P-256) from the kit's 65-byte key, or
  * `undefined` when the input is not exactly one uncompressed point.
  */
-function sec1PublicKeyToCose(publicKey: Buffer): Buffer | undefined {
+export function sec1PublicKeyToCose(publicKey: Buffer): Buffer | undefined {
   if (publicKey.length !== 65 || publicKey[0] !== 0x04) {
     return undefined;
   }
@@ -273,33 +179,13 @@ function sec1PublicKeyToCose(publicKey: Buffer): Buffer | undefined {
   return Buffer.from(isoCBOR.encode(map as never));
 }
 
-/** Records the passkey behind a smart wallet so a money action can ask it
- * for a fresh assertion later. Best effort stays deterministic: a malformed
- * key is a `400`, never a silently unstep-up-able account. */
-async function recordPasskeyCredential(db: Db, userId: string, input: PasskeyKitCredentialInput): Promise<void> {
-  const cose = sec1PublicKeyToCose(Buffer.from(input.publicKey, "base64url"));
-  if (!input.id || !cose) {
-    throw new PasskeyKitAccountError("The passkey credential could not be recorded.");
-  }
-  await upsertPasskeyCredential(db, {
-    id: input.id,
-    userId,
-    publicKey: cose.toString("base64url"),
-    // The kit does not expose a signature counter at connect time; a real
-    // authenticator's first assertion only has to advance past this.
-    counter: 0,
-    transports: input.transports ?? [],
-    createdAt: Date.now(),
-  });
-}
-
 /** Issues a Pactly JWT for the `G…` rail behind a Passkey Kit `C…` wallet,
  * creating (or migrating) the users row on first sight. The Face ID step
  * still deploys the smart wallet; deposits and lock use the rail key. */
 export async function sessionForPasskeyKitWallet(
   db: Db,
   contractId: string,
-  credential?: PasskeyKitCredentialInput,
+  credential: { id: string; publicKey: string; counter: number; obsolete: string[]; now: number },
 ): Promise<PasskeyKitSession> {
   if (!StrKey.isValidContract(contractId)) {
     throw new PasskeyKitAccountError();
@@ -342,9 +228,12 @@ export async function sessionForPasskeyKitWallet(
   if (!user) {
     throw new PasskeyKitAccountError();
   }
-  if (credential) {
-    await recordPasskeyCredential(db, user.id, credential);
-  }
+  const stored = saveVerifiedWalletCredential(db, {
+    id: credential.id, userId: user.id, publicKey: credential.publicKey,
+    counter: credential.counter, transports: [], createdAt: credential.now,
+  }, contractId);
+  if (!stored) throw new PasskeyKitAccountError("The wallet assertion was already used.");
+  for (const id of credential.obsolete) deleteWalletCredential(db, user.id, id);
   return { token: await issuePactlyJwt(railAddress), walletAddress: railAddress, contractId };
 }
 

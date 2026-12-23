@@ -154,7 +154,7 @@ export function CashOutPage() {
           title="Cash out"
           lede="Sign in to move your released money to your bank."
         />
-        <SignInPanel onSignedIn={setSession}  />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }

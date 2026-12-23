@@ -72,7 +72,7 @@ Everything below the escrow layer — discovery, provider profiles, the booking 
 
 **What we found, live, on 2026-09-20:** the installed `@trustless-work/escrow-js@1.0.0-beta.1` package hardcodes both its `development` and `mainNet` base URLs to `https://beta.api.trustlesswork.com` — `https://dev.api.trustlesswork.com`, which Trustless Work's own docs separately describe as a testnet host, doesn't exist in this package at all. A direct `deploy()` call against `dev.api.trustlesswork.com` returned a bare `404`; the same call against `beta.api.trustlesswork.com` reached the real route and returned a structured `401 AUTH_INVALID_CREDENTIAL` — i.e. the right door, wrong key. `TRUSTLESS_WORK_API_URL` is now set to `beta.api.trustlesswork.com` (`.env` and `.env.example`). What's left is reissuing or re-verifying the operator API key from [dapp.trustlesswork.com](https://dapp.trustlesswork.com) against that host, then re-running this same check.
 
-Nothing about this affects the parts of the demo that don't need a real key: discovery, provider profiles, and holding a slot all work today with zero configuration (see [What's built](#whats-built)).
+Nothing about this affects the parts of the demo that don't need a real key: discovery, provider profiles, and holding a slot all work today with zero configuration (see [What's built](#whats-built)). The steps after that can be developed against a local fake with [`npm run dev:fake`](#without-a-trustless-work-key); that says nothing about whether the real service accepts them.
 
 ## Demo scenario
 
@@ -96,7 +96,7 @@ The hero story: **Aisha**, a client abroad, locks a meaningful deposit for an in
 echo "ESCROW_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" >> .env
 ```
 
-A real, funded Trustless Work operator key is needed for the deposit lock/fund/complete/approve/release/dispute/resolve steps to actually work — see [Trustless Work variables](#trustless-work-variables) below and [Live status](#live-status) above. Without one, discovery, provider profiles and holding a slot still work; every escrow action after that refuses up front with `503 ESCROW_UNAVAILABLE`.
+A real, funded Trustless Work operator key is needed for the deposit lock/fund/complete/approve/release/dispute/resolve steps to actually work — see [Trustless Work variables](#trustless-work-variables) below and [Live status](#live-status) above. Without one, discovery, provider profiles and holding a slot still work; every escrow action after that refuses up front with `503 ESCROW_UNAVAILABLE`. To work on those screens with no key, use [`npm run dev:fake`](#without-a-trustless-work-key).
 
 ### Install and run
 
@@ -111,6 +111,41 @@ npm run dev                 # backend + frontend together
 - Frontend: <http://localhost:5173> shows the landing page; <http://localhost:5173/discover> shows the Discover page with the seeded providers.
 
 The backend reads every variable once in `backend/src/config.ts` and exits, naming the variable, if one is missing from `.env`.
+
+#### Audit log
+
+Every step that moves money and every admin action is stored in `audit_log`, an append-only table in which each entry carries the hash of the one before it. To check it:
+
+```bash
+npm run -w backend audit:verify                                # the configured database
+npm run -w backend audit:verify -- --db backup.db              # any other file; opened read-only
+npm run -w backend audit:verify -- --expect <seq>:<hash>       # also detects a log that was cut short
+```
+
+The command exits with 1 and names the first broken entry. A log that lost its newest entries, for example after restoring a backup, still looks intact on its own. Note down `GET /admin/audit/head` somewhere outside the database from time to time and pass it as `--expect`.
+
+#### End-to-end tests of the escrow contract
+
+```bash
+npm run e2e                 # needs Docker or Podman running, and Rust
+```
+
+This builds `contracts/escrow/`, deploys it with a test token to a throwaway Stellar network in a container, and runs the tests in `backend/e2e/` against it. It never touches testnet and needs no `.env`. Without a running container runtime it prints that it was skipped and exits successfully. The first run downloads the network image.
+
+#### Without a Trustless Work key
+
+```bash
+npm run dev:fake            # same as `npm run dev`, with a local fake in place of Trustless Work
+```
+
+This starts an in-memory stand-in for the Trustless Work API next to the backend and points the escrow adapter and the reconciler at it, whatever the `TRUSTLESS_WORK_*` variables in `.env` say. Lock, fund, complete, approve, release, dispute and resolve then work without a key. No escrow is created and no money moves.
+
+- **Still real:** the anchor deposit and the USDC trustline check that come before a lock. Both need `ANCHOR_HOME_DOMAIN` to be reachable.
+- **Resolving a dispute** needs your own wallet in both `PACTLY_ADMIN_WALLETS` and `TRUSTLESS_WORK_PLATFORM_ADDRESS`. Set them before the lock, because an escrow keeps the resolver it was created with.
+- **Stopping it forgets every escrow.** Bookings locked before a restart stay in the database but can't move any further, so run `npm run demo:reset` afterwards.
+- **Test network only:** it refuses to start with any other network passphrase.
+
+What the fake assumes about the real service is listed in [`ASSUMPTIONS.md`](backend/test/fakeTrustlessWork/ASSUMPTIONS.md).
 
 #### `npm run demo:reset`
 
@@ -140,11 +175,23 @@ This is what it prints on a fresh clone, right after `cp .env.example .env` (eve
   PACTLY_ADMIN_WALLETS = (not set)
   TRUSTLESS_WORK_PLATFORM_ADDRESS = (not set)
 [demo:reset] Trustless Work variables are incomplete -- discovery, profiles and holding a slot still work; locking, funding, completing, releasing and resolving a deposit will 503 ESCROW_UNAVAILABLE until TRUSTLESS_WORK_API_URL, TRUSTLESS_WORK_API_KEY and TRUSTLESS_WORK_PLATFORM_ADDRESS are all set (see .env.example).
-[demo:reset] if `npm run dev` is already running, restart the backend so it picks up the fresh database.
 [demo:reset] ready
 ```
 
-**If `npm run dev` is already running when you reset, restart the backend afterward.** It still has the old (now-deleted) database file open and keeps reading/writing it, so the freshly seeded data never shows up until it reopens the new one — the command's own last line says so.
+**Stop `npm run dev` before you reset.** A running backend keeps the database file open, so deleting it underneath would leave the backend serving the old data. While the backend is running, the reset refuses, names the backend's pid and changes nothing.
+
+#### Database upkeep
+
+The backend runs SQLite in write-ahead-log mode with a busy timeout, so the runner's background writes and request writes queue for each other instead of failing. It checks the file's integrity at startup and every `PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES` (default 6 h); if the file is damaged it stops with a message naming the restore command. Set `PACTLY_BACKUP_DIR` to have it write a consistent online backup every `PACTLY_BACKUP_INTERVAL_MINUTES` (default 60), keeping the newest `PACTLY_BACKUP_KEEP` (default 24).
+
+```bash
+npm run -w backend db:backup                     # one backup now, safe while the backend is running
+npm run -w backend db:backup -- ./my-copy.sqlite # ...or to a file you name
+npm run -w backend db:check                      # full integrity check of the live database
+npm run -w backend db:restore -- <backup file>   # stop the backend first
+```
+
+`db:restore` first checks the backup's integrity, and refuses a backup written by a newer version. A backup from an older version is migrated forward. The database it replaces is kept beside it as `<name>.before-restore-<time>`.
 
 Running it again is safe: the same categories, providers and slots come back, never duplicated. Set `SEED_PROVIDER_WALLET=G...` and `SEED_ADMIN_WALLET=G...` in `.env` first (see [Wallets and roles](#wallets-and-roles)) so the printed report tells you whether your own provider/admin wallets are actually wired up before you rehearse.
 
@@ -274,7 +321,11 @@ SEP-6 is the local-currency rail. SEP-10/12/38 exist to open that deposit honest
 
 **Applying creates the profile, unapproved.** "List your shop" writes an application *and* an unapproved profile at once, so the applicant's panel opens immediately (with a pending banner) and slots can be set before approval; the marketplace and search already filter on `is_approved`, so nothing leaks. Approval flips one bit. Cost: rejected profiles stay in the table (unlisted) rather than being deleted.
 
-**A stateless deployment on purpose.** The live app runs the whole backend as one Vercel function with SQLite on `/tmp`: a cold start reseeds the demo listings and forgets bookings. That is fine for a judged demo and costs nothing; a persistent database is the first thing to change for real users.
+**One SQLite file in Vercel Blob.** The live app runs the whole backend as one Vercel function (`api/index.ts`). Its state is a single SQLite file stored in Vercel Blob (`pactly/state.sqlite`); only the first deployment seeds the demo listings, and bookings survive cold starts. Each request downloads the file into its own `/tmp` copy, runs, and uploads the copy back only if the request actually changed it, so a read-only request never uploads. The upload is conditional on the file's ETag still matching the downloaded one (`api/storage.ts`), so two overlapping requests cannot overwrite each other:
+- a request that only touched the database is replayed against the newer file;
+- a request that had already called an external service (a submitted transaction, an anchor deposit) is never run twice. Its row changes are recorded next to the database (`pactly/state.sqlite.outcomes/`) and merged into the newer file, and a real conflict is reported to the client as `409 STATE_CONFLICT`.
+
+The client's response is held back until the upload succeeds. A short lease (`pactly/state.sqlite.lease`) makes writing requests take turns, but it is best-effort and never blocks a request for long. A downloaded file that is truncated or not a database is refused with `503`, and nothing is uploaded over it. Cost: every request transfers the whole file, and writes are serialised through one object. That is fine at demo scale; a hosted database is the first thing to change for real users.
 
 ### Technical challenges and how we solved them
 
@@ -412,3 +463,26 @@ As required by the hackathon, planning and delivery were run with BMAD Method sk
 | bmad-build | `.claude/skills/bmad-build/SKILL.md` |
 | bmad-correct-course | `.claude/skills/bmad-correct-course/SKILL.md` |
 | bmad-retrospective | `.claude/skills/bmad-retrospective/SKILL.md` |
+
+### Passkey wallet fee sponsorship
+
+The Node API uses a dedicated payer, validates each authorized operation, and
+records a fee reservation in SQLite before submitting it. Set
+`PASSKEY_SPONSOR_MAX_FEE` and `PASSKEY_SPONSOR_DAILY_BUDGET` in stroops.
+The budget day uses UTC. The ledger records pending submissions conservatively
+until RPC reports their final fee. Deployments are throttled by IP and
+authenticated calls by wallet. Only the configured deployer and wallet Wasm
+are accepted. Set `PASSKEY_SPONSORED_CALLS` to exact `contract:method` pairs for
+any other Pactly calls you want to sponsor.
+
+The Vercel snapshot adapter has no transactional shared balance and returns
+sponsorship unavailable. Run the sponsorship endpoint on the Node backend
+with persistent SQLite. External relayer fee calculation is outside the
+backend's reservation and is no longer used by this endpoint.
+Passkey Kit sign-in uses `/auth/passkey-kit/session/options` followed by
+`/auth/passkey-kit/session/verify`. Configure `PACTLY_RP_ID` and
+`PACTLY_RP_ORIGIN` for the browser origin, and `PASSKEY_WALLET_WASM_HASH`
+when deploying a different approved wallet build. The API checks the Wasm
+and live signer against the configured network. Use the Node backend with
+persistent SQLite so every instance sees challenges consumed by other
+requests. The Vercel snapshot adapter returns 503 for these two routes.

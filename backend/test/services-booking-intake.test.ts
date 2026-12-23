@@ -29,7 +29,12 @@ import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getBookingById, recordDeploySubmission, updateEscrowContractId, updateEscrowStateSync } from "../src/db/bookings.js";
 import { setProviderProfileIntakeQuestions } from "../src/db/providerProfiles.js";
 import type { EscrowAdapter } from "../src/escrow/interface.js";
-import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedProviderProfile, USDC_READY_WALLET_DEPS } from "./helpers.js";
+
+const EMPTY_WALLET_LOCK_DEPS = {
+  usdcTrustline: USDC_READY_WALLET_DEPS,
+  readUsdcBalance: async () => "0",
+};
 
 const FAKE_USDC_DEPS = {
   resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE00000000000000000000000000000000000000000" }),
@@ -276,9 +281,9 @@ test("#148: a blank optional answer does not block the lock", async () => {
   const result = openTestDatabase();
   try {
     const { bookingId } = await holdWith(result, { "q-allergies": "Peanuts" });
-    // Past the intake check, this test fixture has no anchor deposit, so the
-    // lock's very next rule refuses it -- proving the intake check passed.
-    await assert.rejects(() => lockDeposit(result.db, bookingId, unreachableEscrowAdapter()), ShortDepositError);
+    // Past the intake check, this wallet holds no USDC, so the lock's next
+    // rule refuses it -- proving the intake check passed.
+    await assert.rejects(() => lockDeposit(result.db, bookingId, unreachableEscrowAdapter(), EMPTY_WALLET_LOCK_DEPS), ShortDepositError);
   } finally {
     closeDatabase(result);
   }
@@ -290,7 +295,7 @@ test("#148: an answer the client fills in after the hold lets the lock past the 
     const { bookingId, clientWalletAddress } = await holdWith(result, undefined);
     await assert.rejects(() => lockDeposit(result.db, bookingId, unreachableEscrowAdapter()), IntakeAnswersIncompleteError);
     await updateIntakeAnswers(result.db, bookingId, clientWalletAddress, { "q-allergies": "None" });
-    await assert.rejects(() => lockDeposit(result.db, bookingId, unreachableEscrowAdapter()), ShortDepositError);
+    await assert.rejects(() => lockDeposit(result.db, bookingId, unreachableEscrowAdapter(), EMPTY_WALLET_LOCK_DEPS), ShortDepositError);
   } finally {
     closeDatabase(result);
   }
@@ -308,7 +313,7 @@ test("#148: a shop with no intake questions locks exactly as before", async () =
       FAKE_USDC_DEPS,
     );
     assert.deepEqual(hold.intakeAnswers, []);
-    await assert.rejects(() => lockDeposit(result.db, hold.bookingId, unreachableEscrowAdapter()), ShortDepositError);
+    await assert.rejects(() => lockDeposit(result.db, hold.bookingId, unreachableEscrowAdapter(), EMPTY_WALLET_LOCK_DEPS), ShortDepositError);
   } finally {
     closeDatabase(result);
   }

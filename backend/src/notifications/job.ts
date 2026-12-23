@@ -7,7 +7,9 @@ import type { Db } from "../db/client.js";
 import { notifications } from "../db/schema.js";
 import { logger } from "../observability/logger.js";
 import { defaultMetrics } from "../observability/metrics.js";
+import { getBookingById } from "../db/bookings.js";
 import {
+  BOOKING_CLIENT_EMAIL,
   listDueNotifications,
   parsePayload,
   type NotificationRow,
@@ -50,16 +52,20 @@ export async function processNotifications(
       continue;
     }
     const attempts = row.attempts + 1;
+    const recipientAddress =
+      row.recipientAddress === BOOKING_CLIENT_EMAIL
+        ? ((await getBookingById(db, row.bookingId))?.clientEmail ?? null)
+        : row.recipientAddress;
     const notification = {
       id: row.id,
       kind: row.kind as NotificationRow["kind"],
       bookingId: row.bookingId,
       recipientWallet: row.recipientWallet,
-      recipientAddress: row.recipientAddress,
+      recipientAddress,
       payload: parsePayload(row),
     };
 
-    if (!row.recipientAddress) {
+    if (!recipientAddress) {
       // Edge case: a recipient with no contact address is abandoned cleanly
       // rather than retried forever.
       await db

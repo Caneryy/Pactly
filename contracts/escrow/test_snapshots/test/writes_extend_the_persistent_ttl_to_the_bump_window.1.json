@@ -55,7 +55,7 @@
                     "symbol": "Booking"
                   },
                   {
-                    "bytes": "c109c5a62e961d4eb4a57e3164f4abc8"
+                    "bytes": "11111111111111111111111111111111"
                   }
                 ]
               },
@@ -68,6 +68,14 @@
                     },
                     "val": {
                       "i128": "1"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "appointment_at"
+                    },
+                    "val": {
+                      "u64": "0"
                     }
                   },
                   {
@@ -88,10 +96,30 @@
                   },
                   {
                     "key": {
+                      "symbol": "dispute_opener"
+                    },
+                    "val": "void"
+                  },
+                  {
+                    "key": {
+                      "symbol": "disputed_at"
+                    },
+                    "val": "void"
+                  },
+                  {
+                    "key": {
                       "symbol": "professional"
                     },
                     "val": {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "reschedule_count"
+                    },
+                    "val": {
+                      "u32": 0
                     }
                   },
                   {

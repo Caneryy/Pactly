@@ -310,7 +310,7 @@ export function BookingActions({
       const built = await build(assertionToken);
       let signedXdr: string;
       try {
-        signedXdr = await signXdr(built.unsignedXdr, session.walletAddress);
+        signedXdr = await signXdr(built.unsignedXdr, session.walletAddress, assertionToken);
       } catch {
         setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
         return;

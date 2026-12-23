@@ -13,7 +13,6 @@
  */
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { providerProfiles } from "../db/schema.js";
 
 import { listBookingRowsForProvider } from "../db/bookings.js";
 import {
@@ -24,14 +23,13 @@ import {
   listApprovedProviderProfiles,
   listApprovedProviderProfilesForDiscover,
   setProviderProfileBookingsPaused,
-  setProviderProfileSuspension,
+  setProviderProfileSuspensionSync,
   updateProviderProfileRules,
   updateProviderProfileText as persistProviderProfileText,
   updateProviderProfileTimezone,
   type ProviderProfileRow,
 } from "../db/providerProfiles.js";
 import {
-  closeSlotsInRange,
   listFutureSlots,
   listWeeklyPatternSlotsByProvider,
   replaceFutureSlots,
@@ -39,7 +37,9 @@ import {
 } from "../db/availabilitySlots.js";
 import { listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
 import { getCategoryById, getCategoryBySlug, listCategories, listVisibleCategories, type CategoryRow } from "../db/categories.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
+import { providerProfiles } from "../db/schema.js";
 import {
   assertBreaksWithinRanges,
   filterSlotsOutsideBreaks,
@@ -51,7 +51,7 @@ import {
 } from "./availability.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
 import { type PublicDayHours, buildPublicHours } from "./publicHours.js";
-import { isValidTimeZone } from "./timezone.js";
+import { isValidTimeZone, zonedClock } from "./timezone.js";
 import { listProviderBreaks, replaceProviderBreaks } from "../db/providerBreaks.js";
 
 /** Pactly's only supported asset for now (matches `services/booking.ts`'s
@@ -239,6 +239,7 @@ export interface ProviderRulesInput {
 export interface IntakeAnswerInput {
   questionId: string;
   answer: string | null;
+  /** Omitted means the question may be left blank. */
   isOptional?: boolean;
 }
 
@@ -385,44 +386,6 @@ const SLOT_BOUNDARY_SECONDS = 15 * 60;
 const MAX_FUTURE_SLOTS = 500;
 const MAX_DAYS_AHEAD = 60;
 const PUBLIC_SLOTS_WINDOW_SECONDS = 30 * 24 * 60 * 60;
-
-/** Validates that a break fits entirely within a weekday's opening hours.
- * A break may touch the exact opening or closing minute.
- * Returns a details object naming the offending values -- empty means valid.
- */
-export function validateBreakAgainstOpeningHours(
-  breakInfo: { weekday: number; startMinute: number; endMinute: number },
-  sessionLengthMinutes: number,
-  now: number = Math.floor(Date.now() / 1000),
-  timezone?: string,
-): Record<string, unknown> {
-  const details: Record<string, unknown> = {};
-  const tz = timezone ?? "Europe/Istanbul";
-  const profileNow = now;
-  // Determine the date range for the break's weekday.
-  const targetWeekday = breakInfo.weekday; // 0=Sun, 1=Mon, ..., 6=Sat
-  const nowDate = new Date(profileNow * 1000);
-  nowDate.setUTCMinutes(0, 0, 0);
-  const daysSince = (targetWeekday - nowDate.getUTCDay() + 7) % 7;
-  const weekStart = profileNow + daysSince * 24 * 60 * 60;
-  const weekEnd = weekStart + 7 * 24 * 60 * 60; // next weekday start
-  // For now, we'll validate against the session length and basic bounds.
-  // The full working hours determination would need the shop's schedule.
-  // Minimum check: break must not start before opening or end after closing.
-  // Since we don't have explicit opening hours here, we validate that the break
-  // fits within a reasonable range based on the session pattern.
-  const sessionSeconds = sessionLengthMinutes * 60;
-  // Check that end minute is after start minute (allow touching)
-  if (breakInfo.endMinute <= breakInfo.startMinute) {
-    details.breakFormat = "Break end minute must be after start minute.";
-  }
-  // Check that break doesn't extend beyond a reasonable range (7 days from now)
-  const maxStartsAt = profileNow + MAX_DAYS_AHEAD * 24 * 60 * 60;
-  if (breakInfo.startMinute > maxStartsAt || breakInfo.endMinute > maxStartsAt) {
-    details.breakRange = "Break extends beyond the allowed horizon.";
-  }
-  return details;
-}
 
 /** The availability grid's bounds (the spec's I/O matrix): every slot must
  * be in the future, at most 60 days out, on a 15-minute boundary, and not
@@ -796,22 +759,15 @@ export async function setProviderBreaks(
   if (!profile) {
     throw new NotAProviderError();
   }
-  const futureSlots = await listFutureSlots(db, profile.id, { now });
-  const validatedBreaks = validateBreaks(rawBreaks);
-  const ranges = workingRangesForSlots(
-    futureSlots.map((slot) => slot.startsAt),
-    profile.sessionLengthMinutes,
-    profile.timezone,
+  const breaks = validateBreaks(rawBreaks);
+  const futureStarts = (await listFutureSlots(db, profile.id, { now })).map((slot) => slot.startsAt);
+  assertBreaksWithinRanges(
+    breaks,
+    workingRangesForSlots(futureStarts, profile.sessionLengthMinutes, profile.timezone),
   );
-  assertBreaksWithinRanges(validatedBreaks, ranges);
 
-  await replaceProviderBreaks(db, profile.id, validatedBreaks);
-  await replaceFutureSlots(
-    db,
-    profile.id,
-    filterSlotsOutsideBreaks(futureSlots.map((slot) => slot.startsAt), profile.timezone, validatedBreaks),
-    now,
-  );
+  await replaceProviderBreaks(db, profile.id, breaks);
+  await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(futureStarts, profile.timezone, breaks), now);
   return getOwnProviderProfile(db, walletAddress, now);
 }
 
@@ -853,69 +809,37 @@ export interface UpdateProviderAvailabilityInput {
 export async function updateProviderAvailability(
   db: Db,
   walletAddress: string,
-  input: UpdateProviderAvailabilityInput | number[],
+  input: UpdateProviderAvailabilityInput,
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<ProviderProfileView> {
   const profile = await getProviderProfileByWallet(db, walletAddress);
   if (!profile) {
     throw new NotAProviderError();
   }
-  const slots = Array.isArray(input) ? input : input.slots;
-  const weekday = Array.isArray(input) ? undefined : input.weekday;
-  // When a specific weekday is given, only modify slots that fall on that
-  // weekday; all other weekdays remain untouched.
-  if (weekday !== undefined && weekday >= 0 && weekday <= 6) {
-    // Compute the date range for the requested weekday in the provider's timezone.
-    const tz = profile.timezone ?? "Europe/Istanbul";
-    const nowDate = new Date(now * 1000);
-    nowDate.setUTCMinutes(0, 0, 0);
-    const targetWeekday = weekday; // 0=Sun, 1=Mon, ..., 6=Sat
-    // Find the next occurrence of this weekday.
-    const daysUntil = (targetWeekday - nowDate.getUTCDay() + 7) % 7;
-    const weekStart = Math.floor((nowDate.getTime() / 1000) + daysUntil * 24 * 60 * 60);
-    const weekEnd = weekStart + 7 * 24 * 60 * 60; // inclusive end (next weekday start)
-    // Filter slots to only those within this weekday's range.
-    const weekdaySlots = slots.filter((slot) => {
-      return slot >= weekStart && slot < weekEnd;
-    });
-    // Validate that the weekday slots don't overlap with existing slots on the same day.
-    const existingWeekdaySlots = await listFutureSlots(db, profile.id, { now });
-    const existingWeekday = existingWeekdaySlots
-      .map((slot) => slot.startsAt)
-      .filter((slot) => slot >= weekStart && slot < weekEnd);
-    // Merge: keep existing slots, add new ones, reject overlaps.
-    const allSlots = [...new Set([...existingWeekday, ...weekdaySlots])].sort((a, b) => a - b);
-    // Check for overlaps within the new slots against each other and existing.
-    const sessionSeconds = profile.sessionLengthMinutes * 60;
-    const sorted = [...allSlots];
-    const overlapping: number[] = [];
-    for (let i = 1; i < sorted.length; i += 1) {
-      const current = sorted[i]!;
-      const previous = sorted[i - 1]!;
-      if (current - previous < sessionSeconds) {
-        overlapping.push(current);
-      }
-    }
-    if (overlapping.length > 0) {
-      throw new InvalidAvailabilitySlotsError({
-        invalid: overlapping,
-        message: "Some slots overlap on the same weekday.",
-      });
-    }
-    // Replace only the slots for this weekday, preserving all other weekdays.
-    // Remove existing slots for this weekday, then add the new ones.
-    await closeSlotsInRange(db, profile.id, weekStart, weekEnd, now);
-    await replaceFutureSlots(db, profile.id, weekdaySlots, now);
-  } else {
-    // No weekday specified: replace all future slots as before.
-    const details = validateAvailabilitySlots(slots, profile.sessionLengthMinutes, now);
-    if (Object.keys(details).length > 0) {
-      throw new InvalidAvailabilitySlotsError(details);
-    }
-    // Issue #65: a slot inside one of the shop's own breaks is never offered.
-    const breaks = await listProviderBreaks(db, profile.id);
-    await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(slots, profile.timezone, breaks), now);
+  const { slots, weekday } = input;
+  // With a weekday, only that weekday (in the shop's own timezone) is
+  // replaced; every other day's slots are carried over untouched.
+  const isTargetDay = (startsAt: number) =>
+    weekday === undefined || zonedClock(startsAt, profile.timezone).weekday === weekday;
+  const requested = weekday === undefined ? slots : slots.filter((slot) => Number.isInteger(slot) && isTargetDay(slot));
+  const details = validateAvailabilitySlots(requested, profile.sessionLengthMinutes, now);
+  if (Object.keys(details).length > 0) {
+    throw new InvalidAvailabilitySlotsError(details);
   }
+  const kept =
+    weekday === undefined
+      ? []
+      : (await listFutureSlots(db, profile.id, { now }))
+          .map((slot) => slot.startsAt)
+          .filter((startsAt) => !isTargetDay(startsAt));
+  // Issue #65: a slot inside one of the shop's own breaks is never offered.
+  const breaks = await listProviderBreaks(db, profile.id);
+  await replaceFutureSlots(
+    db,
+    profile.id,
+    [...kept, ...filterSlotsOutsideBreaks(requested, profile.timezone, breaks)],
+    now,
+  );
   return getOwnProviderProfile(db, walletAddress, now);
 }
 
@@ -955,7 +879,7 @@ export function validateProviderProfileText(input: ProviderProfileTextInput): Re
   if (input.noticeText !== undefined && typeof input.noticeText !== "string") {
     details.noticeText = "Notice text must be a string.";
   }
-  if (input.noticeEndDate !== undefined && (typeof input.noticeEndDate !== "number" || isNaN(input.noticeEndDate))) {
+  if (input.noticeEndDate !== undefined && !Number.isFinite(input.noticeEndDate)) {
     details.noticeEndDate = "Notice end date must be a number.";
   }
   if (
@@ -1009,8 +933,8 @@ export async function updateProviderProfile(
     languages: JSON.stringify([...new Set(input.languages.map((language) => language.trim()))]),
     sessionLengthMinutes: input.sessionLengthMinutes,
     location: input.location.trim(),
-    noticeText: (input.noticeText ?? profile.noticeText ?? "").trim(),
-    noticeEndDate: input.noticeEndDate ?? profile.noticeEndDate ?? 0,
+    noticeText: input.noticeText?.trim(),
+    noticeEndDate: input.noticeEndDate,
   });
   return getOwnProviderProfile(db, walletAddress, now);
 }
@@ -1047,6 +971,7 @@ export async function suspendProviderProfile(
   db: Db,
   id: string,
   reason: string,
+  adminWallet: string,
   now: number = Date.now(),
 ): Promise<ProviderProfileView> {
   const profile = await loadProfileOrThrow(db, id);
@@ -1056,16 +981,32 @@ export async function suspendProviderProfile(
       reason: `Give a reason between 1 and ${MAX_SUSPENSION_REASON} characters.`,
     });
   }
-  await setProviderProfileSuspension(db, profile.id, { suspendedAt: now, reason: cleanReason });
+  auditedTransaction(db, (tx) => {
+    setProviderProfileSuspensionSync(tx, profile.id, { suspendedAt: now, reason: cleanReason });
+    appendAuditEntrySync(tx, {
+      actorWallet: adminWallet,
+      role: "admin",
+      action: "admin.suspend-provider",
+      target: { type: "provider", id: profile.id },
+    });
+  });
   return getOwnProviderProfile(db, profile.walletAddress);
 }
 
 /** `POST /admin/providers/:id/unsuspend`: clears the suspension (and its
  * reason), putting the shop back into discovery unchanged. Idempotent --
  * unsuspending a shop that is not suspended is a no-op. */
-export async function unsuspendProviderProfile(db: Db, id: string): Promise<ProviderProfileView> {
+export async function unsuspendProviderProfile(db: Db, id: string, adminWallet: string): Promise<ProviderProfileView> {
   const profile = await loadProfileOrThrow(db, id);
-  await setProviderProfileSuspension(db, profile.id, null);
+  auditedTransaction(db, (tx) => {
+    setProviderProfileSuspensionSync(tx, profile.id, null);
+    appendAuditEntrySync(tx, {
+      actorWallet: adminWallet,
+      role: "admin",
+      action: "admin.unsuspend-provider",
+      target: { type: "provider", id: profile.id },
+    });
+  });
   return getOwnProviderProfile(db, profile.walletAddress);
 }
 

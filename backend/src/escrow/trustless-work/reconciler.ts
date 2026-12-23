@@ -46,7 +46,7 @@ import {
   type SingleReleaseMilestone,
 } from "@trustless-work/escrow-js";
 
-import { callTrustlessWork } from "./client.js";
+import { callTrustlessWork, TRUSTLESS_WORK_TIMEOUT_MS } from "./client.js";
 import { EscrowConfigError, EscrowRequestError } from "./errors.js";
 import { config } from "../../config.js";
 import {
@@ -72,6 +72,7 @@ import {
   type EscrowDisputeResolutionRow,
 } from "../../db/escrowDisputeResolutions.js";
 import type { BookingRow } from "../../db/bookings.js";
+import { appendAuditEntrySync, auditedTransaction } from "../../db/auditLog.js";
 import type { Db, DbOrTx } from "../../db/client.js";
 import type { DisputeOutcome, EscrowState } from "../../db/schema.js";
 import { recordReconcilerAnomalySync } from "../../db/reconcilerAnomalies.js";
@@ -454,7 +455,7 @@ export async function processEscrowRow(
     // awaited write actually ran (mirrors `chain/event-worker.ts`'s
     // `processEvent`). Left outside the `try` above on purpose -- see this
     // function's own note by that block.
-    const result = db.transaction((tx) => {
+    const result = auditedTransaction(db, (tx) => {
       const inserted = insertEscrowProcessedEventIfNewSync(tx, {
         bookingId: booking.id,
         contractId: row.contractId,
@@ -494,6 +495,20 @@ export async function processEscrowRow(
           now: nowSec,
         });
       }
+      if (inserted) {
+        appendAuditEntrySync(tx, {
+          actorWallet: null,
+          role: "system",
+          action: `chain.${toApply.action}`,
+          target: { type: "booking", id: booking.id },
+          detail: {
+            contractId: row.contractId,
+            ledgerSeq: row.lastLedgerSeq,
+            amount: toApply.amount.toString(),
+            escrowState: toApply.escrowState,
+          },
+        });
+      }
       return { inserted, wrote };
     });
     outcome = !result.inserted ? "duplicate" : result.wrote ? "applied" : "none";
@@ -516,6 +531,7 @@ export interface EscrowReadDeps {
   apiKey: string;
   platformId: string;
   platformAddress: string;
+  timeoutMs: number;
   listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
 }
 
@@ -524,6 +540,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
+  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
 
   let client: TrustlessWorkClient | undefined;
   const getClient = (): TrustlessWorkClient => {
@@ -539,7 +556,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
           "reconciler (see .env.example).",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey });
+    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
     return client;
   };
 
@@ -548,6 +565,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
     apiKey,
     platformId,
     platformAddress,
+    timeoutMs,
     listEscrows: overrides.listEscrows ?? ((params) => getClient().rest.listEscrows(params)),
   };
 }
@@ -570,12 +588,21 @@ export async function fetchOwnedEscrows(
   contractIds: string[],
 ): Promise<EscrowSummary[]> {
   const rows: EscrowSummary[] = [];
+  let pagesFollowed = 0;
   for (let start = 0; start < contractIds.length; start += LIST_ESCROWS_CHUNK_SIZE) {
     const chunk = contractIds.slice(start, start + LIST_ESCROWS_CHUNK_SIZE);
     let cursor: string | undefined;
     for (;;) {
-      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }));
+      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }), {
+        idempotentRead: true,
+      });
       rows.push(...page.data);
+      pagesFollowed += 1;
+      if (pagesFollowed >= config.trustlessWorkListMaxPages && page.hasMore) {
+        throw new EscrowRequestError(
+          `Trustless Work's listEscrows kept returning hasMore after ${config.trustlessWorkListMaxPages} pages`,
+        );
+      }
       if (!page.hasMore || !page.nextCursor) break;
       if (page.nextCursor === cursor) {
         // A page claiming more data exists, at the exact same cursor it

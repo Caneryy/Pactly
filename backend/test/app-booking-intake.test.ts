@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Issues #146, #147 and #148 at the HTTP boundary.
  *
@@ -30,7 +31,7 @@ const CONTRACT_ID = "CFAKECONTRACT0000000000000000000000000000000000000";
 const SECRET_ANSWER = "Severe peanut allergy";
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 
