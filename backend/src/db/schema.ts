@@ -586,6 +586,24 @@ export const reviews = sqliteTable("reviews", {
   rating: integer("rating").notNull(),
   comment: text("comment").notNull().default(""),
   createdAt: integer("created_at").notNull(),
+  /** Issue #358: the shop's one public reply, editable for a short window. */
+  replyText: text("reply_text"),
+  replyAt: integer("reply_at"),
+  replyUpdatedAt: integer("reply_updated_at"),
+  /** Issue #358: an admin hid it; hidden reviews are not listed or averaged. */
+  hiddenAt: integer("hidden_at"),
+  hiddenReason: text("hidden_reason"),
+});
+
+/** Issue #358: a shop's or client's report of a review, one per wallet. */
+export const reviewReports = sqliteTable("review_reports", {
+  id: text("id").primaryKey(),
+  reviewId: text("review_id")
+    .notNull()
+    .references(() => reviews.id),
+  reportedByWallet: text("reported_by_wallet").notNull(),
+  reason: text("reason").notNull(),
+  createdAt: integer("created_at").notNull(),
 });
 
 /**

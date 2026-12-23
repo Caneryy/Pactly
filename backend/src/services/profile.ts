@@ -34,7 +34,8 @@ import {
   replaceFutureSlots,
   type AvailabilitySlotRow,
 } from "../db/availabilitySlots.js";
-import { listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
+import { getReviewTotalsByProvider, listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
+import { MIN_REVIEWS_FOR_CARD, summarizeReviews, type ReviewSummary } from "./reviewSummary.js";
 import { getCategoryById, getCategoryBySlug, listCategories, listVisibleCategories, type CategoryRow } from "../db/categories.js";
 import type { Db } from "../db/client.js";
 import {
@@ -511,6 +512,11 @@ export interface ProviderProfileView {
   breaks?: ProviderBreak[];
   /** Issue #3: verified reviews, newest first (the db layer's own order). */
   reviews: ReviewView[];
+  /** Issue #358: average and count of the visible reviews. */
+  reviewSummary: ReviewSummary;
+  /** Issue #358: only on `GET /providers/:id`, true when the signed-in caller
+   * is this shop's owner (so the page can offer the reply form). */
+  viewerIsOwner?: boolean;
 }
 
 /** The one place a `ProviderProfileRow` becomes an HTTP response -- shared
@@ -560,6 +566,7 @@ export function buildProviderProfileView(
     suspensionReason: profile.suspensionReason ?? null,
     slots: slots.map((slot) => (typeof slot === "number" ? slot : slot.startsAt)),
     reviews,
+    reviewSummary: summarizeReviews(reviews),
   };
 }
 
@@ -630,7 +637,10 @@ export async function getPublicProviderProfile(
     isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead),
   );
   const reviewRows = await listReviewsForProvider(db, profile.id);
-  return buildProviderProfileView(profile, category, visibleStarts, reviewRows.map(toReviewView));
+  return {
+    ...buildProviderProfileView(profile, category, visibleStarts, reviewRows.map(toReviewView)),
+    viewerIsOwner: callerWalletAddress !== undefined && callerWalletAddress === profile.walletAddress,
+  };
 }
 
 /** `GET /me/provider`: the caller's own profile, including while
@@ -1120,6 +1130,9 @@ export interface ProviderCardView {
   earliestSlots: number[];
   timeZone: string;
   publicHours: PublicDayHours[];
+  /** Issue #358: average and count, present only once the shop has at least
+   * {@link MIN_REVIEWS_FOR_CARD} visible reviews. */
+  rating: ReviewSummary | null;
 }
 
 /** One approved profile's card shape (the I/O matrix's "List all" row) --
@@ -1132,6 +1145,7 @@ export function buildProviderCardView(
   category: CategoryRow,
   earliestSlots: number[],
   weeklyPatternSlots: number[] = [],
+  rating: ReviewSummary | null = null,
 ): ProviderCardView {
   return {
     id: profile.id,
@@ -1156,7 +1170,13 @@ export function buildProviderCardView(
       profile.sessionLengthMinutes,
       profile.timeZone,
     ),
+    rating,
   };
+}
+
+function cardRating(totals: { count: number; ratingSum: number } | undefined): ReviewSummary | null {
+  if (!totals || totals.count < MIN_REVIEWS_FOR_CARD) return null;
+  return { count: totals.count, average: Math.round((totals.ratingSum / totals.count) * 10) / 10 };
 }
 
 /** Story 3.3's own availability windows (the I/O matrix's "Availability"
@@ -1308,6 +1328,7 @@ export async function listDiscoverProviders(
     );
   }
 
+  const reviewTotals = await getReviewTotalsByProvider(db, profiles.map((profile) => profile.id));
   const cards = profiles.map((profile) => {
     const category = categoryById.get(profile.categoryId);
     if (!category) {
@@ -1320,6 +1341,7 @@ export async function listDiscoverProviders(
       category,
       earliestSlotsByProvider.get(profile.id) ?? [],
       weeklyPatternSlotsByProvider.get(profile.id) ?? [],
+      cardRating(reviewTotals.get(profile.id)),
     );
   });
 

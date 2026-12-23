@@ -707,6 +707,30 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  // Issue #358: a shop's public reply, an admin's hide, and review reports.
+  if (!hasColumn(sqlite, "reviews", "reply_text")) {
+    sqlite.exec(`ALTER TABLE reviews ADD COLUMN reply_text TEXT`);
+  }
+  if (!hasColumn(sqlite, "reviews", "reply_at")) {
+    sqlite.exec(`ALTER TABLE reviews ADD COLUMN reply_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "reviews", "reply_updated_at")) {
+    sqlite.exec(`ALTER TABLE reviews ADD COLUMN reply_updated_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "reviews", "hidden_at")) {
+    sqlite.exec(`ALTER TABLE reviews ADD COLUMN hidden_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "reviews", "hidden_reason")) {
+    sqlite.exec(`ALTER TABLE reviews ADD COLUMN hidden_reason TEXT`);
+  }
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS review_reports (
+    id TEXT PRIMARY KEY,
+    review_id TEXT NOT NULL REFERENCES reviews(id),
+    reported_by_wallet TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (review_id, reported_by_wallet)
+  )`);
   // Issue #261: last, so every column an index names already exists on a
   // database created before that column did.
   createIndexes(sqlite);

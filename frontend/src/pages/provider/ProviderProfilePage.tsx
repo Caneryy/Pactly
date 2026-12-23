@@ -3,6 +3,8 @@ import { Link, useParams, useSearchParams } from "react-router";
 
 import {
   joinWaitlist,
+  replyToReview,
+  reportReview,
   saveShop,
   submitShopReport,
   unsaveShop,
@@ -12,6 +14,7 @@ import {
 import { ApiError } from "../../api/client";
 import { DepositPill } from "../../components/DepositPill";
 import { ProviderHeader } from "../../components/ProviderHeader";
+import { ReviewList } from "../../components/ReviewList";
 import { SlotChip } from "../../components/SlotChip";
 import { TryAmount } from "../../components/TryAmount";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
@@ -28,6 +31,7 @@ export function ProviderProfilePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [session] = useState<Session | undefined>(() => getSession());
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
+  const { data: profile, isLoading, error, refetch: refetchProfile } = usePublicProviderProfile(id, session?.token);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
 
@@ -318,6 +322,31 @@ export function ProviderProfilePage() {
             )}
           </div>
         )}
+
+        <div style={{ marginTop: "var(--space-6)" }}>
+          <ReviewList
+            reviews={profile.reviews}
+            summary={profile.reviewSummary}
+            canReply={Boolean(session) && profile.viewerIsOwner === true}
+            canReport={Boolean(session) && profile.viewerIsOwner !== true}
+            onReply={async (reviewId, text) => {
+              if (!session) return;
+              await replyToReview(reviewId, text, session);
+              await refetchProfile();
+            }}
+            onReport={async (reviewId, reason) => {
+              if (!session) return;
+              try {
+                await reportReview(reviewId, reason, session);
+              } catch (failure) {
+                if (failure instanceof ApiError && failure.code === "REPORT_EXISTS") {
+                  throw new Error("You have already reported this review.");
+                }
+                throw failure;
+              }
+            }}
+          />
+        </div>
 
         {!profile.bookingsPaused && selectedSlot !== undefined && (
           <div style={{ marginTop: "var(--space-6)" }}>

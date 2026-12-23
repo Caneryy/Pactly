@@ -14,6 +14,7 @@ import { EventsPage } from "./pages/me-events/EventsPage";
 import { ResolutionsPage } from "./pages/admin/ResolutionsPage";
 import { ApplicationsPage } from "./pages/admin/ApplicationsPage";
 import { ApplyPage } from "./pages/apply/ApplyPage";
+import { ReviewReportsPage } from "./pages/admin/ReviewReportsPage";
 
 /** The minimal top bar every screen shares (Task list): brand, and the
  * escrow-provenance note DESIGN.md/EXPERIENCE.md require to be visible
@@ -57,6 +58,7 @@ export function App() {
         <Route path="/panel/cash-out" element={<CashOutPage />} />
         <Route path="/admin/resolutions" element={<ResolutionsPage />} />
         <Route path="/admin/applications" element={<ApplicationsPage />} />
+        <Route path="/admin/review-reports" element={<ReviewReportsPage />} />
       </Routes>
     </>
   );
