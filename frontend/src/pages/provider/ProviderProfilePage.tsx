@@ -7,7 +7,9 @@ import {
   submitShopReport,
   unsaveShop,
   useIsShopSaved,
+  useOwnProviderProfile,
   usePublicProviderProfile,
+  useVerifiedSessionBookings,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
 import { DepositPill } from "../../components/DepositPill";
@@ -27,6 +29,12 @@ export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [session] = useState<Session | undefined>(() => getSession());
+  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
+  // The list behind the verified-session count is the shop owner's alone.
+  const { data: ownProfile } = useOwnProviderProfile(session);
+  const isOwner = ownProfile !== undefined && ownProfile.id === id;
+  const verifiedSessionsQuery = useVerifiedSessionBookings(isOwner ? session : undefined);
+  const [showVerifiedSessions, setShowVerifiedSessions] = useState(false);
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
@@ -214,6 +222,17 @@ export function ProviderProfilePage() {
         photoSrc={providerPhotoSrc(profile.id)}
       />
 
+      {isOwner && (
+        <button
+          type="button"
+          className="button-ghost"
+          style={{ marginTop: "var(--space-4)" }}
+          onClick={() => setShowVerifiedSessions(true)}
+        >
+          See verified sessions
+        </button>
+      )}
+
       {profile.bookingsPaused && (
         <div className="banner banner--notice" style={{ marginTop: "var(--space-4)" }}>
           <p>This shop has paused new bookings.</p>
@@ -255,6 +274,14 @@ export function ProviderProfilePage() {
           <div style={{ marginBottom: "var(--space-5)" }}>
             <h2 style={{ fontSize: "var(--text-18)" }}>About this shop</h2>
             <p>{profile.bio}</p>
+          </div>
+        )}
+        {profile.noticeText && (
+          <div style={{ marginBottom: "var(--space-5)" }}>
+            <p style={{ fontSize: "var(--text-14)", color: "var(--color-text-primary)" }}>{profile.noticeText}</p>
+            {profile.noticeEndDate && (
+              <p style={{ fontSize: "var(--text-12)", color: "var(--color-text-secondary)" }}>Expires: {new Date(profile.noticeEndDate * 1000).toLocaleDateString()}</p>
+            )}
           </div>
         )}
         {profile.languages.length > 0 && (
@@ -377,6 +404,30 @@ export function ProviderProfilePage() {
                 Cancel
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {showVerifiedSessions && verifiedSessionsQuery.data && (
+        <div className="modal-overlay" onClick={() => setShowVerifiedSessions(false)}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+            <h2 style={{ marginTop: 0 }}>Verified sessions</h2>
+            <p style={{ color: "var(--color-text-secondary)" }}>
+              The released bookings behind the count. A returned or disputed booking is never in this list.
+            </p>
+            <ul className="review-list">
+              {verifiedSessionsQuery.data.bookings.map((booking) => (
+                <li key={booking.id} className="review-list__item">
+                  <Link to={`/panel/bookings#booking-${booking.id}`}>
+                    {booking.slotStartsAt !== null ? formatSlotDay(booking.slotStartsAt) : "No appointment time"}
+                  </Link>{" · "}
+                  <TryAmount amount={booking.deposit.amount} />
+                </li>
+              ))}
+            </ul>
+            <button type="button" className="button-secondary" onClick={() => setShowVerifiedSessions(false)}>
+              Close
+            </button>
           </div>
         </div>
       )}

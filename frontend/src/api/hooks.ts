@@ -2,10 +2,11 @@
  * for provider/category data. */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiGet, apiPost, apiPut, ApiError, apiDelete } from "./client";
 import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "./client";
 import type {
   ActionResponse,
+  InPersonBalance,
+  IntakeAnswer,
   AdminDisputesResponse,
   BalancePaymentBuildResponse,
   BalancePaymentSubmitResponse,
@@ -51,6 +52,12 @@ import type {
   ShopReportsListResponse,
   ClosedDatesResponse,
   ProviderProfileEditInput,
+  CashOutBalance,
+  CashOutsResponse,
+  StartCashOutResponse,
+  CashOutView,
+  DepositWeekTotals,
+  VerifiedSessionsResponse,
 } from "./types";
 import type { Session } from "../wallet";
 
@@ -156,6 +163,7 @@ export function getQuote(amount: string, refresh = false): Promise<QuoteResponse
 }
 
 const OWN_PROVIDER_KEY = (walletAddress: string | undefined) => ["me", "provider", walletAddress] as const;
+const CLOSED_DATES_KEY = (walletAddress: string | undefined) => ["me", "provider", "closed-dates", walletAddress] as const;
 
 /** `GET /me/provider` -- the signed-in provider's own view, including
  * while unapproved. */
@@ -174,6 +182,20 @@ export interface ProviderRulesInput {
   cancellationWindowHours: number;
   maxBookingDaysAhead: number | null;
   bufferMinutes: number;
+  reminderTiming?: "day-before" | "same-morning";
+}
+
+/** Issue #152: silence/unsilence client reminder on one booking */
+export async function silenceBookingReminder(
+  bookingId: string,
+  silenced: boolean,
+  session?: Session,
+): Promise<{ ok: boolean; silenced: boolean }> {
+  return apiPost<{ ok: boolean; silenced: boolean }>(
+    `/bookings/${bookingId}/silence-reminder`,
+    { silenced },
+    session?.token,
+  );
 }
 
 export function useUpdateProviderRules(session: Session | undefined) {
@@ -225,9 +247,57 @@ export function useUpdateProviderBreaks(session: Session | undefined) {
 export function useUpdateProviderAvailability(session: Session | undefined) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (slots: number[]) => apiPut<ProviderProfile>("/me/provider/availability", { slots }, session?.token),
+    // `weekday` limits the save to that one day of the week; without it every
+    // future slot is replaced.
+    mutationFn: (input: { slots: number[]; weekday?: number }) =>
+      apiPut<ProviderProfile>("/me/provider/availability", input, session?.token),
     onSuccess: (profile) => {
       queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
+    },
+  });
+}
+
+export function useClosedDates(session: Session | undefined) {
+  return useQuery({
+    queryKey: CLOSED_DATES_KEY(session?.walletAddress),
+    queryFn: () => apiGet<ClosedDatesResponse>("/me/provider/closed-dates", session?.token),
+    enabled: Boolean(session),
+    retry: false,
+  });
+}
+
+export function useCloseDate(session: Session | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (date: string) => apiPut<ClosedDatesResponse>(`/me/provider/closed-dates/${date}`, {}, session?.token),
+    onSuccess: (result) => {
+      queryClient.setQueryData(CLOSED_DATES_KEY(session?.walletAddress), result);
+      queryClient.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+}
+
+export function useReopenDate(session: Session | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (date: string) => apiDelete<ClosedDatesResponse>(`/me/provider/closed-dates/${date}`, session?.token),
+    onSuccess: (result) => {
+      queryClient.setQueryData(CLOSED_DATES_KEY(session?.walletAddress), result);
+      queryClient.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+}
+
+/** An approved shop's text edits. The response keeps the original price and
+ * deposit, so the form can show what stayed frozen. */
+export function useUpdateProviderProfile(session: Session | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ProviderProfileEditInput) => apiPut<ProviderProfile>("/me/provider/profile", input, session?.token),
+    onSuccess: (profile) => {
+      queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
+      queryClient.invalidateQueries({ queryKey: ["providers"] });
+      void queryClient.invalidateQueries({ queryKey: PROVIDER_INSIGHTS_KEY(session?.walletAddress) });
     },
   });
 }
@@ -291,8 +361,13 @@ export function rescheduleBooking(bookingId: string, slotStartsAt: number, sessi
   return apiPost<BookingView>(`/bookings/${bookingId}/reschedule`, { slotStartsAt }, session.token);
 }
 
-export function lockDeposit(bookingId: string, session: Session, rebuild = false): Promise<LockResponse> {
-  return apiPost<LockResponse>(`/bookings/${bookingId}/lock`, rebuild ? { rebuild: true } : {}, session.token);
+/** A client releases their own still-unfunded hold. */
+export function cancelHold(bookingId: string, session: Session): Promise<{ ok: true }> {
+  return apiDelete<{ ok: true }>(`/bookings/${bookingId}/hold`, session.token);
+}
+
+export function lockDeposit(bookingId: string, session: Session, rebuild = false, anchorQuoteId?: number): Promise<LockResponse> {
+  return apiPost<LockResponse>(`/bookings/${bookingId}/lock`, { rebuild, anchorQuoteId }, session.token);
 }
 
 export function fundDeposit(bookingId: string, session: Session, assertionToken?: string): Promise<FundResponse> {
@@ -530,6 +605,29 @@ export function submitBalancePayment(bookingId: string, signedXdr: string, sessi
 }
 
 /** The shop declines an unlocked hold on its own slot. */
+/** The opener takes back an unresolved dispute, leaving the deposit where
+ * it was. A dispute that was already resolved is refused by the server. */
+export function withdrawDispute(
+  bookingId: string,
+  session: Session,
+): Promise<{ escrowState: "locked" | "disputed"; withdrawnAt: number | null }> {
+  return apiPost<{ escrowState: "locked" | "disputed"; withdrawnAt: number | null }>(
+    `/bookings/${bookingId}/dispute/withdraw`,
+    {},
+    session.token,
+  );
+}
+
+/** A client's verified review of a released booking (Issue #3). */
+export function createBookingReview(
+  bookingId: string,
+  rating: number,
+  comment: string,
+  session: Session,
+): Promise<{ review: ProviderReview }> {
+  return apiPost<{ review: ProviderReview }>(`/bookings/${bookingId}/review`, { rating, comment }, session.token);
+}
+
 export function declineHold(bookingId: string, session: Session): Promise<{ ok: true }> {
   return apiPost<{ ok: true }>(`/bookings/${bookingId}/decline`, {}, session.token);
 }
@@ -540,6 +638,33 @@ export function markBalancePaidCash(bookingId: string, session: Session): Promis
 
 export function markBookingArrived(bookingId: string, session: Session): Promise<{ ok: true }> {
   return apiPost<{ ok: true }>(`/bookings/${bookingId}/arrived`, {}, session.token);
+}
+
+/** Issue #147: the client changes their intake answers while the booking is
+ * still a hold. Answers are keyed by question id; a question left out keeps
+ * its current answer. Refused `409 INTAKE_LOCKED` once the deposit is
+ * locked, and `400 INVALID_INTAKE_ANSWERS` for a blank required answer. */
+export function updateIntakeAnswers(
+  bookingId: string,
+  answers: Record<string, string>,
+  session: Session,
+): Promise<{ intakeAnswers: IntakeAnswer[] }> {
+  return apiPut<{ intakeAnswers: IntakeAnswer[] }>(`/bookings/${bookingId}/intake`, { answers }, session.token);
+}
+
+/** Issue #149: the shop corrects a cancelled booking's recorded in-person
+ * balance, once. `amount` is an integer string in the asset's smallest
+ * unit. Refused `409 ALREADY_CORRECTED` on a second try. */
+export function correctInPersonBalance(
+  bookingId: string,
+  amount: string,
+  session: Session,
+): Promise<{ inPersonBalance: InPersonBalance }> {
+  return apiPost<{ inPersonBalance: InPersonBalance }>(
+    `/bookings/${bookingId}/balance/in-person/correct`,
+    { amount },
+    session.token,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +821,28 @@ export function useUpdateProviderApplication(session: Session | undefined) {
   });
 }
 
+/** Live deposit preview for the application form: price + rate in, escrow
+ * asset amount out. Pure read, never submits the application itself. */
+export function useApplicationDepositPreview(
+  session: Session | undefined,
+  input: DepositPreviewInput | undefined,
+) {
+  return useQuery({
+    queryKey: [
+      "me",
+      "provider",
+      "application",
+      "deposit-preview",
+      session?.walletAddress,
+      input?.priceAmount,
+      input?.depositRateBps,
+    ],
+    queryFn: () => apiPost<DepositPreviewResponse>("/me/provider/application/deposit-preview", input, session?.token),
+    enabled: Boolean(session && input?.priceAmount && Number.isInteger(input.depositRateBps)),
+    retry: false,
+  });
+}
+
 export function useAdminApplications(session: Session | undefined) {
   return useQuery({
     queryKey: ["admin", "applications", session?.walletAddress],
@@ -712,6 +859,15 @@ export function decideProviderApplication(
   reason?: string,
 ): Promise<{ application: AdminProviderApplication }> {
   return apiPost<{ application: AdminProviderApplication }>(`/admin/applications/${id}/decide`, { outcome, reason }, session.token);
+}
+
+/** Sets the admin-only note on a pending application; an empty note clears it. */
+export function saveProviderApplicationNote(
+  id: string,
+  note: string,
+  session: Session,
+): Promise<{ application: AdminProviderApplication }> {
+  return apiPut<{ application: AdminProviderApplication }>(`/admin/applications/${id}/note`, { note }, session.token);
 }
 
 // ---------------------------------------------------------------------------
@@ -786,6 +942,21 @@ export async function unsaveShop(providerProfileId: string, token: string): Prom
   return apiDelete<UnsaveShopResponse>(`/providers/${providerProfileId}/save`, token);
 }
 
+/** A client asks to be notified when the shop next offers a slot on a
+ * given local date. The note is optional and capped client-side. */
+export function joinWaitlist(
+  providerProfileId: string,
+  date: string,
+  note: string | undefined,
+  session: Session,
+): Promise<{ ok: true }> {
+  return apiPost<{ ok: true }>(
+    `/providers/${providerProfileId}/waitlist`,
+    { date, note: note || undefined },
+    session.token,
+  );
+}
+
 /** Check if a shop is saved by the signed-in client. */
 export function useIsShopSaved(providerProfileId: string | undefined, session: Session | undefined) {
   return useQuery({
@@ -816,4 +987,33 @@ export function submitShopReport(providerId: string, reason: string, session: Se
 
 export function getShopReportsForAdmin(session: Session): Promise<ShopReportsListResponse> {
   return apiGet<ShopReportsListResponse>("/admin/shop-reports", session.token);
+}
+
+// ---------------------------------------------------------------------------
+// Issues #163/#164: the shop's week, and the bookings behind its count.
+// ---------------------------------------------------------------------------
+
+const PROVIDER_INSIGHTS_KEY = (walletAddress: string | undefined) =>
+  ["me", "provider", "insights", walletAddress] as const;
+
+/** `GET /me/provider/deposit-week-totals` -- returned and released deposits
+ * as two separate totals for the last seven days. */
+export function useDepositWeekTotals(session: Session | undefined) {
+  return useQuery({
+    queryKey: [...PROVIDER_INSIGHTS_KEY(session?.walletAddress), "week-totals"],
+    queryFn: () => apiGet<DepositWeekTotals>("/me/provider/deposit-week-totals", session?.token),
+    enabled: Boolean(session),
+    retry: false,
+  });
+}
+
+/** `GET /me/provider/verified-sessions` -- only the caller's own released
+ * bookings, newest first. The response's `count` always equals the list. */
+export function useVerifiedSessionBookings(session: Session | undefined) {
+  return useQuery({
+    queryKey: [...PROVIDER_INSIGHTS_KEY(session?.walletAddress), "verified-sessions"],
+    queryFn: () => apiGet<VerifiedSessionsResponse>("/me/provider/verified-sessions", session?.token),
+    enabled: Boolean(session),
+    retry: false,
+  });
 }

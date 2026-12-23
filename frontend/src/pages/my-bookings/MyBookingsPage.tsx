@@ -2,11 +2,19 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { CalendarCheckIcon } from "@phosphor-icons/react";
 
-import { useMyBookings } from "../../api/hooks";
+import { silenceBookingReminder, useMyBookings } from "../../api/hooks";
+import type { ClientBookingListItem, ProviderReview } from "../../api/types";
 import { BookingCard } from "../../components/BookingCard";
 import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { getSession, signOut, type Session } from "../../wallet";
+
+/** `GET /me/bookings` also carries these fields for settled bookings; the
+ * shared list type predates them, so widen only this page's local view. */
+type ClientBookingWithDetails = ClientBookingListItem & {
+  holdReleasedReason?: "shop-closed-date" | null;
+  review?: ProviderReview;
+};
 
 /**
  * `/me/bookings` -- "My bookings" (Task list): every booking the signed-in
@@ -25,6 +33,15 @@ export function MyBookingsPage() {
     setSession(undefined);
   }
 
+  async function handleToggleSilence(bookingId: string, currentSilenced: boolean): Promise<void> {
+    try {
+      await silenceBookingReminder(bookingId, !currentSilenced, session);
+      await bookingsQuery.refetch();
+    } catch {
+      // ignore
+    }
+  }
+
   if (!session) {
     return (
       <div className="page">
@@ -34,7 +51,7 @@ export function MyBookingsPage() {
           title="My bookings"
           lede="Sign in to see the sessions you've locked a deposit for."
         />
-        <SignInPanel onSignedIn={setSession} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }
@@ -60,7 +77,7 @@ export function MyBookingsPage() {
     );
   }
 
-  const bookings = bookingsQuery.data?.bookings ?? [];
+  const bookings = (bookingsQuery.data?.bookings ?? []) as ClientBookingWithDetails[];
   // "An expired, never-funded hold is listed under 'Expired holds'
   // (collapsed), never as a booking" -- the spec's own "Always" rule.
   const active = bookings.filter((booking) => !booking.isExpiredHold);
@@ -99,7 +116,6 @@ export function MyBookingsPage() {
               subheading={booking.provider.title}
               slotStartsAt={booking.slotStartsAt}
               disputeDeadline={booking.disputeDeadline}
-              serverTime={booking.serverTime}
               deposit={booking.deposit}
               balance={booking.balance}
               escrowState={booking.escrowState}
@@ -107,6 +123,8 @@ export function MyBookingsPage() {
               pendingAction={booking.pendingAction}
               balanceState={booking.balanceState}
               cancelDeadline={booking.cancelDeadline}
+              serverTime={booking.serverTime}
+              arrivedAt={booking.arrivedAt}
               holdReleasedReason={booking.holdReleasedReason}
               contractId={booking.contractId}
               balancePaymentTxHash={booking.balancePaymentTxHash}
@@ -114,7 +132,12 @@ export function MyBookingsPage() {
               session={session}
               onActionSubmitted={() => bookingsQuery.refetch()}
               onUnauthorized={handleSignOut}
+              review={booking.review}
+              onReviewSubmitted={() => bookingsQuery.refetch()}
               declinedAt={booking.declinedAt}
+              noFurtherReminder={booking.noFurtherReminder}
+              clientReminderSilenced={booking.clientReminderSilenced}
+              onToggleSilence={() => void handleToggleSilence(booking.id, Boolean(booking.clientReminderSilenced))}
               continueHref={
                 booking.escrowState === null && booking.declinedAt === null && booking.slotStartsAt !== null
                   ? `/book/${booking.provider.id}?slot=${booking.slotStartsAt}`
@@ -146,6 +169,7 @@ export function MyBookingsPage() {
                 balanceState={booking.balanceState}
                 cancelDeadline={booking.cancelDeadline}
                 serverTime={booking.serverTime}
+                arrivedAt={booking.arrivedAt}
                 contractId={booking.contractId}
                 balancePaymentTxHash={booking.balancePaymentTxHash}
                 anchorTransactionId={booking.anchorTransactionId}

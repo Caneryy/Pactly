@@ -4,7 +4,7 @@
  * and `webauthn_challenges`. Read by `../auth/passkey.ts` and
  * `../custodial/*`; never by a route directly.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, lt } from "drizzle-orm";
 
 import type { Db } from "./client.js";
 import { passkeyCredentials, users, webauthnChallenges, type WebauthnChallengeKind } from "./schema.js";
@@ -121,9 +121,12 @@ export interface InsertWebauthnChallengeInput {
   userId?: string;
   displayName?: string;
   expiresAt: number;
+  walletContract?: string;
+  credentialId?: string;
 }
 
 export async function insertWebauthnChallenge(db: Db, input: InsertWebauthnChallengeInput): Promise<void> {
+  db.delete(webauthnChallenges).where(lt(webauthnChallenges.expiresAt, Date.now())).run();
   await db.insert(webauthnChallenges).values({
     id: input.id,
     kind: input.kind,
@@ -131,6 +134,8 @@ export async function insertWebauthnChallenge(db: Db, input: InsertWebauthnChall
     userId: input.userId ?? null,
     displayName: input.displayName ?? null,
     expiresAt: input.expiresAt,
+    walletContract: input.walletContract,
+    credentialId: input.credentialId,
   });
 }
 
@@ -152,4 +157,25 @@ export async function consumeWebauthnChallenge(
     .where(and(eq(webauthnChallenges.id, id), eq(webauthnChallenges.kind, kind)))
     .returning();
   return row;
+}
+
+export function deleteWalletCredential(db: Db, userId: string, id: string) {
+  db.delete(passkeyCredentials).where(and(eq(passkeyCredentials.userId, userId), eq(passkeyCredentials.id, id))).run();
+}
+
+export function saveVerifiedWalletCredential(db: Db, credential: InsertPasskeyCredentialInput, walletContract: string) {
+  return db.transaction(tx => {
+    const prior = tx.select().from(passkeyCredentials).where(eq(passkeyCredentials.id, credential.id)).get();
+    if (!prior) {
+      tx.insert(passkeyCredentials).values({ ...credential, transports: JSON.stringify(credential.transports), walletContract }).run();
+      return true;
+    }
+    if (prior.userId !== credential.userId || (prior.walletContract && prior.walletContract !== walletContract)) return false;
+    if (prior.publicKey === credential.publicKey && prior.counter > 0 && prior.counter >= credential.counter) return false;
+    tx.update(passkeyCredentials).set({
+      walletContract, publicKey: credential.publicKey, counter: credential.counter,
+      transports: JSON.stringify(credential.transports), failedAttempts: 0, failuresResetAt: null,
+    }).where(eq(passkeyCredentials.id, credential.id)).run();
+    return true;
+  }, { behavior: "immediate" });
 }

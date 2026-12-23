@@ -1,0 +1,124 @@
+/**
+ * Issue #264: every background job, declared once -- its name (the `jobs`
+ * row it leases), interval, timeout, jitter and body. `runner.ts` runs
+ * these under a database lease (`scheduler.ts`), on timers in a
+ * long-lived process and inline, within a budget, on the serverless path.
+ *
+ * Adding a job means adding an entry here; nothing else schedules work.
+ */
+import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
+
+import type { Db } from "../db/client.js";
+import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
+import { expireHolds } from "../services/booking.js";
+
+/** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
+ * another instance may already be running it, so nothing more may be
+ * written. */
+export class LeaseLostError extends Error {
+  constructor(jobName: string) {
+    super(`lost the lease on job "${jobName}"; stopping before writing`);
+    this.name = "LeaseLostError";
+  }
+}
+
+export interface JobContext {
+  /** Throws {@link LeaseLostError} if the lease was lost (taken over after
+   * expiry, or this run timed out). Call it right before writing. */
+  assertLease(): void;
+  /** Aborted when the lease is lost or the run times out. */
+  signal: AbortSignal;
+  /** Epoch ms when this run started. */
+  startedAt: number;
+}
+
+export interface JobDefinition {
+  /** The `jobs` row's primary key. */
+  name: string;
+  /** Base time between the starts of two runs, across all instances. */
+  intervalMs: number;
+  /** A run taking longer than this is abandoned and counted as a failure. */
+  timeoutMs: number;
+  /** Up to this much random delay is added to each next run, so instances
+   * started together do not keep colliding. */
+  jitterMs: number;
+  /** Longest delay failures back off to. */
+  maxBackoffMs: number;
+  run(context: JobContext): Promise<void> | void;
+}
+
+/** The names of every job {@link buildJobRegistry} declares -- what the
+ * admin listing reports as registered. */
+export const JOB_NAMES = ["reconciler", "hold-expiry"] as const;
+export type JobName = (typeof JOB_NAMES)[number];
+
+export const RECONCILER_INTERVAL_MS = 15_000;
+export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+
+export interface JobRegistryDeps {
+  db: Db;
+  log: (message: string) => void;
+  listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
+  reconcilerConfigComplete: () => boolean;
+  reconcilerPlatformAddress?: string;
+  reconcilerIntervalMs?: number;
+  holdExpiryIntervalMs?: number;
+}
+
+function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
+  return {
+    name,
+    intervalMs,
+    timeoutMs,
+    // A tenth of the interval: enough to spread instances out, never
+    // enough to noticeably delay a job.
+    jitterMs: Math.round(intervalMs / 10),
+    maxBackoffMs: Math.max(intervalMs, 10 * 60_000),
+    run,
+  };
+}
+
+/** The two ticks the runner always had, unchanged in what they do: the
+ * Trustless Work reconciler (skipped, logged once, while its config is
+ * incomplete) and the hold-expiry double-sale sweep. */
+export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
+  const { db, log } = deps;
+  let warnedConfigIncomplete = false;
+
+  const reconciler = definition("reconciler", deps.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS, 60_000, async (context) => {
+    if (!deps.reconcilerConfigComplete()) {
+      if (!warnedConfigIncomplete) {
+        log("[runner] reconciler tick skipped: Trustless Work config is incomplete (see .env.example)");
+        warnedConfigIncomplete = true;
+      }
+      return;
+    }
+    warnedConfigIncomplete = false;
+    const result = await runReconcilerOnce({
+      db,
+      // The reconciler reads every page from Trustless Work before it
+      // writes anything, so checking the lease after each read stops a
+      // run that lost its lease before its first write.
+      listEscrows: async (params) => {
+        const page = await deps.listEscrows(params);
+        context.assertLease();
+        return page;
+      },
+      log,
+      ...(deps.reconcilerPlatformAddress !== undefined ? { platformAddress: deps.reconcilerPlatformAddress } : {}),
+    });
+    if (result.applied > 0 || result.anomalies > 0) {
+      log(
+        `[runner] reconciler tick: applied=${result.applied} duplicates=${result.duplicates} ` +
+          `anomalies=${result.anomalies} skipped=${result.skipped}`,
+      );
+    }
+  });
+
+  const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
+    context.assertLease();
+    expireHolds(db, Math.floor(Date.now() / 1000), log);
+  });
+
+  return [reconciler, holdExpiry];
+}

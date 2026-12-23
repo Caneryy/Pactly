@@ -4,7 +4,7 @@
  * `../chain/event-worker.ts` -- which is what AD-1/AD-3 mean in practice:
  * nothing else may write `escrow_state`.
  */
-import { and, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
 import {
@@ -21,6 +21,11 @@ import {
  * once here, a booking is excluded from every future reconciliation poll
  * (AC4's "for bookings whose escrow_state is not terminal"). */
 export const TERMINAL_ESCROW_STATES: readonly EscrowState[] = ["released", "refunded"];
+
+/** {@link TERMINAL_ESCROW_STATES} as an inline SQL list -- `('released',
+ * 'refunded')` -- for a predicate that must match a partial index's `WHERE`
+ * clause literally (a bound parameter never does). */
+const TERMINAL_ESCROW_STATES_SQL = sql.raw(`(${TERMINAL_ESCROW_STATES.map((state) => `'${state}'`).join(", ")})`);
 
 export interface NewBooking {
   id: string;
@@ -39,6 +44,8 @@ export interface NewBooking {
   /** Story 3.4 (AD-13): the hold's own expiry, UTC epoch seconds.
    * `undefined` only for a pre-3.4 caller. */
   holdExpiresAt?: number;
+  /** Issues #146-#148: JSON-encoded intake answers (see the schema). */
+  intakeAnswers?: string;
   createdAt: number;
 }
 
@@ -68,6 +75,7 @@ export async function insertBooking(db: Db, values: NewBooking): Promise<void> {
     balanceState: values.balanceState ?? "unpaid",
     slotId: values.slotId,
     holdExpiresAt: values.holdExpiresAt,
+    intakeAnswers: values.intakeAnswers ?? "[]",
     createdAt: values.createdAt,
   });
 }
@@ -96,12 +104,12 @@ export async function insertBookingHoldIfSlotFree(
     INSERT INTO bookings (
       id, provider_profile_id, client_wallet_address, client_email, token_address,
       deposit_amount, balance_amount, cancel_deadline, slot_id, hold_expires_at,
-      balance_state, created_at
+      balance_state, intake_answers, created_at
     )
     SELECT
       ${values.id}, ${values.providerProfileId}, ${values.clientWalletAddress}, ${values.clientEmail ?? null}, ${values.tokenAddress},
       ${values.depositAmount}, ${values.balanceAmount ?? "0"}, ${values.cancelDeadline}, ${values.slotId}, ${values.holdExpiresAt},
-      ${values.balanceState ?? "unpaid"}, ${values.createdAt}
+      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.createdAt}
     WHERE NOT EXISTS (
       SELECT 1 FROM bookings existing
       WHERE existing.slot_id = ${values.slotId}
@@ -390,68 +398,6 @@ export function updateEscrowStateSync(db: DbOrTx, id: string, escrowState: Escro
   }
 }
 
-/** Issue #2: records that a verified session was counted for this booking.
- * Sets `verified_session_counted_at` (guarded on null so a replay can never
- * count twice) and increments the provider's `verified_session_count`.
- * Throws if `id` matches no row. */
-export function recordVerifiedSessionCountedSync(
-  db: DbOrTx,
-  id: string,
-  providerProfileId: string,
-  now: number,
-): void {
-  const bookingResult = db
-    .update(bookings)
-    .set({ verifiedSessionCountedAt: now })
-    .where(and(eq(bookings.id, id), isNull(bookings.verifiedSessionCountedAt)))
-    .run();
-  if (bookingResult.changes === 0) {
-    throw new TypeError(`No booking exists with id "${id}"`);
-  }
-  db.update(providerProfiles)
-    .set({ verifiedSessionCount: sql`${providerProfiles.verifiedSessionCount} + 1` })
-    .where(eq(providerProfiles.id, providerProfileId))
-    .run();
-}
-
-/** Story: Mark client arrived -- sets `arrived_at` on a locked booking.
- * Guards on `arrived_at` being null so the first timestamp wins. Throws if
- * `id` matches no row. */
-export function markBookingArrived(db: DbOrTx, id: string, now: number): void {
-  const result = db
-    .update(bookings)
-    .set({ arrivedAt: now })
-    .where(and(eq(bookings.id, id), isNull(bookings.arrivedAt)))
-    .run();
-  if (result.changes === 0) {
-    throw new TypeError(`No booking exists with id "${id}"`);
-  }
-}
-
-/** Story: records that a provider-cancellation was counted for this booking.
- * Sets `provider_cancellation_counted_at` (guarded on null so a replay never
- * counts twice) and increments the provider's `provider_cancellation_count`.
- * Throws if `id` matches no row. */
-export function recordProviderCancellationCountedSync(
-  db: DbOrTx,
-  id: string,
-  providerProfileId: string,
-  now: number,
-): void {
-  const result = db
-    .update(bookings)
-    .set({ providerCancellationCountedAt: now })
-    .where(and(eq(bookings.id, id), isNull(bookings.providerCancellationCountedAt)))
-    .run();
-  if (result.changes === 0) {
-    throw new TypeError(`No booking exists with id "${id}"`);
-  }
-  db.update(providerProfiles)
-    .set({ providerCancellationCount: sql`${providerProfiles.providerCancellationCount} + 1` })
-    .where(eq(providerProfiles.id, providerProfileId))
-    .run();
-}
-
 /** The event worker's own write path. Touches `escrowState` alone -- never
  * `balanceState`, which is a different owner's column (AD-3). */
 export async function updateEscrowState(db: Db, id: string, escrowState: EscrowState): Promise<void> {
@@ -659,6 +605,9 @@ export async function updateEscrowContractId(
    * deploy XDR, stored so `submitSignedTransaction` can match a signed
    * envelope's own computed hash against it before ever relaying it. */
   txHash?: string,
+  /** Issue #7: the SEP-38 quote id to persist on the booking. Null if not
+   * provided (keeps existing behavior for pre-7 bookings). */
+  anchorQuoteId?: string,
 ): Promise<void> {
   const result = await db
     .update(bookings)
@@ -666,6 +615,10 @@ export async function updateEscrowContractId(
       escrowContractId: contractId,
       escrowDeployXdr: unsignedXdr ?? null,
       escrowDeployTxHash: txHash ?? null,
+      // Issue #7: persist the SEP-38 quote id at lock time so the booking
+      // retains its reference even if the quote later ages out or the deposit
+      // fails.
+      anchorQuoteId: anchorQuoteId ?? null,
       // Issue #6: the deploy is no longer in flight -- this booking now has
       // a persisted contractId, so the claim taken for it is released in
       // this same atomic write (every later lock call returns from the
@@ -1012,7 +965,14 @@ export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooki
         // three-valued logic means a plain `NOT IN` silently excludes NULL
         // rows, which would make the very first "funded" transition
         // unreachable for every booking.
-        or(isNull(bookings.escrowState), notInArray(bookings.escrowState, [...TERMINAL_ESCROW_STATES])),
+        //
+        // Issue #261: written with literal states rather than
+        // `notInArray`'s bound parameters, so SQLite can prove it implies
+        // the `idx_bookings_open_escrow` partial index's own `WHERE` clause
+        // and read only open escrows instead of scanning every booking
+        // ever made (this runs every 15 seconds). Same rows either way;
+        // `TERMINAL_ESCROW_STATES_SQL` is built from the constant above.
+        sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
     );
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));
@@ -1184,6 +1144,20 @@ export async function setAnchorTrustlineTxHash(db: Db, bookingId: string, txHash
 }
 
 /**
+ * Marks a booking as arrived -- the provider's record that the client showed
+ * up. Succeeds (returns `true`) only once: the first call for a booking with
+ * no `arrivedAt` yet set. A second call returns `false` (keeps the first
+ * timestamp), and a call for a nonexistent booking also returns `false`.
+ */
+export async function markBookingArrived(db: Db, bookingId: string, arrivedAt: number): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ arrivedAt })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.arrivedAt)));
+  return result.changes > 0;
+}
+
+/**
  * Declines an unlocked hold: stamps `declined_at` and ends the hold at once
  * (`hold_expires_at` moves strictly before `now`), which frees the slot for
  * every availability and hold query. One conditional UPDATE, so a lock that
@@ -1216,6 +1190,20 @@ export async function markClientReminderShown(db: Db, bookingId: string, shownAt
 export async function markProviderReminderShown(db: Db, bookingId: string, shownAt: number): Promise<void> {
   await db.update(bookings).set({ providerReminderShownAt: shownAt }).where(eq(bookings.id, bookingId));
 }
+/** Issue #152: sets (or clears) the client's own silence of the reminder on
+ * one booking. The shop's own reminder is a separate flag and is never
+ * touched here. */
+export async function setClientReminderSilenced(db: Db, bookingId: string, silenced: boolean): Promise<void> {
+  await db.update(bookings).set({ clientReminderSilenced: silenced }).where(eq(bookings.id, bookingId));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #2: the two trust counters. Both are synchronous and meant to be
+// called inside the same `db.transaction()` as the state write that causes
+// them -- the booking-level marker makes the increment once-only even if the
+// same transition is observed twice (a replay, a second reconciler, or the
+// legacy event worker and the Trustless Work reconciler both seeing it).
+// ---------------------------------------------------------------------------
 
 /** Increments `provider_profiles.verified_session_count` for `bookingId` at
  * most once, and returns whether it did. The `WHERE ... IS NULL` on the
@@ -1240,20 +1228,6 @@ export function recordVerifiedSessionCountedSync(
     .where(eq(providerProfiles.id, providerProfileId))
     .run();
   return true;
-}
-
-/**
- * Marks a booking as arrived -- the provider's record that the client showed
- * up. Succeeds (returns `true`) only once: the first call for a booking with
- * no `arrivedAt` yet set. A second call returns `false` (keeps the first
- * timestamp), and a call for a nonexistent booking also returns `false`.
- */
-export async function markBookingArrived(db: Db, bookingId: string, arrivedAt: number): Promise<boolean> {
-  const result = await db
-    .update(bookings)
-    .set({ arrivedAt })
-    .where(and(eq(bookings.id, bookingId), isNull(bookings.arrivedAt)));
-  return result.changes > 0;
 }
 
 /** The provider-cancellation sibling of
@@ -1281,4 +1255,62 @@ export function recordProviderCancellationCountedSync(
     .where(eq(providerProfiles.id, providerProfileId))
     .run();
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Issues #146-#148: intake answers.
+// ---------------------------------------------------------------------------
+
+/** Issue #147: replaces a booking's intake answers, but only while it is
+ * still a hold -- the `WHERE` itself refuses once the deposit is locked
+ * (`escrow_state` set) or a deploy has been relayed (the lock is in
+ * flight), so an edit can never land after the lock even if it raced one.
+ * Returns whether the row was updated. */
+export async function updateIntakeAnswersWhileHold(db: Db, bookingId: string, intakeAnswers: string): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ intakeAnswers })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.escrowState), isNull(bookings.deploySubmittedAt)));
+  return result.changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #149: the in-person balance figure and its one correction.
+// ---------------------------------------------------------------------------
+
+/** Records the first in-person balance figure on a cancelled booking. Never
+ * overwrites an existing figure (returns `false` instead) -- a change to a
+ * recorded figure goes through {@link correctInPersonBalanceOnce}, which
+ * keeps the old one. */
+export async function recordInPersonBalance(db: Db, bookingId: string, amount: string): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ inPersonBalanceAmount: amount })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.inPersonBalanceAmount)));
+  return result.changes > 0;
+}
+
+/** Issue #149: the shop's one correction. In a single conditioned write it
+ * moves the current figure into `in_person_balance_previous_amount`, stores
+ * the new one and stamps the correction -- only for a cancelled
+ * (`refunded`) booking that already has a figure and has never been
+ * corrected. Returns whether it applied, so two concurrent corrections can
+ * never both land. */
+export async function correctInPersonBalanceOnce(db: Db, bookingId: string, amount: string, now: number): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({
+      inPersonBalancePreviousAmount: sql`${bookings.inPersonBalanceAmount}`,
+      inPersonBalanceAmount: amount,
+      inPersonBalanceCorrectedAt: now,
+    })
+    .where(
+      and(
+        eq(bookings.id, bookingId),
+        eq(bookings.escrowState, "refunded"),
+        isNotNull(bookings.inPersonBalanceAmount),
+        isNull(bookings.inPersonBalanceCorrectedAt),
+      ),
+    );
+  return result.changes > 0;
 }

@@ -7,11 +7,19 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import {
   closeProviderDate,
+  useClosedDates,
+  useCloseDate,
   useOwnProviderProfile,
+  useReopenDate,
   useTryRate,
   useUpdateProviderAvailability,
+  useUpdateProviderBreaks,
+  useUpdateProviderProfile,
   useUpdateProviderRules,
+  useUpdateProviderTimezone,
 } from "../../api/hooks";
+import type { ProviderBreak } from "../../api/types";
+import { formatSlotTime } from "../../lib/time";
 import { TryAmount } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
 import { getSession, signOut, type Session } from "../../wallet";
@@ -24,6 +32,8 @@ const GRID_STEP_MINUTES = 15;
 interface GridDay {
   dayLabel: string;
   cells: number[];
+  /** The appointment buffer at the end of the day; shown, not selectable. */
+  gapCells: number[];
 }
 
 /**
@@ -58,9 +68,7 @@ function buildGridDays(now: number, timeZone?: string, bufferMinutes = 0): GridD
       const gapCount = Math.ceil(bufferMinutes / GRID_STEP_MINUTES);
       // Gap cells are the last `gapCount` cells before 20:00.
       const startIndex = Math.max(0, cells.length - gapCount);
-      for (let i = startIndex; i < cells.length; i += 1) {
-        gapCells.push(cells[i]);
-      }
+      gapCells.push(...cells.slice(startIndex));
     }
     if (cells.length > 0 || gapCells.length > 0) {
       days.push({
@@ -166,8 +174,10 @@ export function AvailabilityPage() {
   const updateRules = useUpdateProviderRules(session);
   const updateAvailability = useUpdateProviderAvailability(session);
   const updateProfile = useUpdateProviderProfile(session);
+  const updateTimezone = useUpdateProviderTimezone(session);
+  const updateBreaks = useUpdateProviderBreaks(session);
   const closedDatesQuery = useClosedDates(session);
-  const { rate } = useTryRate();
+  const { rate, currency, decimals, isFallback } = useTryRate();
 
   // The price is stored in USDC smallest units (AD-7) but typed in TRY.
   // Until the provider actually edits the field, what it shows is *derived*
@@ -180,8 +190,25 @@ export function AvailabilityPage() {
   const [depositRatePercentInput, setDepositRatePercentInput] = useState("");
   const [cancellationWindowInput, setCancellationWindowInput] = useState("");
   const [bufferMinutesInput, setBufferMinutesInput] = useState("");
+  const [reminderTimingInput, setReminderTimingInput] = useState<"day-before" | "same-morning">("day-before");
   const [maxBookingDaysInput, setMaxBookingDaysInput] = useState("");
   const [selectedSlots, setSelectedSlots] = useState<Set<number>>(new Set());
+  const [timezoneInput, setTimezoneInput] = useState("");
+  const [breaks, setBreaks] = useState<ProviderBreak[]>([]);
+  const [breakWeekday, setBreakWeekday] = useState(1);
+  const [breakStart, setBreakStart] = useState("13:00");
+  const [breakEnd, setBreakEnd] = useState("14:00");
+  const [editTitle, setEditTitle] = useState("");
+  const [editBio, setEditBio] = useState("");
+  const [editLanguages, setEditLanguages] = useState("");
+  const [editSessionLength, setEditSessionLength] = useState("");
+  const [editLocation, setEditLocation] = useState("");
+  const [exportFrom, setExportFrom] = useState(() => toDateInput(Date.now() - 6 * 24 * 60 * 60 * 1000));
+  const [exportTo, setExportTo] = useState(() => toDateInput(Date.now()));
+  const [exportError, setExportError] = useState<string | undefined>(undefined);
+  const [exporting, setExporting] = useState(false);
+  const [editNoticeText, setEditNoticeText] = useState("");
+  const [editNoticeEndDate, setEditNoticeEndDate] = useState("");
   const [closeDate, setCloseDate] = useState("");
   const [closeEndDate, setCloseEndDate] = useState("");
   const [closeBusy, setCloseBusy] = useState(false);
@@ -205,22 +232,26 @@ export function AvailabilityPage() {
       setDepositRatePercentInput(String(profileQuery.data.depositRateBps / 100));
       setCancellationWindowInput(String(profileQuery.data.cancellationWindowHours));
       setBufferMinutesInput(String(profileQuery.data.bufferMinutes));
+      setReminderTimingInput(profileQuery.data.reminderTiming ?? "day-before");
       setMaxBookingDaysInput(
         profileQuery.data.maxBookingDaysAhead == null
           ? ""
           : String(profileQuery.data.maxBookingDaysAhead),
       );
+      setTimezoneInput(profileQuery.data.timezone);
       setSelectedSlots(new Set(profileQuery.data.slots));
+      setBreaks(profileQuery.data.breaks ?? []);
       setEditTitle(profileQuery.data.title);
       setEditBio(profileQuery.data.bio ?? "");
       setEditLanguages((profileQuery.data.languages ?? []).join(", "));
       setEditSessionLength(String(profileQuery.data.sessionLengthMinutes));
       setEditLocation(profileQuery.data.location);
+      setEditNoticeText(profileQuery.data.noticeText ?? "");
+      setEditNoticeEndDate(String(profileQuery.data.noticeEndDate ?? ""));
     }
   }, [profileQuery.data]);
 
   const now = useMemo(() => Math.floor(Date.now() / 1000), []);
-  const gridDays = useMemo(() => buildGridDays(now, profile.timezone, bufferMinutes), [now, bufferMinutes]);
   const sessionSeconds = (profileQuery.data?.sessionLengthMinutes ?? 30) * 60;
 
   function handleSignOut(): void {
@@ -242,6 +273,8 @@ export function AvailabilityPage() {
   const depositRateBps = Number.isFinite(depositRatePercent) ? Math.round(depositRatePercent * 100) : Number.NaN;
   const cancellationWindowHours = Number(cancellationWindowInput);
   const bufferMinutes = Number(bufferMinutesInput);
+  const shopTimezone = profileQuery.data?.timezone;
+  const gridDays = useMemo(() => buildGridDays(now, shopTimezone, bufferMinutes), [now, shopTimezone, bufferMinutes]);
   const maxBookingDaysAhead = maxBookingDaysInput.trim() === ""
     ? null
     : Number(maxBookingDaysInput);
@@ -274,6 +307,7 @@ export function AvailabilityPage() {
         cancellationWindowHours,
         maxBookingDaysAhead,
         bufferMinutes,
+        reminderTiming: reminderTimingInput,
       });
       // Only the rules form's own fields -- an unsaved slot selection in
       // the availability grid below must survive this save untouched. The
@@ -283,6 +317,7 @@ export function AvailabilityPage() {
       setDepositRatePercentInput(String(saved.depositRateBps / 100));
       setCancellationWindowInput(String(saved.cancellationWindowHours));
       setBufferMinutesInput(String(saved.bufferMinutes));
+      setReminderTimingInput(saved.reminderTiming ?? "day-before");
       setMaxBookingDaysInput(
         saved.maxBookingDaysAhead == null ? "" : String(saved.maxBookingDaysAhead),
       );
@@ -409,6 +444,34 @@ export function AvailabilityPage() {
     }
   }
 
+  const profileErrorDetails =
+    updateProfile.error instanceof ApiError ? (updateProfile.error.details as Record<string, string> | undefined) : undefined;
+  const profileNotApproved =
+    updateProfile.error instanceof ApiError && updateProfile.error.code === "NOT_APPROVED";
+
+  async function handleSaveProfile(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    try {
+      const saved = await updateProfile.mutateAsync({
+        title: editTitle,
+        bio: editBio,
+        languages: editLanguages
+          .split(",")
+          .map((language) => language.trim())
+          .filter(Boolean),
+        sessionLengthMinutes: Number(editSessionLength),
+        location: editLocation,
+      });
+      setEditTitle(saved.title);
+      setEditBio(saved.bio ?? "");
+      setEditLanguages((saved.languages ?? []).join(", "));
+      setEditSessionLength(String(saved.sessionLengthMinutes));
+      setEditLocation(saved.location);
+    } catch {
+      // Surfaced through `updateProfile.error`/`profileErrorDetails`.
+    }
+  }
+
   async function handleCloseDate(): Promise<void> {
     if (!session || !closeDate) return;
     const endDate = closeEndDate || closeDate;
@@ -445,7 +508,7 @@ export function AvailabilityPage() {
           title="Availability & rules"
           lede="Sign in to manage your price, deposit rate, cancellation window and open slots."
         />
-        <SignInPanel onSignedIn={setSession} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }
@@ -566,6 +629,21 @@ export function AvailabilityPage() {
             <label htmlFor="profile-location">How to find the shop</label>
             <input id="profile-location" value={editLocation} onChange={(event) => setEditLocation(event.target.value)} />
           </div>
+          <div className="field">
+            <label htmlFor="profile-notice-text">Notice text</label>
+            <textarea id="profile-notice-text" rows={2} value={editNoticeText} onChange={(event) => setEditNoticeText(event.target.value)} />
+            <small className="field__error">Leave blank to clear the notice</small>
+          </div>
+          <div className="field">
+            <label htmlFor="profile-notice-end-date">Notice end date (epoch seconds)</label>
+            <input
+              id="profile-notice-end-date"
+              inputMode="numeric"
+              value={editNoticeEndDate}
+              onChange={(event) => setEditNoticeEndDate(event.target.value)}
+            />
+            <small className="field__error">Leave blank to clear the notice after saving</small>
+          </div>
           <button type="submit" className="button-primary" disabled={updateProfile.isPending}>
             {updateProfile.isPending ? "Saving…" : "Save profile"}
           </button>
@@ -631,6 +709,17 @@ export function AvailabilityPage() {
               onChange={(event) => setBufferMinutesInput(event.target.value)}
             />
             {rulesErrorDetails?.bufferMinutes && <span className="field__error">{rulesErrorDetails.bufferMinutes}</span>}
+          </div>
+          <div className="field">
+            <label htmlFor="reminderTiming">Appointment reminder timing</label>
+            <select
+              id="reminderTiming"
+              value={reminderTimingInput}
+              onChange={(event) => setReminderTimingInput(event.target.value as "day-before" | "same-morning")}
+            >
+              <option value="day-before">Day before (default)</option>
+              <option value="same-morning">Morning of appointment</option>
+            </select>
           </div>
           <div className="field">
             <label htmlFor="maxBookingDaysAhead">Maximum days clients may book ahead</label>

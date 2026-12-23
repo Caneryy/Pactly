@@ -40,10 +40,14 @@ pub const BUMP_THRESHOLD_LEDGERS: u32 = BUMP_LEDGERS - DAY_IN_LEDGERS;
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
-    /// The contract administrator, written once by `initialize`.
+    /// The contract administrator, first written by `initialize`.
     Admin,
     /// One booking record, keyed by its caller-supplied 16-byte id.
     Booking(BookingId),
+    /// The address that can accept the next administrator role.
+    PendingAdmin,
+    /// Whether new deposits are temporarily disabled.
+    Paused,
 }
 
 /// Whether `initialize` has already run.
@@ -51,7 +55,7 @@ pub fn has_admin(env: &Env) -> bool {
     env.storage().persistent().has(&DataKey::Admin)
 }
 
-/// Store the administrator. Callers check [`has_admin`] first.
+/// Store the administrator. Authorization is checked by the caller.
 pub fn set_admin(env: &Env, admin: &Address) {
     let key = DataKey::Admin;
     env.storage().persistent().set(&key, admin);
@@ -66,6 +70,37 @@ pub fn get_admin(env: &Env) -> Result<Address, Error> {
         .persistent()
         .get(&DataKey::Admin)
         .ok_or(Error::NotInitialized)
+}
+
+/// Read a proposed administrator without changing storage.
+pub fn get_pending_admin(env: &Env) -> Option<Address> {
+    env.storage().persistent().get(&DataKey::PendingAdmin)
+}
+
+/// Create or replace the pending proposal.
+pub fn set_pending_admin(env: &Env, admin: &Address) {
+    let key = DataKey::PendingAdmin;
+    env.storage().persistent().set(&key, admin);
+    bump(env, &key);
+}
+
+/// Clear the pending proposal after acceptance or cancellation.
+pub fn clear_pending_admin(env: &Env) {
+    env.storage().persistent().remove(&DataKey::PendingAdmin);
+}
+
+/// An unset pause flag means the contract accepts new bookings.
+pub fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+pub fn set_paused(env: &Env, paused: bool) {
+    let key = DataKey::Paused;
+    env.storage().persistent().set(&key, &paused);
+    bump(env, &key);
 }
 
 /// Whether a booking is already stored under `booking_id`.

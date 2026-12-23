@@ -7,15 +7,14 @@
 import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-
 import { Keypair } from "@stellar/stellar-sdk";
 
 import {
+  filterSlotsOutsideAppointmentBuffer,
+  isSlotInsideBufferAfterLocked,
   validateWeeklyRanges,
   formatOverlapErrors,
   WeeklyRangeOverlapError,
-  filterSlotsOutsideAppointmentBuffer,
-  isSlotInsideBufferAfterLocked,
   type WeeklyTimeRange,
   type OverlapError,
 } from "../src/services/availability.js";
@@ -188,6 +187,8 @@ test("WeeklyRangeOverlapError carries overlap details", () => {
   assert.ok(error.message.includes("Monday"));
   assert.equal(error.name, "WeeklyRangeOverlapError");
 });
+// Appointment buffer: slots that start inside the buffer after a locked
+// booking are not offered.
 
 test("filterSlotsOutsideAppointmentBuffer: 30 minute buffer removes the slot that starts 15 minutes after a locked booking", () => {
   const lockedStartsAt = 1_000_000;

@@ -12,6 +12,12 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS wallet_login_failures (
+    bucket TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    blocked_until INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -99,6 +105,7 @@ const STATEMENTS: readonly string[] = [
     escrow_deploy_tx_hash TEXT,
     escrow_fund_tx_hash TEXT,
     deploy_submitted_at INTEGER,
+    anchor_quote_id TEXT,
     note TEXT,
     verified_session_counted_at INTEGER,
     provider_cancellation_counted_at INTEGER,
@@ -158,6 +165,19 @@ const STATEMENTS: readonly string[] = [
     processed_at INTEGER NOT NULL,
     PRIMARY KEY (booking_id, event_type)
   )`,
+  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
+    booking_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    deployed_at INTEGER NOT NULL,
+    PRIMARY KEY (booking_id, contract_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS escrow_events (
+    id TEXT PRIMARY KEY,
+    booking_id TEXT NOT NULL REFERENCES bookings(id),
+    wallet_address TEXT NOT NULL,
+    type TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_processed_events (
     booking_id TEXT NOT NULL,
     contract_id TEXT NOT NULL,
@@ -167,6 +187,21 @@ const STATEMENTS: readonly string[] = [
     is_anomaly INTEGER NOT NULL DEFAULT 0,
     processed_at INTEGER NOT NULL,
     PRIMARY KEY (contract_id, lifecycle_action)
+  )`,
+  // Issue #264: background job leases and history (see schema.ts).
+  `CREATE TABLE IF NOT EXISTS jobs (
+    name TEXT PRIMARY KEY,
+    lease_owner TEXT,
+    lease_expires_at INTEGER,
+    next_run_at INTEGER,
+    last_started_at INTEGER,
+    last_finished_at INTEGER,
+    last_succeeded_at INTEGER,
+    last_duration_ms INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    run_count INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS escrow_reconciler_watermarks (
     contract_id TEXT PRIMARY KEY,
@@ -191,12 +226,6 @@ const STATEMENTS: readonly string[] = [
     note TEXT,
     evidence_hash TEXT,
     opened_at INTEGER NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
-    booking_id TEXT NOT NULL,
-    contract_id TEXT NOT NULL,
-    deployed_at INTEGER NOT NULL,
-    PRIMARY KEY (booking_id, contract_id)
   )`,
   `CREATE TABLE IF NOT EXISTS saved_shops (
     id TEXT PRIMARY KEY,
@@ -266,13 +295,92 @@ const STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
   )`,
-  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
-    booking_id TEXT NOT NULL REFERENCES bookings(id),
-    contract_id TEXT NOT NULL,
-    deployed_at INTEGER NOT NULL,
-    PRIMARY KEY (booking_id, contract_id)
-  )`,
 ];
+
+/**
+ * Issue #261: every secondary index, by name. Each one is also declared on
+ * its table in `schema.ts` (same name, same columns, same `WHERE`), and
+ * `test/db-query-plans.test.ts` proves through `EXPLAIN QUERY PLAN` that
+ * the query each one exists for actually uses it.
+ *
+ * None is `UNIQUE`, so building one over an existing database can never
+ * fail on duplicate rows. Partial indexes (`WHERE ...`) cover queries that
+ * only ever read open rows, so they stay small as finished bookings pile
+ * up -- and they are the only useful shape for a low-cardinality flag like
+ * `provider_profiles.is_approved`, where a plain index would barely narrow
+ * anything. The open-escrow predicate must stay character-for-character
+ * equivalent to `getReconcilableBookings` (`bookings.ts`): SQLite only uses
+ * a partial index when it can prove the query's `WHERE` implies the
+ * index's.
+ *
+ * Indexes the existing constraints already provide are not repeated here:
+ * `availability_slots UNIQUE (provider_profile_id, starts_at)` serves every
+ * slot lookup by provider and start time, and `saved_shops UNIQUE
+ * (client_wallet_address, provider_profile_id)` serves saved shops by
+ * wallet. A second copy would only add write cost.
+ */
+export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+  // Hold path: the slot-taken check in `insertBookingHoldIfSlotFree`.
+  { name: "idx_bookings_slot_id", sql: "ON bookings(slot_id)" },
+  // `/me/bookings` and the per-wallet pending-hold cap.
+  {
+    name: "idx_bookings_client_wallet",
+    sql: "ON bookings(client_wallet_address, escrow_state, hold_expires_at)",
+  },
+  // `/me/provider/bookings`, the CSV export and reviews by provider.
+  { name: "idx_bookings_provider_state", sql: "ON bookings(provider_profile_id, escrow_state)" },
+  // The 15-second reconcile poll and the double-sale detector: open escrows only.
+  {
+    name: "idx_bookings_open_escrow",
+    sql: "ON bookings(escrow_state, hold_expires_at) WHERE escrow_contract_id IS NOT NULL AND (escrow_state IS NULL OR escrow_state NOT IN ('released', 'refunded'))",
+  },
+  // Discover: approved, unsuspended shops, by category.
+  {
+    name: "idx_provider_profiles_discoverable",
+    sql: "ON provider_profiles(category_id) WHERE is_approved = 1 AND suspended_at IS NULL",
+  },
+  // Booking timelines: a wallet's events for a set of bookings.
+  { name: "idx_escrow_events_booking_wallet", sql: "ON escrow_events(booking_id, wallet_address)" },
+  // A shop's waitlist for one date, and a client's own waitlist.
+  { name: "idx_waitlist_entries_provider_date", sql: "ON waitlist_entries(provider_profile_id, date)" },
+  { name: "idx_waitlist_entries_client", sql: "ON waitlist_entries(client_wallet_address)" },
+  // Challenge rows by expiry, for sweeping spent and stale challenges.
+  { name: "idx_used_challenge_nonces_expires_at", sql: "ON used_challenge_nonces(expires_at)" },
+  { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
+  // Admin audit log, newest first.
+  { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+];
+
+/**
+ * Creates every missing index in {@link INDEXES} inside one `BEGIN
+ * IMMEDIATE` transaction. On an already-migrated database nothing is
+ * missing and no write lock is taken at all. Otherwise the lock is taken
+ * once, up front, waiting at most the connection's busy timeout
+ * (better-sqlite3's default is 5 seconds) for another writer -- never
+ * part-way through. Readers keep reading while the indexes build and are
+ * held only for the commit itself; another writer waits for the build,
+ * which `npm run -w backend bench:queries` times at a realistic row count
+ * so it can be checked against that 5-second budget. A failure rolls every
+ * new index back together.
+ */
+function createIndexes(sqlite: Database): void {
+  const existing = new Set(
+    (sqlite.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>).map(
+      (row) => row.name,
+    ),
+  );
+  const missing = INDEXES.filter((index) => !existing.has(index.name));
+  if (missing.length === 0) {
+    return;
+  }
+  sqlite
+    .transaction(() => {
+      for (const index of missing) {
+        sqlite.exec(`CREATE INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
+      }
+    })
+    .immediate();
+}
 
 /** `true` when `table` already has a column named `column` -- `PRAGMA
  * table_info` is SQLite's own way to ask, and the only reliable one: a
@@ -338,6 +446,15 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "provider_profiles", "max_booking_days_ahead")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN max_booking_days_ahead INTEGER`);
   }
+  // Issue #62: the shop's own pause/resume of new bookings.
+  if (!hasColumn(sqlite, "provider_profiles", "bookings_paused")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN bookings_paused INTEGER NOT NULL DEFAULT 0`);
+  }
+  // Issue #64: the shop's own IANA timezone for labelling its slots. A
+  // pre-existing row defaults to the zone the hours grid already used.
+  if (!hasColumn(sqlite, "provider_profiles", "timezone")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Europe/Istanbul'`);
+  }
   // Story 3.4: the AD-13 slot hold's own columns -- nullable, since a
   // database created before this story has `bookings` rows that never had a
   // slot or a hold expiry (and never will retroactively).
@@ -364,6 +481,19 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "escrow_deploy_tx_hash")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_deploy_tx_hash TEXT`);
   }
+  // Issue #7: the SEP-38 quote id persisted at lock time so the booking
+  // retains its reference even if the quote later ages out or the deposit
+  // fails. Nullable since pre-existing bookings have no quote id.
+  if (!hasColumn(sqlite, "bookings", "anchor_quote_id")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_quote_id TEXT`);
+  }
+  // Issue #128: notice text + end date on provider profile
+  if (!hasColumn(sqlite, "provider_profiles", "notice_text")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN notice_text TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!hasColumn(sqlite, "provider_profiles", "notice_end_date")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN notice_end_date INTEGER`);
+  }
   if (!hasColumn(sqlite, "bookings", "escrow_fund_tx_hash")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_fund_tx_hash TEXT`);
   }
@@ -385,8 +515,6 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "availability_slots", "withdrawn_at")) {
     sqlite.exec(`ALTER TABLE availability_slots ADD COLUMN withdrawn_at INTEGER`);
   }
-  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_bookings_slot_id ON bookings(slot_id)`);
-  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_admin_decision_audit_decided_at ON admin_decision_audit(decided_at DESC, id DESC)`);
   // Story 3.6: one stored txHash per new action, mirroring the escrow_deploy_
   // tx_hash/escrow_fund_tx_hash columns Story 3.4 already added this same way.
   if (!hasColumn(sqlite, "bookings", "escrow_complete_tx_hash")) {
@@ -489,6 +617,10 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_email")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_email TEXT`);
   }
+  // Story 3.8: the client's private note on the booking. Backfill nullable.
+  if (!hasColumn(sqlite, "bookings", "note")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN note TEXT`);
+  }
   // Issue #35: appointment reminders
   if (!hasColumn(sqlite, "bookings", "client_reminder_shown_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_shown_at INTEGER`);
@@ -516,18 +648,87 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "categories", "visible")) {
     sqlite.exec(`ALTER TABLE categories ADD COLUMN visible INTEGER NOT NULL DEFAULT 1`);
   }
-  // Appointment buffer: minutes kept free after a locked booking before
-  // another slot is offered. Default 0 keeps adjacent slots (existing rows).
-  if (!hasColumn(sqlite, "provider_profiles", "buffer_minutes")) {
-    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN buffer_minutes INTEGER NOT NULL DEFAULT 0`);
+  // Issues #146-#148: the shop's intake questions and each booking's own
+  // copy of them with the client's answers.
+  if (!hasColumn(sqlite, "provider_profiles", "intake_questions")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_questions TEXT NOT NULL DEFAULT '[]'`);
   }
+  // Issue #145: declared in CREATE TABLE above, so only a database older than
+  // that column needs it added here.
+  if (!hasColumn(sqlite, "provider_profiles", "intake_answers")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // Issue #134: failed passkey sign-in tracking.
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "intake_answers")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // Issue #149: a recorded in-person balance and its one correction.
+  if (!hasColumn(sqlite, "bookings", "in_person_balance_amount")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN in_person_balance_amount TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "in_person_balance_previous_amount")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN in_person_balance_previous_amount TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "in_person_balance_corrected_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN in_person_balance_corrected_at INTEGER`);
+  }
+  // Story 3.8: the client's private note on a booking.
+  if (!hasColumn(sqlite, "bookings", "note")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN note TEXT`);
+  }
+  // Issue #2: once-only markers for the two trust counters. A database
+  // created before this story has existing bookings, so both are nullable
+  // and stay null until their own event is first observed.
   if (!hasColumn(sqlite, "bookings", "verified_session_counted_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN verified_session_counted_at INTEGER`);
   }
   if (!hasColumn(sqlite, "bookings", "provider_cancellation_counted_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN provider_cancellation_counted_at INTEGER`);
   }
+  // Appointment buffer: minutes kept free after a locked booking before
+  // another slot is offered. Default 0 keeps adjacent slots (existing rows).
+  if (!hasColumn(sqlite, "provider_profiles", "buffer_minutes")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN buffer_minutes INTEGER NOT NULL DEFAULT 0`);
+  }
+  // Admin-only note on a provider application -- nullable, never shown to
+  // the applicant.
+  if (!hasColumn(sqlite, "provider_applications", "admin_note")) {
+    sqlite.exec(`ALTER TABLE provider_applications ADD COLUMN admin_note TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "note")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN note TEXT`);
   }
+  // Issue #151: shop choice of reminder timing.
+  if (!hasColumn(sqlite, "provider_profiles", "reminder_timing")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN reminder_timing TEXT NOT NULL DEFAULT 'day-before'`);
+  }
+  // Issue #152: a client's own silence of the reminder on one booking.
+  if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "webauthn_challenges", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN wallet_contract TEXT");
+  }
+  if (!hasColumn(sqlite, "webauthn_challenges", "credential_id")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN credential_id TEXT");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN wallet_contract TEXT");
+  }
+
+  // Issue #261: last, so every column an index names already exists on a
+  // database created before that column did.
+  createIndexes(sqlite);
 }

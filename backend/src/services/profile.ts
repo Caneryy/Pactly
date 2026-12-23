@@ -12,7 +12,9 @@
  * `auth/challenge.ts` already follow.
  */
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 
+import { listBookingRowsForProvider } from "../db/bookings.js";
 import {
   countApprovedProvidersByCategory,
   getProviderProfileById,
@@ -33,12 +35,10 @@ import {
   replaceFutureSlots,
   type AvailabilitySlotRow,
 } from "../db/availabilitySlots.js";
-import { listProviderBreaks, replaceProviderBreaks, type ProviderBreak } from "../db/providerBreaks.js";
-import { type ReviewView } from "../db/reviews.js";
-import { isValidTimeZone } from "./timezone.js";
-import { buildPublicHours, type PublicDayHours } from "./publicHours.js";
+import { listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
 import { getCategoryById, getCategoryBySlug, listCategories, listVisibleCategories, type CategoryRow } from "../db/categories.js";
 import type { Db } from "../db/client.js";
+import { providerProfiles } from "../db/schema.js";
 import {
   assertBreaksWithinRanges,
   filterSlotsOutsideBreaks,
@@ -46,9 +46,12 @@ import {
   listOfferedSlots,
   validateBreaks,
   workingRangesForSlots,
+  type ProviderBreak,
 } from "./availability.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
-import { isValidTimeZone } from "./timezone.js";
+import { type PublicDayHours, buildPublicHours } from "./publicHours.js";
+import { isValidTimeZone, zonedClock } from "./timezone.js";
+import { listProviderBreaks, replaceProviderBreaks } from "../db/providerBreaks.js";
 
 /** Pactly's only supported asset for now (matches `services/booking.ts`'s
  * own `DEPOSIT_ASSET_SYMBOL`). Every amount this module returns is shaped
@@ -228,11 +231,15 @@ export interface ProviderRulesInput {
   maxBookingDaysAhead?: number | null;
   /** Minutes kept free after a locked booking (0-120). Omitted means 0. */
   bufferMinutes?: number;
+  /** Issue #151: "day-before" or "same-morning". Default is "day-before". */
+  reminderTiming?: "day-before" | "same-morning";
 }
 
 export interface IntakeAnswerInput {
   questionId: string;
   answer: string | null;
+  /** Omitted means the question may be left blank. */
+  isOptional?: boolean;
 }
 
 export interface UpdateProviderIntakeInput {
@@ -314,6 +321,13 @@ export function validateProviderRules(input: ProviderRulesInput): Record<string,
     details.bufferMinutes = `Buffer must be a whole number of minutes between ${MIN_BUFFER_MINUTES} and ${MAX_BUFFER_MINUTES}.`;
   }
 
+  // Issue #151: validate reminder timing choice
+  if (input.reminderTiming !== undefined) {
+    if (input.reminderTiming !== "day-before" && input.reminderTiming !== "same-morning") {
+      details.reminderTiming = 'Reminder timing must be "day-before" or "same-morning".';
+    }
+  }
+
   // Only checked once the two inputs it depends on are themselves valid --
   // otherwise `computeDepositAmount` could be handed a non-numeric string.
   if (
@@ -371,44 +385,6 @@ const SLOT_BOUNDARY_SECONDS = 15 * 60;
 const MAX_FUTURE_SLOTS = 500;
 const MAX_DAYS_AHEAD = 60;
 const PUBLIC_SLOTS_WINDOW_SECONDS = 30 * 24 * 60 * 60;
-
-/** Validates that a break fits entirely within a weekday's opening hours.
- * A break may touch the exact opening or closing minute.
- * Returns a details object naming the offending values -- empty means valid.
- */
-export function validateBreakAgainstOpeningHours(
-  breakInfo: { weekday: number; startMinute: number; endMinute: number },
-  sessionLengthMinutes: number,
-  now: number = Math.floor(Date.now() / 1000),
-  timezone?: string,
-): Record<string, unknown> {
-  const details: Record<string, unknown> = {};
-  const tz = timezone ?? "Europe/Istanbul";
-  const profileNow = now;
-  // Determine the date range for the break's weekday.
-  const targetWeekday = breakInfo.weekday; // 0=Sun, 1=Mon, ..., 6=Sat
-  const nowDate = new Date(profileNow * 1000);
-  nowDate.setUTCMinutes(0, 0, 0);
-  const daysSince = (targetWeekday - nowDate.getUTCDay() + 7) % 7;
-  const weekStart = profileNow + daysSince * 24 * 60 * 60;
-  const weekEnd = weekStart + 7 * 24 * 60 * 60; // next weekday start
-  // For now, we'll validate against the session length and basic bounds.
-  // The full working hours determination would need the shop's schedule.
-  // Minimum check: break must not start before opening or end after closing.
-  // Since we don't have explicit opening hours here, we validate that the break
-  // fits within a reasonable range based on the session pattern.
-  const sessionSeconds = sessionLengthMinutes * 60;
-  // Check that end minute is after start minute (allow touching)
-  if (breakInfo.endMinute <= breakInfo.startMinute) {
-    details.breakFormat = "Break end minute must be after start minute.";
-  }
-  // Check that break doesn't extend beyond a reasonable range (7 days from now)
-  const maxStartsAt = profileNow + MAX_DAYS_AHEAD * 24 * 60 * 60;
-  if (breakInfo.startMinute > maxStartsAt || breakInfo.endMinute > maxStartsAt) {
-    details.breakRange = "Break extends beyond the allowed horizon.";
-  }
-  return details;
-}
 
 /** The availability grid's bounds (the spec's I/O matrix): every slot must
  * be in the future, at most 60 days out, on a 15-minute boundary, and not
@@ -472,11 +448,20 @@ export interface ProviderProfileView {
   minimumNoticeMinutes: number;
   maxBookingDaysAhead: number | null;
   bufferMinutes: number;
+  /** Issue #151: "day-before" or "same-morning". Default is "day-before". */
+  reminderTiming: "day-before" | "same-morning";
   verifiedSessionCount: number;
   /** Issue #2: the provider's own cancellation count, shown beside the
    * verified-session line. An honest zero, never hidden. */
   providerCancellationCount: number;
   isApproved: boolean;
+  /** A suspended shop is never returned publicly (`getPublicProviderProfile`
+   * refuses it), but its own panel still reads the profile -- that is what
+   * shows the reason below. */
+  isSuspended: boolean;
+  /** The latest admin-stated reason, or `null` when the shop is not
+   * suspended. */
+  suspensionReason: string | null;
   /** Issue #62: the shop has paused new bookings. `slots` is empty while
    * this is `true` (existing bookings are unaffected), and the profile page
    * says so instead of offering a slot. */
@@ -484,16 +469,14 @@ export interface ProviderProfileView {
   /** Issues #64/#65: the shop's IANA timezone -- every slot label is
    * rendered in this zone, and weekday breaks are named in it. */
   timezone: string;
-  /** Issue #140: true when shop has been suspended by an administrator. */
-  isSuspended: boolean;
-  /** Issue #140: admin's reason for the suspension, if suspended. */
-  suspensionReason: string | null;
   /** UTC epoch seconds, ascending. */
   slots: number[];
   /** Issue #65: the shop's own weekly breaks -- present on the owner's own
    * view (`GET /me/provider`), omitted from the public profile, which only
    * ever sees the effect of them (those slots are simply not offered). */
   breaks?: ProviderBreak[];
+  /** Issue #3: verified reviews, newest first (the db layer's own order). */
+  reviews: ReviewView[];
 }
 
 /** The one place a `ProviderProfileRow` becomes an HTTP response -- shared
@@ -533,6 +516,7 @@ export function buildProviderProfileView(
     minimumNoticeMinutes: profile.minimumNoticeMinutes,
     maxBookingDaysAhead: profile.maxBookingDaysAhead,
     bufferMinutes: profile.bufferMinutes,
+    reminderTiming: (profile.reminderTiming as "day-before" | "same-morning") ?? "day-before",
     verifiedSessionCount: profile.verifiedSessionCount,
     providerCancellationCount: profile.providerCancellationCount,
     isApproved: profile.isApproved,
@@ -541,6 +525,7 @@ export function buildProviderProfileView(
     isSuspended: profile.suspendedAt !== null,
     suspensionReason: profile.suspensionReason ?? null,
     slots: slots.map((slot) => (typeof slot === "number" ? slot : slot.startsAt)),
+    reviews,
   };
 }
 
@@ -610,7 +595,8 @@ export async function getPublicProviderProfile(
   visibleStarts = visibleStarts.filter((startsAt) =>
     isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead),
   );
-  return buildProviderProfileView(profile, category, visibleStarts);
+  const reviewRows = await listReviewsForProvider(db, profile.id);
+  return buildProviderProfileView(profile, category, visibleStarts, reviewRows.map(toReviewView));
 }
 
 /** `GET /me/provider`: the caller's own profile, including while
@@ -654,6 +640,7 @@ export async function updateProviderRules(
     cancellationWindowHours: input.cancellationWindowHours,
     maxBookingDaysAhead: input.maxBookingDaysAhead,
     bufferMinutes: input.bufferMinutes ?? 0,
+    reminderTiming: input.reminderTiming,
   });
   return getOwnProviderProfile(db, walletAddress);
 }
@@ -771,46 +758,15 @@ export async function setProviderBreaks(
   if (!profile) {
     throw new NotAProviderError();
   }
-  const breaks = rawBreaks;
-  // Validate each break against opening hours.
-  const validatedBreaks: Array<{ weekday: number; startMinute: number; endMinute: number }> = [];
-  for (const breakItem of rawBreaks as Array<{ weekday: number; startMinute: number; endMinute: number }> || []) {
-    // Validate break against opening hours.
-    const details = validateBreakAgainstOpeningHours(breakItem, profile.sessionLengthMinutes, now, profile.timezone);
-    if (Object.keys(details).length > 0) {
-      throw new InvalidAvailabilitySlotsError({
-        invalid: [breakItem],
-        message: "Break must fit within weekday's opening hours.",
-      });
-    }
-    // Validate break doesn't overlap with other breaks on the same weekday.
-    const existingSameWeekday = validatedBreaks.filter(
-      (b) => b.weekday === breakItem.weekday && !(breakItem.endMinute <= b.startMinute || b.endMinute <= breakItem.startMinute),
-    );
-    if (existingSameWeekday.length > 0) {
-      throw new InvalidAvailabilitySlotsError({
-        invalid: [breakItem],
-        message: "Breaks on the same weekday must not overlap.",
-      });
-    }
-    // Validate break format: end must be after start (allow touching).
-    if (breakItem.endMinute <= breakItem.startMinute) {
-      throw new InvalidAvailabilitySlotsError({
-        invalid: [breakItem],
-        message: "Break end must be after start.",
-      });
-    }
-    validatedBreaks.push(breakItem);
-  }
-
-  await replaceProviderBreaks(db, profile.id, validatedBreaks);
-  const futureSlots = await listFutureSlots(db, profile.id, { now });
-  await replaceFutureSlots(
-    db,
-    profile.id,
-    filterSlotsOutsideBreaks(validatedBreaks, futureSlots.map((slot) => slot.startsAt), profile.timezone),
-    now,
+  const breaks = validateBreaks(rawBreaks);
+  const futureStarts = (await listFutureSlots(db, profile.id, { now })).map((slot) => slot.startsAt);
+  assertBreaksWithinRanges(
+    breaks,
+    workingRangesForSlots(futureStarts, profile.sessionLengthMinutes, profile.timezone),
   );
+
+  await replaceProviderBreaks(db, profile.id, breaks);
+  await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(futureStarts, profile.timezone, breaks), now);
   return getOwnProviderProfile(db, walletAddress, now);
 }
 
@@ -860,59 +816,29 @@ export async function updateProviderAvailability(
     throw new NotAProviderError();
   }
   const { slots, weekday } = input;
-  // When a specific weekday is given, only modify slots that fall on that
-  // weekday; all other weekdays remain untouched.
-  if (weekday !== undefined && weekday >= 0 && weekday <= 6) {
-    // Compute the date range for the requested weekday in the provider's timezone.
-    const tz = profile.timezone ?? "Europe/Istanbul";
-    const nowDate = new Date(now * 1000);
-    nowDate.setUTCMinutes(0, 0, 0);
-    const targetWeekday = weekday; // 0=Sun, 1=Mon, ..., 6=Sat
-    // Find the next occurrence of this weekday.
-    const daysUntil = (targetWeekday - nowDate.getUTCDay() + 7) % 7;
-    const weekStart = Math.floor((nowDate.getTime() / 1000) + daysUntil * 24 * 60 * 60);
-    const weekEnd = weekStart + 7 * 24 * 60 * 60; // inclusive end (next weekday start)
-    // Filter slots to only those within this weekday's range.
-    const weekdaySlots = slots.filter((slot) => {
-      return slot >= weekStart && slot < weekEnd;
-    });
-    // Validate that the weekday slots don't overlap with existing slots on the same day.
-    const existingWeekdaySlots = await listFutureSlots(db, profile.id, { now });
-    const existingWeekday = existingWeekdaySlots.filter((slot) => {
-      return slot >= weekStart && slot < weekEnd;
-    });
-    // Merge: keep existing slots, add new ones, reject overlaps.
-    const allSlots = [...new Set([...existingWeekday, ...weekdaySlots])].sort((a, b) => a - b);
-    // Check for overlaps within the new slots against each other and existing.
-    const sessionSeconds = profile.sessionLengthMinutes * 60;
-    const sorted = [...allSlots];
-    const overlapping: number[] = [];
-    for (let i = 1; i < sorted.length; i += 1) {
-      if (sorted[i] - sorted[i - 1] < sessionSeconds) {
-        overlapping.push(sorted[i]);
-      }
-    }
-    if (overlapping.length > 0) {
-      throw new InvalidAvailabilitySlotsError({
-        invalid: overlapping,
-        message: "Some slots overlap on the same weekday.",
-      });
-    }
-    // Replace only the slots for this weekday, preserving all other weekdays.
-    // Remove existing slots for this weekday, then add the new ones.
-    const weekRange = [weekStart, weekEnd];
-    await closeSlotsInRange(db, profile.id, weekRange[0], weekRange[1], now);
-    await replaceFutureSlots(db, profile.id, weekdaySlots, now);
-  } else {
-    // No weekday specified: replace all future slots as before.
-    const details = validateAvailabilitySlots(slots, profile.sessionLengthMinutes, now);
-    if (Object.keys(details).length > 0) {
-      throw new InvalidAvailabilitySlotsError(details);
-    }
-    // Issue #65: a slot inside one of the shop's own breaks is never offered.
-    const breaks = await listProviderBreaks(db, profile.id);
-    await replaceFutureSlots(db, profile.id, filterSlotsOutsideBreaks(slots, profile.timezone, breaks), now);
+  // With a weekday, only that weekday (in the shop's own timezone) is
+  // replaced; every other day's slots are carried over untouched.
+  const isTargetDay = (startsAt: number) =>
+    weekday === undefined || zonedClock(startsAt, profile.timezone).weekday === weekday;
+  const requested = weekday === undefined ? slots : slots.filter((slot) => Number.isInteger(slot) && isTargetDay(slot));
+  const details = validateAvailabilitySlots(requested, profile.sessionLengthMinutes, now);
+  if (Object.keys(details).length > 0) {
+    throw new InvalidAvailabilitySlotsError(details);
   }
+  const kept =
+    weekday === undefined
+      ? []
+      : (await listFutureSlots(db, profile.id, { now }))
+          .map((slot) => slot.startsAt)
+          .filter((startsAt) => !isTargetDay(startsAt));
+  // Issue #65: a slot inside one of the shop's own breaks is never offered.
+  const breaks = await listProviderBreaks(db, profile.id);
+  await replaceFutureSlots(
+    db,
+    profile.id,
+    [...kept, ...filterSlotsOutsideBreaks(requested, profile.timezone, breaks)],
+    now,
+  );
   return getOwnProviderProfile(db, walletAddress, now);
 }
 
@@ -929,6 +855,10 @@ export interface ProviderProfileTextInput {
   sessionLengthMinutes: number;
   /** "How to find the shop" -- free text, no geocoding. */
   location: string;
+  /** Issue #128: notice text shown on public profile and booking page */
+  noticeText?: string;
+  /** Issue #128: epoch seconds after which the notice is no longer shown */
+  noticeEndDate?: number;
 }
 
 const MIN_PROFILE_SESSION_LENGTH_MINUTES = 15;
@@ -944,6 +874,12 @@ export function validateProviderProfileText(input: ProviderProfileTextInput): Re
   }
   if (typeof input.bio !== "string" || input.bio.trim() === "") {
     details.bio = "Description is required.";
+  }
+  if (input.noticeText !== undefined && typeof input.noticeText !== "string") {
+    details.noticeText = "Notice text must be a string.";
+  }
+  if (input.noticeEndDate !== undefined && !Number.isFinite(input.noticeEndDate)) {
+    details.noticeEndDate = "Notice end date must be a number.";
   }
   if (
     !Array.isArray(input.languages) ||
@@ -996,6 +932,8 @@ export async function updateProviderProfile(
     languages: JSON.stringify([...new Set(input.languages.map((language) => language.trim()))]),
     sessionLengthMinutes: input.sessionLengthMinutes,
     location: input.location.trim(),
+    noticeText: input.noticeText?.trim(),
+    noticeEndDate: input.noticeEndDate,
   });
   return getOwnProviderProfile(db, walletAddress, now);
 }
@@ -1223,6 +1161,11 @@ export async function listDiscoverProviders(
   }
 
   const categoryById = new Map(allCategories.map((row) => [row.id, row]));
+  const weeklyPatternSlotsByProvider = await listWeeklyPatternSlotsByProvider(
+    db,
+    profiles.map((profile) => profile.id),
+    now,
+  );
   const earliestSlotsByProvider = await listEarliestOfferedSlotsByProvider(
     db,
     profiles.map((profile) => ({
@@ -1232,11 +1175,6 @@ export async function listDiscoverProviders(
     })),
     now,
     CARD_EARLIEST_SLOTS_LIMIT,
-  );
-  const weeklyPatternSlotsByProvider = await listWeeklyPatternSlotsByProvider(
-    db,
-    profiles.map((profile) => profile.id),
-    now,
   );
   for (const profile of profiles) {
     if (profile.bookingsPaused) {
@@ -1275,7 +1213,6 @@ export async function listDiscoverProviders(
     );
   }
 
-  const weeklyPatternSlotsByProvider = new Map<string, number[]>();
   const cards = profiles.map((profile) => {
     const category = categoryById.get(profile.categoryId);
     if (!category) {
@@ -1487,4 +1424,45 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   );
 
   return [...categorySuggestions, ...serviceSuggestions, ...providerSuggestions].slice(0, MAX_SUGGESTIONS);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #164: the bookings behind a shop's verified-session count.
+// ---------------------------------------------------------------------------
+
+export interface VerifiedSessionBookingView {
+  id: string;
+  slotStartsAt: number | null;
+  deposit: { amount: string; asset: string };
+}
+
+export interface VerifiedSessionsView {
+  /** Always exactly `bookings.length` -- the count and the list agree. */
+  count: number;
+  bookings: VerifiedSessionBookingView[];
+}
+
+/** `GET /me/provider/verified-sessions`: only the caller's own *released*
+ * bookings are in the list -- a returned (`refunded`) or disputed booking
+ * was never a completed session and is never counted. Resolving the shop
+ * from the caller's wallet is the ownership check: another shop's wallet
+ * has no profile here and gets `NotAProviderError`, never that shop's rows. */
+export async function listVerifiedSessionBookings(
+  db: Db,
+  walletAddress: string,
+): Promise<VerifiedSessionsView> {
+  const profile = await getProviderProfileByWallet(db, walletAddress);
+  if (!profile) {
+    throw new NotAProviderError();
+  }
+  const rows = await listBookingRowsForProvider(db, profile.id);
+  const bookings = rows
+    .filter(({ booking }) => booking.escrowState === "released")
+    .sort((a, b) => (b.slotStartsAt ?? 0) - (a.slotStartsAt ?? 0))
+    .map(({ booking, slotStartsAt }) => ({
+      id: booking.id,
+      slotStartsAt,
+      deposit: { amount: booking.depositAmount, asset: ASSET },
+    }));
+  return { count: bookings.length, bookings };
 }

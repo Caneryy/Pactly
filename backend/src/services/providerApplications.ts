@@ -23,6 +23,7 @@ import {
   getProviderApplicationById,
   insertProviderApplication,
   listPendingProviderApplications,
+  setPendingProviderApplicationAdminNote,
   updatePendingProviderApplication,
   type ProviderApplicationRow,
 } from "../db/providerApplications.js";
@@ -46,6 +47,7 @@ const MAX_LOCATION = 120;
 const MIN_DESCRIPTION = 10;
 const MAX_DESCRIPTION = 600;
 const MAX_REJECTION_REASON = 400;
+export const MAX_ADMIN_NOTE = 1000;
 
 export class InvalidProviderApplicationError extends Error {
   readonly details: Record<string, string>;
@@ -200,9 +202,12 @@ export interface ProviderApplicationView {
   profileId: string | null;
 }
 
-/** The admin queue's row: the applicant's view plus who is asking. */
+/** The admin queue's row: the applicant's view plus who is asking and the
+ * admin-only note. `adminNote` lives here and only here -- never on
+ * {@link ProviderApplicationView}, which is what the applicant reads. */
 export interface AdminProviderApplicationView extends ProviderApplicationView {
   walletAddress: string;
+  adminNote: string | null;
 }
 
 async function buildView(db: Db, row: ProviderApplicationRow, category: CategoryRow): Promise<ProviderApplicationView> {
@@ -227,6 +232,14 @@ async function buildView(db: Db, row: ProviderApplicationRow, category: Category
   };
 }
 
+async function buildAdminView(db: Db, row: ProviderApplicationRow): Promise<AdminProviderApplicationView> {
+  return {
+    ...(await buildView(db, row, await categoryForRow(db, row))),
+    walletAddress: row.walletAddress,
+    adminNote: row.adminNote,
+  };
+}
+
 async function categoryForRow(db: Db, row: ProviderApplicationRow): Promise<CategoryRow> {
   const category = await getCategoryById(db, row.categoryId);
   if (!category) {
@@ -241,6 +254,14 @@ async function categoryForRow(db: Db, row: ProviderApplicationRow): Promise<Cate
  * application or an already-listed wallet, then records the application
  * and creates (or, after a rejection, rewrites) the unapproved profile. */
 export async function applyAsProvider(db: Db, walletAddress: string, input: ProviderApplicationInput): Promise<ProviderApplicationView> {
+  // Issue #125: refuse a wallet that isn't a Stellar G... address -- a
+  // custodial passkey-kit wallet (C...) or anything else is never a wallet
+  // this backend can hold a profile or an escrow deposit for.
+  if (!walletAddress.trim().startsWith("G")) {
+    throw new InvalidProviderApplicationError({
+      walletAddress: `Wallet address must start with G (got: ${walletAddress}).`,
+    });
+  }
   const details = validateProviderApplication(input);
   if (Object.keys(details).length === 0) {
     const category = await getCategoryById(db, input.categoryId);
@@ -389,7 +410,7 @@ export async function listPendingApplications(db: Db): Promise<AdminProviderAppl
   const rows = await listPendingProviderApplications(db);
   const views: AdminProviderApplicationView[] = [];
   for (const row of rows) {
-    views.push({ ...(await buildView(db, row, await categoryForRow(db, row))), walletAddress: row.walletAddress });
+    views.push(await buildAdminView(db, row));
   }
   return views;
 }
@@ -445,7 +466,6 @@ export async function decideApplication(
     // hold the deposit leaves the application exactly as pending as it
     // found it -- and the admin's own screen says what is missing.
     await requireUsdcTrustline(profile.walletAddress, deps.usdcTrustline);
-    await setProviderProfileApproved(db, profile.id, true);
   }
 
   const decisionAt = Date.now();
@@ -475,5 +495,32 @@ export async function decideApplication(
   });
 
   const updated = (await getProviderApplicationById(db, id))!;
-  return { ...(await buildView(db, updated, await categoryForRow(db, updated))), walletAddress: updated.walletAddress };
+  return buildAdminView(db, updated);
+}
+
+/** `PUT /admin/applications/:id/note`: sets the admin-only note on a
+ * pending application. The note is trimmed; an empty (or missing) note
+ * clears it. It is never returned to the applicant -- see
+ * {@link AdminProviderApplicationView}. */
+export async function setApplicationAdminNote(db: Db, id: string, note: unknown): Promise<AdminProviderApplicationView> {
+  if (note !== null && note !== undefined && typeof note !== "string") {
+    throw new InvalidProviderApplicationError({ note: "Note must be text." });
+  }
+  const clean = cleanText(note);
+  if (clean.length > MAX_ADMIN_NOTE) {
+    throw new InvalidProviderApplicationError({ note: `Keep the note to ${MAX_ADMIN_NOTE} characters or fewer.` });
+  }
+  const row = await getProviderApplicationById(db, id);
+  if (!row) {
+    throw new ProviderApplicationNotFoundError();
+  }
+  if (row.state !== "pending") {
+    throw new ProviderApplicationDecidedError();
+  }
+  const written = await setPendingProviderApplicationAdminNote(db, id, clean.length > 0 ? clean : null);
+  if (!written) {
+    // Decided between the read above and this write.
+    throw new ProviderApplicationDecidedError();
+  }
+  return buildAdminView(db, (await getProviderApplicationById(db, id))!);
 }

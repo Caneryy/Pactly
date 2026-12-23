@@ -191,6 +191,11 @@ export async function listApprovedProviderProfilesForDiscover(
       suspensionReason: providerProfiles.suspensionReason,
       bookingsPaused: providerProfiles.bookingsPaused,
       timezone: providerProfiles.timezone,
+      reminderTiming: providerProfiles.reminderTiming,
+      intakeQuestions: providerProfiles.intakeQuestions,
+      intakeAnswers: providerProfiles.intakeAnswers,
+      noticeText: providerProfiles.noticeText,
+      noticeEndDate: providerProfiles.noticeEndDate,
       verifiedSessionCount: providerProfiles.verifiedSessionCount,
       providerCancellationCount: providerProfiles.providerCancellationCount,
       createdAt: providerProfiles.createdAt,
@@ -209,6 +214,8 @@ export interface ProviderRulesValues {
   minimumNoticeMinutes?: number;
   maxBookingDaysAhead?: number | null;
   bufferMinutes: number;
+  /** Issue #151: reminder timing ("day-before" or "same-morning"). */
+  reminderTiming?: "day-before" | "same-morning";
 }
 
 /** `services/profile.ts`'s `updateProviderRules` write path -- the one
@@ -317,6 +324,9 @@ export interface ProviderProfileTextValues {
   languages: string;
   sessionLengthMinutes: number;
   location: string;
+  /** Left as stored when omitted. */
+  noticeText?: string;
+  noticeEndDate?: number;
 }
 
 export async function updateProviderProfileText(db: Db, id: string, values: ProviderProfileTextValues): Promise<void> {
@@ -328,6 +338,8 @@ export async function updateProviderProfileText(db: Db, id: string, values: Prov
       languages: values.languages,
       sessionLengthMinutes: values.sessionLengthMinutes,
       location: values.location,
+      noticeText: values.noticeText,
+      noticeEndDate: values.noticeEndDate,
     })
     .where(eq(providerProfiles.id, id));
   if (result.changes === 0) {
@@ -351,6 +363,9 @@ export async function updateProviderProfileRules(db: Db, id: string, values: Pro
   if (values.bufferMinutes !== undefined) {
     updateFields.bufferMinutes = values.bufferMinutes;
   }
+  if (values.reminderTiming !== undefined) {
+    updateFields.reminderTiming = values.reminderTiming;
+  }
   const result = await db
     .update(providerProfiles)
     .set(updateFields)
@@ -360,28 +375,11 @@ export async function updateProviderProfileRules(db: Db, id: string, values: Pro
   }
 }
 
-/** Issue #62: sets the shop's own pause on new bookings. */
-export async function setProviderProfileBookingsPaused(db: Db, id: string, paused: boolean): Promise<void> {
-  const result = await db
-    .update(providerProfiles)
-    .set({ bookingsPaused: paused })
-    .where(eq(providerProfiles.id, id));
-  if (result.changes === 0) {
-    throw new TypeError(`No provider profile exists with id "${id}"`);
-  }
-}
-
-/** Admin suspension: records the suspension timestamp and reason on a
- * provider profile. Throws if `id` matches no row. */
-export async function setProviderProfileSuspension(
-  db: Db,
-  id: string,
-  values: { suspendedAt: number | null; reason: string | null },
-): Promise<void> {
-  const result = await db
-    .update(providerProfiles)
-    .set({ suspendedAt: values.suspendedAt, suspensionReason: values.reason })
-    .where(eq(providerProfiles.id, id));
+/** Issues #146-#148: replaces the shop's intake questions (a JSON array of
+ * `{ id, label, required }`). Bookings already held keep their own copy of
+ * the questions they were asked -- this never rewrites them. */
+export async function setProviderProfileIntakeQuestions(db: Db, id: string, intakeQuestionsJson: string): Promise<void> {
+  const result = await db.update(providerProfiles).set({ intakeQuestions: intakeQuestionsJson }).where(eq(providerProfiles.id, id));
   if (result.changes === 0) {
     throw new TypeError(`No provider profile exists with id "${id}"`);
   }
