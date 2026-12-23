@@ -9,13 +9,13 @@ import { eq } from "drizzle-orm";
 import { Keypair } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { bookings } from "../src/db/schema.js";
 import { REPLY_EDIT_WINDOW_SECONDS } from "../src/services/reviews.js";
 import {
   closeDatabase,
   openTestDatabase,
   seedBooking,
+  sessionJwt,
   seedCategory,
   seedProviderProfile,
 } from "./helpers.js";
@@ -48,16 +48,22 @@ async function world(): Promise<World> {
     app,
     providerId,
     shopWallet,
-    shopToken: await issuePactlyJwt(shopWallet),
-    adminToken: await issuePactlyJwt(TEST_ADMIN_WALLET),
+    shopToken: await sessionJwt(shopWallet),
+    adminToken: await sessionJwt(TEST_ADMIN_WALLET),
   };
 }
 
 async function releasedBooking(w: World, escrowState: string = "released"): Promise<{ id: string; wallet: string; token: string }> {
   const wallet = Keypair.random().publicKey();
   const id = await seedBooking(w.result, { providerProfileId: w.providerId, clientWalletAddress: wallet });
-  await w.result.db.update(bookings).set({ escrowState: escrowState as "released" }).where(eq(bookings.id, id));
-  return { id, wallet, token: await issuePactlyJwt(wallet) };
+  await w.result.db
+    .update(bookings)
+    .set({
+      escrowState: escrowState as "released",
+      verifiedSessionCountedAt: escrowState === "released" ? Math.floor(Date.now() / 1000) : null,
+    })
+    .where(eq(bookings.id, id));
+  return { id, wallet, token: await sessionJwt(wallet) };
 }
 
 async function post(w: World, path: string, token: string, body: unknown): Promise<Response> {
@@ -108,7 +114,7 @@ test("the review route refuses every wrong case with its own code", async () => 
   const w = await world();
   try {
     const booking = await releasedBooking(w);
-    const stranger = await issuePactlyJwt(Keypair.random().publicKey());
+    const stranger = await sessionJwt(Keypair.random().publicKey());
     assert.equal((await post(w, `/bookings/${booking.id}/review`, stranger, { rating: 5 })).status, 404);
     assert.equal((await post(w, "/bookings/nope/review", booking.token, { rating: 5 })).status, 404);
 
@@ -133,16 +139,21 @@ test("the review route refuses every wrong case with its own code", async () => 
 test("a booking that was not delivered cannot be reviewed, with a clear message", async () => {
   const w = await world();
   try {
-    for (const state of ["locked", "refunded", "forfeited", "disputed"]) {
+    for (const state of ["locked", "refunded", "disputed"]) {
       const booking = await releasedBooking(w, state);
       const res = await post(w, `/bookings/${booking.id}/review`, booking.token, { rating: 5, comment: "no" });
       assert.equal(res.status, 409, state);
       const body = (await res.json()) as { code: string; message: string };
       assert.equal(body.code, "BOOKING_NOT_RELEASED");
-      if (state === "refunded" || state === "forfeited") {
-        assert.match(body.message, /refunded or forfeited/);
+      if (state === "refunded") {
+        assert.match(body.message, /refunded/);
       }
     }
+    // A forfeit (no-show) also ends "released", but no session was counted.
+    const forfeited = await releasedBooking(w);
+    await w.result.db.update(bookings).set({ verifiedSessionCountedAt: null }).where(eq(bookings.id, forfeited.id));
+    const res = await post(w, `/bookings/${forfeited.id}/review`, forfeited.token, { rating: 5, comment: "no" });
+    assert.equal(res.status, 409);
     assert.equal((await profile(w)).reviews.length, 0);
   } finally {
     closeDatabase(w.result);
@@ -181,7 +192,7 @@ test("the shop replies once, may edit within the window, and not after it", asyn
   const w = await world();
   try {
     const { reviewId } = await review(w, 5);
-    const stranger = await issuePactlyJwt(Keypair.random().publicKey());
+    const stranger = await sessionJwt(Keypair.random().publicKey());
     assert.equal((await post(w, `/reviews/${reviewId}/reply`, stranger, { text: "hi" })).status, 403);
     assert.equal((await post(w, `/reviews/${reviewId}/reply`, w.shopToken, { text: "   " })).status, 400);
     assert.equal((await post(w, `/reviews/${reviewId}/reply`, w.shopToken, { text: "x".repeat(501) })).status, 400);
@@ -213,7 +224,7 @@ test("reports: any signed-in wallet once, the admin lists them, hiding removes t
     const bad = await review(w, 1, "unfair and false");
     assert.deepEqual((await profile(w)).reviewSummary, { average: 3, count: 2 });
 
-    const reporter = await issuePactlyJwt(Keypair.random().publicKey());
+    const reporter = await sessionJwt(Keypair.random().publicKey());
     assert.equal((await post(w, `/reviews/${bad.reviewId}/report`, reporter, { reason: "" })).status, 400);
     assert.equal((await post(w, `/reviews/${bad.reviewId}/report`, w.shopToken, { reason: "Not a real client" })).status, 201);
     const dup = await post(w, `/reviews/${bad.reviewId}/report`, w.shopToken, { reason: "again" });
@@ -298,7 +309,7 @@ test("the public profile tells the shop's own owner, and only them, that they ow
       return ((await res.json()) as { viewerIsOwner?: boolean }).viewerIsOwner;
     };
     assert.equal(await as(w.shopToken), true);
-    assert.equal(await as(await issuePactlyJwt(Keypair.random().publicKey())), false);
+    assert.equal(await as(await sessionJwt(Keypair.random().publicKey())), false);
     assert.equal(await as(), false);
   } finally {
     closeDatabase(w.result);

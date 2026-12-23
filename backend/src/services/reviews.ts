@@ -85,12 +85,14 @@ export async function createReview(
 ): Promise<ReviewView> {
   const booking = await getBookingForClient(db, bookingId, walletAddress);
 
-  if (booking.escrowState !== "released") {
+  // A forfeit (no-show) and a dispute settled for the shop also end as
+  // "released", so the chain-confirmed session count is what proves the
+  // appointment was delivered.
+  if (booking.escrowState !== "released" || booking.verifiedSessionCountedAt === null) {
     const reason =
-      (booking.escrowState as string | null) === "refunded" ||
-      (booking.escrowState as string | null) === "forfeited"
-        ? "This booking was refunded or forfeited, not delivered, so it cannot be reviewed."
-        : "Only a booking whose deposit was released can be reviewed.";
+      booking.escrowState === "refunded"
+        ? "This booking was refunded, not delivered, so it cannot be reviewed."
+        : "Only a booking whose session was delivered can be reviewed.";
     throw new BookingEscrowStateError(reason);
   }
 
@@ -222,7 +224,14 @@ export async function reportReview(
     throw new ReviewReportExistsError();
   }
   const reportId = randomUUID();
-  await insertReviewReport(db, { id: reportId, reviewId, reportedByWallet: walletAddress, reason: text, createdAt: now });
+  try {
+    await insertReviewReport(db, { id: reportId, reviewId, reportedByWallet: walletAddress, reason: text, createdAt: now });
+  } catch (error) {
+    // Two reports from the same wallet at once: the second hits the unique
+    // constraint and gets the same answer as a later repeat.
+    if (error instanceof Error && /UNIQUE constraint failed/.test(error.message)) throw new ReviewReportExistsError();
+    throw error;
+  }
   return { reportId };
 }
 
@@ -247,6 +256,9 @@ export async function unhideReview(db: Db, reviewId: string): Promise<void> {
   await setReviewHidden(db, reviewId, null);
 }
 
-export function listReviewReportsForAdmin(db: Db): Promise<ReviewReportListItem[]> {
-  return listReviewReports(db);
+export function listReviewReportsForAdmin(
+  db: Db,
+  page: { limit?: number; offset?: number } = {},
+): Promise<ReviewReportListItem[]> {
+  return listReviewReports(db, page);
 }

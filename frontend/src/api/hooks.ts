@@ -988,11 +988,11 @@ export function submitShopReport(providerId: string, reason: string, session: Se
 
 // Issue #358: reviews -- reply, report, and the admin queue.
 export function replyToReview(reviewId: string, text: string, session: Session): Promise<{ review: ProviderReview }> {
-  return apiPost<{ review: ProviderReview }>(`/reviews/${reviewId}/reply`, { text }, session.token);
+  return apiPost<{ review: ProviderReview }>(`/reviews/${encodeURIComponent(reviewId)}/reply`, { text }, session.token);
 }
 
 export function reportReview(reviewId: string, reason: string, session: Session): Promise<{ reportId: string }> {
-  return apiPost<{ reportId: string }>(`/reviews/${reviewId}/report`, { reason }, session.token);
+  return apiPost<{ reportId: string }>(`/reviews/${encodeURIComponent(reviewId)}/report`, { reason }, session.token);
 }
 
 export function getReviewReportsForAdmin(session: Session): Promise<{ reports: ReviewReportItem[] }> {
@@ -1000,11 +1000,11 @@ export function getReviewReportsForAdmin(session: Session): Promise<{ reports: R
 }
 
 export function hideReviewAsAdmin(reviewId: string, reason: string, session: Session): Promise<{ hidden: boolean }> {
-  return apiPost<{ hidden: boolean }>(`/admin/reviews/${reviewId}/hide`, { reason }, session.token);
+  return apiPost<{ hidden: boolean }>(`/admin/reviews/${encodeURIComponent(reviewId)}/hide`, { reason }, session.token);
 }
 
 export function unhideReviewAsAdmin(reviewId: string, session: Session): Promise<{ hidden: boolean }> {
-  return apiPost<{ hidden: boolean }>(`/admin/reviews/${reviewId}/unhide`, {}, session.token);
+  return apiPost<{ hidden: boolean }>(`/admin/reviews/${encodeURIComponent(reviewId)}/unhide`, {}, session.token);
 }
 
 export function getShopReportsForAdmin(session: Session): Promise<ShopReportsListResponse> {

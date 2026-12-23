@@ -6,7 +6,7 @@
  */
 import { and, eq, lt } from "drizzle-orm";
 
-import type { Db } from "./client.js";
+import type { Db, DbOrTx } from "./client.js";
 import { passkeyCredentials, users, webauthnChallenges, type WebauthnChallengeKind } from "./schema.js";
 
 export type UserRow = typeof users.$inferSelect;
@@ -83,8 +83,8 @@ export async function getPasskeyCredentialById(db: Db, id: string): Promise<Pass
   return row;
 }
 
-export async function updatePasskeyCounter(db: Db, id: string, counter: number): Promise<void> {
-  await db.update(passkeyCredentials).set({ counter }).where(eq(passkeyCredentials.id, id));
+export function updatePasskeyCounterSync(db: DbOrTx, id: string, counter: number): void {
+  db.update(passkeyCredentials).set({ counter }).where(eq(passkeyCredentials.id, id)).run();
 }
 
 /** Every credential a user has registered -- the step-up assertion's own

@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Story 4.1/4.2 at the HTTP boundary: a wallet applies to list its shop,
  * reads the application back, and an admin approves or rejects it. Driven
@@ -39,7 +40,7 @@ function validApplication(categoryId: string) {
 }
 
 async function bearer(walletAddress: string): Promise<{ authorization: string; "content-type": string }> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 test("deposit preview matches the deposit stored on apply; out-of-range rate is 400", async () => {

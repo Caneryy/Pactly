@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Admin suspension: an approved shop can be suspended with a reason and
  * unsuspended again. A suspended shop is absent from discovery and search
@@ -26,7 +27,7 @@ const FAKE_USDC_DEPS = {
 };
 
 async function bearer(walletAddress: string): Promise<{ authorization: string; "content-type": string }> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 async function suspend(

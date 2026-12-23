@@ -101,6 +101,53 @@ export async function hasUsdcTrustline(account: string, deps: UsdcTrustlineDeps 
   return hasTrustline(account, usdc.code, usdc.issuer);
 }
 
+export interface ClientUsdcHoldings {
+  hasTrustline: boolean;
+  /** USDC balance in smallest units. `"0"` when the account has no line. */
+  balanceSmallestUnits: string;
+}
+
+function usdcBalanceSmallestUnits(
+  balances: AccountHeldAssets["balances"],
+  assetCode: string,
+  assetIssuer: string,
+): { hasTrustline: boolean; balanceSmallestUnits: string } {
+  const line = balances.find((balance) => balance.asset_code === assetCode && balance.asset_issuer === assetIssuer);
+  if (!line) return { hasTrustline: false, balanceSmallestUnits: "0" };
+  const decimal = typeof line.balance === "string" ? line.balance.trim() : "";
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(decimal);
+  if (!match || (match[2] ?? "").length > 7) {
+    throw new PaymentUnavailableError(`Horizon returned an unreadable USDC balance`);
+  }
+  const fraction = (match[2] ?? "").padEnd(7, "0");
+  const units = BigInt(match[1] as string) * 10_000_000n + BigInt(fraction);
+  return { hasTrustline: true, balanceSmallestUnits: units.toString() };
+}
+
+/** One Horizon account read that answers both "can this wallet hold USDC?"
+ * and "how much USDC does it hold?". A missing account holds nothing. An
+ * unreachable Horizon refuses rather than guessing. */
+export async function readClientUsdcHoldings(
+  account: string,
+  assetCode: string,
+  assetIssuer: string,
+  deps: TrustlineReadDeps = {},
+): Promise<ClientUsdcHoldings> {
+  const loadAccount = deps.loadAccount ?? defaultLoadAccount;
+  try {
+    const loaded = await loadAccount(account);
+    return usdcBalanceSmallestUnits(loaded.balances, assetCode, assetIssuer);
+  } catch (error) {
+    if (error instanceof PaymentUnavailableError) throw error;
+    const name = error instanceof Error ? error.name : "";
+    const message = error instanceof Error ? error.message : String(error);
+    if (name === "NotFoundError" || /not found|404/i.test(message)) {
+      return { hasTrustline: false, balanceSmallestUnits: "0" };
+    }
+    throw new PaymentUnavailableError(`Could not reach Horizon to read the USDC balance: ${message}`);
+  }
+}
+
 /** Refuses (typed {@link UsdcTrustlineMissingError}) unless `account` can
  * hold the anchor's USDC. Nothing is written and no transaction is built by
  * this call -- it is a gate a caller runs *before* it touches money. */

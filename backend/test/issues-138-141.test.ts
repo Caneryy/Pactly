@@ -144,7 +144,7 @@ test("Issue #140: suspended shop shows explanation to owner and hides it from ot
       walletAddress: ownerWallet,
     });
 
-    await suspendProviderProfile(result.db, shopId, "Policy violation investigation", now * 1000);
+    await suspendProviderProfile(result.db, shopId, "Policy violation investigation", "GADMIN", now * 1000);
 
     // Other caller or unauthenticated gets ProviderNotFoundError
     await assert.rejects(

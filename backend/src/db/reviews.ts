@@ -200,7 +200,13 @@ export interface ReviewReportListItem {
 }
 
 /** Admin view: every report, newest first, with the review it is about. */
-export async function listReviewReports(db: Db): Promise<ReviewReportListItem[]> {
+/** Newest first, one page at a time (default 50, at most 200). */
+export async function listReviewReports(
+  db: Db,
+  page: { limit?: number; offset?: number } = {},
+): Promise<ReviewReportListItem[]> {
+  const limit = Math.min(Math.max(Math.trunc(page.limit ?? 50), 1), 200);
+  const offset = Math.max(Math.trunc(page.offset ?? 0), 0);
   const rows = await db
     .select({
       id: reviewReports.id,
@@ -217,7 +223,9 @@ export async function listReviewReports(db: Db): Promise<ReviewReportListItem[]>
     .from(reviewReports)
     .innerJoin(reviews, eq(reviewReports.reviewId, reviews.id))
     .innerJoin(bookings, eq(reviews.bookingId, bookings.id))
-    .orderBy(desc(reviewReports.createdAt));
+    .orderBy(desc(reviewReports.createdAt), desc(reviewReports.id))
+    .limit(limit)
+    .offset(offset);
   return rows.map((row) => ({
     id: row.id,
     reviewId: row.reviewId,

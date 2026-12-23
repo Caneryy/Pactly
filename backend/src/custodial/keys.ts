@@ -19,6 +19,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { FeeBumpTransaction, Keypair, Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
 import { getUserByWalletAddress } from "../db/users.js";
 import { InvalidXdrError, NoCustodialAccountError } from "./errors.js";
@@ -79,7 +80,7 @@ export function decryptSecret(encoded: string): string {
  * {@link InvalidXdrError}. Both plain and fee-bump envelopes are accepted --
  * `TransactionBuilder.fromXDR` returns whichever the XDR is, and both
  * expose the same `sign(...)`/`toXDR()` surface. */
-function parseEnvelope(unsignedXdr: string): Transaction | FeeBumpTransaction {
+export function parseEnvelope(unsignedXdr: string): Transaction | FeeBumpTransaction {
   try {
     const parsed = TransactionBuilder.fromXDR(unsignedXdr, config.stellarNetworkPassphrase);
     if (parsed instanceof Transaction || parsed instanceof FeeBumpTransaction) {
@@ -111,8 +112,7 @@ export async function signXdrForWallet(
       const rail = passkeyKitRailKeypair(options.passkeyContractId);
       if (rail.publicKey() === walletAddress) {
         const envelope = parseEnvelope(unsignedXdr);
-        envelope.sign(rail);
-        return envelope.toXDR();
+        return signAndRecord(db, walletAddress, envelope, rail);
       }
     }
     throw new NoCustodialAccountError();
@@ -124,7 +124,22 @@ export async function signXdrForWallet(
     );
   }
   const keypair = Keypair.fromSecret(decryptSecret(user.encryptedSecret));
-  envelope.sign(keypair);
+  return signAndRecord(db, walletAddress, envelope, keypair);
+}
+
+/** The signature leaves this module only once its audit entry is stored. */
+function signAndRecord(db: Db, walletAddress: string, envelope: Transaction | FeeBumpTransaction, signer: Keypair): string {
+  envelope.sign(signer);
+  const { operations } = envelope instanceof FeeBumpTransaction ? envelope.innerTransaction : envelope;
+  auditedTransaction(db, (tx) =>
+    appendAuditEntrySync(tx, {
+      actorWallet: walletAddress,
+      role: "server",
+      action: "sign.server",
+      txHash: Buffer.from(envelope.hash()).toString("hex"),
+      detail: { operations: operations.map((operation) => operation.type) },
+    }),
+  );
   return envelope.toXDR();
 }
 

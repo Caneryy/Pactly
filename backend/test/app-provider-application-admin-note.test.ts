@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Admin-only note on a provider application. An admin can save a note on a
  * pending application and every other admin can read it; the applicant's
@@ -33,7 +34,7 @@ function validApplication(categoryId: string) {
 }
 
 async function bearer(walletAddress: string): Promise<{ authorization: string; "content-type": string }> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 async function applyAndGetId(app: ReturnType<typeof createApp>, categoryId: string): Promise<{ id: string; profileId: string }> {

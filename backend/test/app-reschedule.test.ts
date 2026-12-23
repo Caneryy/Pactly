@@ -6,6 +6,7 @@
  * `app.request(...)` at the HTTP boundary like the other booking tests.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -30,7 +31,7 @@ const FAKE_USDC_DEPS = {
 };
 
 async function bearer(walletAddress: string): Promise<Record<string, string>> {
-  return { authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(walletAddress)}`, "content-type": "application/json" };
 }
 
 test("a locked booking moves inside the window, keeping its escrow, and is refused outside it", async () => {

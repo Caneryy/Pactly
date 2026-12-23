@@ -19,8 +19,10 @@ import {
   release,
   cancelByProfessional,
   createBooking,
+  reschedule,
   type ChainCallDeps,
   type CreateBookingArgs,
+  type RescheduleArgs,
 } from "../src/chain/client.js";
 import { ChainConfigError, ChainContractError, ChainRequestError } from "../src/chain/errors.js";
 import { randomBookingId } from "./helpers.js";
@@ -232,4 +234,62 @@ test("createBooking rejects a non-finite cancelDeadline with a typed error, befo
       return true;
     },
   );
+});
+
+test("reschedule rejects a non-finite newCancelDeadline with a typed error, before any network access", async () => {
+  const signer = Keypair.random();
+  const args: RescheduleArgs = {
+    bookingId: randomBookingId(),
+    newCancelDeadline: Number.NaN,
+    newAppointmentAt: 1_767_312_000,
+  };
+
+  await assert.rejects(
+    async () => reschedule(args, signer, { contractId: fakeContractId(), ...unreachableStages() }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.match((error as Error).message, /cancelDeadline/);
+      return true;
+    },
+  );
+});
+
+test("reschedule rejects a non-finite newAppointmentAt with a typed error, before any network access", async () => {
+  const signer = Keypair.random();
+  const args: RescheduleArgs = {
+    bookingId: randomBookingId(),
+    newCancelDeadline: 1_767_312_000,
+    newAppointmentAt: Number.NaN,
+  };
+
+  await assert.rejects(
+    async () => reschedule(args, signer, { contractId: fakeContractId(), ...unreachableStages() }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.match((error as Error).message, /appointmentAt/);
+      return true;
+    },
+  );
+});
+
+test("reschedule's full success path resolves with the submitted hash", async () => {
+  const signer = Keypair.random();
+  const contractId = fakeContractId();
+  const hash = "cd".repeat(32);
+  const args: RescheduleArgs = {
+    bookingId: randomBookingId(),
+    newCancelDeadline: 1_767_312_000,
+    newAppointmentAt: 1_767_484_800,
+  };
+
+  const deps: Partial<ChainCallDeps> = {
+    contractId,
+    getAccount: async (publicKey) => new Account(publicKey, "100"),
+    simulate: async () => simulationSuccess(),
+    send: async () => ({ status: "PENDING", hash }) as rpc.Api.SendTransactionResponse,
+    waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+  };
+
+  const result = await reschedule(args, signer, deps);
+  assert.equal(result.hash, hash);
 });
