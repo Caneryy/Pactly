@@ -177,20 +177,26 @@ export interface Config {
   /** Every origin a passkey ceremony may be completed from (scheme + host
    * + port) -- `http://localhost:5173` in dev; a comma list is allowed. */
   passkeyRpOrigins: string[];
-  /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
-  passkeyRelayerBaseUrl: string;
   passkeyWalletWasmHash: string;
-  passkeyRelayerApiKey: string;
+  passkeyDeployFactory: string;
+  passkeySponsoredCalls: string[];
+  passkeySponsorSecret: string;
+  passkeySponsorMaxFee: number;
+  passkeySponsorDailyBudget: number;
+  rateLimitSponsorDeployMax: number;
+  rateLimitSponsorWalletMax: number;
   /** Per-IP request limits (`http/rateLimit.ts`). Discovery covers the
    * public browse/search/profile reads; booking covers `/bookings/...` and
    * `/me/bookings`, with a higher default because a booking page polls. */
   rateLimitWindowSeconds: number;
+  idempotencyRetentionSeconds: number;
   rateLimitDiscoveryMax: number;
   rateLimitBookingMax: number;
   /** Take the client IP from `X-Forwarded-For`. Defaults on under Vercel
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  pactlySessionIdleSeconds: number;
 }
 
 function loadConfig(): Config {
@@ -212,13 +218,20 @@ function loadConfig(): Config {
     friendbotUrl: optional("FRIENDBOT_URL", "https://friendbot.stellar.org"),
     passkeyRpId: optional("PACTLY_RP_ID", "localhost"),
     passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
-    passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
     passkeyWalletWasmHash: optional("PASSKEY_WALLET_WASM_HASH", "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e").toLowerCase(),
-    passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
+    passkeyDeployFactory: optional("PASSKEY_DEPLOY_FACTORY", "GC2C7AWLS2FMFTQAHW3IBUB4ZXVP4E37XNLEF2IK7IVXBB6CMEPCSXFO"),
+    passkeySponsoredCalls: optionalList("PASSKEY_SPONSORED_CALLS", ""),
+    passkeySponsorSecret: optional("PASSKEY_SPONSOR_SECRET", ""),
+    passkeySponsorMaxFee: optionalPositiveInt("PASSKEY_SPONSOR_MAX_FEE", 5_000_000),
+    passkeySponsorDailyBudget: optionalPositiveInt("PASSKEY_SPONSOR_DAILY_BUDGET", 100_000_000),
+    rateLimitSponsorDeployMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_IP_MAX", 6),
+    rateLimitSponsorWalletMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_WALLET_MAX", 12),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),
+    idempotencyRetentionSeconds: optionalPositiveInt("PACTLY_IDEMPOTENCY_RETENTION_SECONDS", 86400),
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
   };
 }
 

@@ -1,8 +1,9 @@
 /**
  * The single escrow contract client (AD-8): every contract call in this
  * codebase -- `createBooking`, `release`, `cancelByProfessional`,
- * `cancelByClient`, `claimNoShow` -- goes through `invoke` below, and no
- * other module opens an RPC connection or builds a Soroban transaction.
+ * `cancelByClient`, `claimNoShow`, `reschedule` -- goes through `invoke`
+ * below, and no other module opens an RPC connection or builds a Soroban
+ * transaction.
  *
  * Network access sits entirely behind `ChainCallDeps`: every stage
  * (`getAccount`, `simulate`, `send`, `waitForTransaction`) is an injected
@@ -14,7 +15,7 @@
  *
  * A contract's own rejection is caught at simulation time and translated
  * there (`errors.ts`): Soroban actually executes the invocation during
- * `simulateTransaction`, so every one of the nine conditions in
+ * `simulateTransaction`, so every condition in
  * `error.rs` is already visible before anything is signed or sent. Signing
  * and sending only ever run against a simulation that already succeeded,
  * so a `ChainRequestError` thrown after that point (submission failed,
@@ -36,6 +37,7 @@ import {
 
 import { config } from "../config.js";
 import { ChainConfigError, ChainRequestError, translateHostErrorMessage } from "./errors.js";
+import { createRpcServer } from "./rpcServer.js";
 
 export interface ChainCallDeps {
   contractId: string;
@@ -81,7 +83,7 @@ function defaultDeps(overrides: Partial<ChainCallDeps>): ChainCallDeps {
   // (every unit test) never causes this to be built, let alone contacted.
   let server: rpc.Server | undefined;
   const getServer = (): rpc.Server => {
-    server ??= new rpc.Server(rpcUrl);
+    server ??= createRpcServer(rpcUrl);
     return server;
   };
   return {
@@ -274,6 +276,44 @@ export function claimNoShow(
   overrides: Partial<ChainCallDeps> = {},
 ): Promise<ContractCallResult> {
   return invoke("claim_no_show", [scBookingId(bookingId)], signer, overrides);
+}
+
+export interface RescheduleArgs {
+  /** 32 lowercase hex characters (16 bytes) -- generated off chain per AD-13. */
+  bookingId: string;
+  /** UTC epoch seconds. Same validate-before-use rule as `createBooking`. */
+  newCancelDeadline: number;
+  /** UTC epoch seconds. Same validate-before-use rule as `createBooking`. */
+  newAppointmentAt: number;
+}
+
+/** UTC epoch seconds -- a non-negative safe integer, same rule as
+ * {@link parseCancelDeadline}. Named for the appointment field so a
+ * rejected `reschedule` call reports which argument failed. */
+function parseAppointmentAt(appointmentAt: number): bigint {
+  if (!Number.isSafeInteger(appointmentAt) || appointmentAt < 0) {
+    throw new TypeError(
+      `appointmentAt must be a non-negative safe integer (UTC epoch seconds), got ${appointmentAt}`,
+    );
+  }
+  return BigInt(appointmentAt);
+}
+
+/** Moves a locked booking to a new deadline and appointment. The contract
+ * requires both parties' authorization; this builder validates the same
+ * argument shapes `createBooking` does and submits with `signer`. Wiring
+ * the HTTP reschedule route to this call is out of scope. */
+export function reschedule(
+  args: RescheduleArgs,
+  signer: Keypair,
+  overrides: Partial<ChainCallDeps> = {},
+): Promise<ContractCallResult> {
+  const scArgs = [
+    scBookingId(args.bookingId),
+    nativeToScVal(parseCancelDeadline(args.newCancelDeadline), { type: "u64" }),
+    nativeToScVal(parseAppointmentAt(args.newAppointmentAt), { type: "u64" }),
+  ];
+  return invoke("reschedule", scArgs, signer, overrides);
 }
 
 // Exported for tests that want to build a fake account without a real

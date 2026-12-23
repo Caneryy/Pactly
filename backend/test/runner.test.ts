@@ -6,6 +6,7 @@
  * fast and never waits for a real 15s/30s clock.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -491,12 +492,12 @@ test("GET /admin/jobs lists the job table to an admin and 404s for anyone else",
     const admin = "GADMINWALLETFORJOBSTEST";
     config.adminWallets.push(admin);
     try {
-      const allowed = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await issuePactlyJwt(admin)}` } });
+      const allowed = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt(admin)}` } });
       assert.equal(allowed.status, 200);
       const body = (await allowed.json()) as { jobs: Array<{ name: string; runCount: number; registered: boolean }> };
       assert.deepEqual(body.jobs.map((row) => row.name), ["hold-expiry", "reconciler"]);
       assert.equal(body.jobs[0]!.runCount, 1);
-      const refused = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await issuePactlyJwt("GSOMEONEELSE")}` } });
+      const refused = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt("GSOMEONEELSE")}` } });
       assert.equal(refused.status, 404);
     } finally {
       config.adminWallets.splice(config.adminWallets.indexOf(admin), 1);

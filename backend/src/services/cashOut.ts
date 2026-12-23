@@ -21,13 +21,14 @@ import { AnchorAuthRequiredError } from "../anchor/errors.js";
 import { fetchSep6WithdrawLimits, openSep6Withdraw } from "../anchor/sep6-withdraw.js";
 import { fetchSep6Transaction } from "../anchor/sep6-deposit.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
 import {
   getCashOutById,
   getCashOutForProvider,
-  insertCashOut,
+  insertCashOutSync,
   listCashOutsForProvider,
-  updateCashOut,
+  updateCashOutSync,
   type CashOutRow,
 } from "../db/cashOuts.js";
 import { getProviderProfileByWallet } from "../db/providerProfiles.js";
@@ -334,22 +335,32 @@ export async function startCashOut(
   );
 
   const id = crypto.randomUUID();
-  await insertCashOut(db, {
-    id,
-    providerWalletAddress: walletAddress,
-    anchorTransactionId: opened.id,
-    treasuryAccount: opened.accountId,
-    memo: opened.memo,
-    memoType: opened.memoType,
-    amount,
-    fiatAmount: quote.fiat.amount,
-    fiatCurrency: quote.fiat.currency,
-    anchorStatus: opened.status,
-    status: "awaiting_signature",
-    moreInfoUrl: opened.moreInfoUrl,
-    paymentBuiltHash: built.txHash,
-    createdAt: nowSeconds,
-    updatedAt: nowSeconds,
+  auditedTransaction(db, (tx) => {
+    insertCashOutSync(tx, {
+      id,
+      providerWalletAddress: walletAddress,
+      anchorTransactionId: opened.id,
+      treasuryAccount: opened.accountId,
+      memo: opened.memo,
+      memoType: opened.memoType,
+      amount,
+      fiatAmount: quote.fiat.amount,
+      fiatCurrency: quote.fiat.currency,
+      anchorStatus: opened.status,
+      status: "awaiting_signature",
+      moreInfoUrl: opened.moreInfoUrl,
+      paymentBuiltHash: built.txHash,
+      createdAt: nowSeconds,
+      updatedAt: nowSeconds,
+    });
+    appendAuditEntrySync(tx, {
+      actorWallet: walletAddress,
+      role: "provider",
+      action: "build.cash-out",
+      target: { type: "cash-out", id },
+      txHash: built.txHash,
+      detail: { amount, asset: usdc.code },
+    });
   });
 
   return { cashOutId: id, unsignedXdr: built.unsignedXdr };
@@ -384,11 +395,21 @@ export async function submitCashOut(
 
   const submitted = await submitBalancePaymentTransaction(signedXdr, deps.submitPayment ?? {});
   const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
-  await updateCashOut(db, id, {
-    status: "sent",
-    paymentTxHash: submitted.txHash,
-    sentAt: nowSeconds,
-    updatedAt: nowSeconds,
+  auditedTransaction(db, (tx) => {
+    updateCashOutSync(tx, id, {
+      status: "sent",
+      paymentTxHash: submitted.txHash,
+      sentAt: nowSeconds,
+      updatedAt: nowSeconds,
+    });
+    appendAuditEntrySync(tx, {
+      actorWallet: walletAddress,
+      role: "provider",
+      action: "cash-out.sent",
+      target: { type: "cash-out", id },
+      txHash: submitted.txHash,
+      detail: { amount: row.amount },
+    });
   });
   const fresh = await getCashOutById(db, id);
   return toView(fresh ?? row);
@@ -416,12 +437,24 @@ export async function pollCashOut(
     const tx = await fetchSep6Transaction(row.anchorTransactionId, token, { fetchImpl: deps.fetchImpl });
     const status = mapAnchorStatus(row, tx.status);
     const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
-    await updateCashOut(db, id, {
-      anchorStatus: tx.status,
-      status,
-      reason: status === "failed" ? (tx.message ?? "The payout did not go through.") : null,
-      moreInfoUrl: tx.moreInfoUrl ?? row.moreInfoUrl,
-      updatedAt: nowSeconds,
+    auditedTransaction(db, (dbTx) => {
+      updateCashOutSync(dbTx, id, {
+        anchorStatus: tx.status,
+        status,
+        reason: status === "failed" ? (tx.message ?? "The payout did not go through.") : null,
+        moreInfoUrl: tx.moreInfoUrl ?? row.moreInfoUrl,
+        updatedAt: nowSeconds,
+      });
+      if (status !== row.status && (status === "paid_out" || status === "failed")) {
+        appendAuditEntrySync(dbTx, {
+          actorWallet: null,
+          role: "system",
+          action: `cash-out.${status}`,
+          target: { type: "cash-out", id },
+          txHash: row.paymentTxHash ?? undefined,
+          detail: { amount: row.amount },
+        });
+      }
     });
     const fresh = await getCashOutById(db, id);
     return toView(fresh ?? row);

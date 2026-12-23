@@ -57,7 +57,35 @@ export interface Sep6Transaction {
   moreInfoUrl?: string;
   expiresAt?: string;
   amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
   bankDetails: BankDetails;
+}
+
+/** Local-currency amounts use the anchor's usual two display decimals.
+ * USDC amounts use Stellar's seven. A comma separator or extra fractional
+ * digits is not a decimal this path will store or add. */
+export const FIAT_AMOUNT_DECIMALS = 2;
+export const USDC_AMOUNT_DECIMALS = 7;
+
+/** Returns the trimmed decimal when `value` is a non-negative decimal with
+ * at most `maxDecimals` fractional digits. Anything else, including a comma
+ * separator, is `undefined` -- callers must not run arithmetic on it. */
+export function validatedDecimalAmount(value: unknown, maxDecimals: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) return undefined;
+  const fraction = match[2] ?? "";
+  if (fraction.length > maxDecimals) return undefined;
+  return trimmed;
+}
+
+function optionalAsset(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
 
 export interface Sep6Options {
@@ -138,8 +166,23 @@ function parseSep6Transaction(body: unknown): Sep6Transaction {
   const moreInfoUrl =
     typeof tx.more_info_url === "string" && tx.more_info_url.trim() !== "" ? tx.more_info_url.trim() : undefined;
   const expiresAt = typeof tx.expires_at === "string" && tx.expires_at.trim() !== "" ? tx.expires_at.trim() : undefined;
-  const amountIn = typeof tx.amount_in === "string" && tx.amount_in.trim() !== "" ? tx.amount_in.trim() : undefined;
-  return { id, status, message, moreInfoUrl, expiresAt, amountIn, bankDetails: parseBankDetails({ ...tx, instructions: tx.instructions }) };
+  const amountIn = validatedDecimalAmount(tx.amount_in, FIAT_AMOUNT_DECIMALS);
+  const amountOut = validatedDecimalAmount(tx.amount_out, USDC_AMOUNT_DECIMALS);
+  const amountFee = validatedDecimalAmount(tx.amount_fee, USDC_AMOUNT_DECIMALS);
+  return {
+    id,
+    status,
+    message,
+    moreInfoUrl,
+    expiresAt,
+    amountIn,
+    amountOut,
+    amountFee,
+    amountInAsset: optionalAsset(tx.amount_in_asset),
+    amountOutAsset: optionalAsset(tx.amount_out_asset),
+    amountFeeAsset: optionalAsset(tx.amount_fee_asset),
+    bankDetails: parseBankDetails({ ...tx, instructions: tx.instructions }),
+  };
 }
 
 /** Reads advertised min/max from `/sep6/info` for the anchor's USDC
@@ -220,8 +263,7 @@ export async function openSep6Deposit(
   // an expiry.
   const expiresAt =
     typeof root.expires_at === "string" && root.expires_at.trim() !== "" ? root.expires_at.trim() : undefined;
-  const amountIn =
-    typeof root.amount_in === "string" && root.amount_in.trim() !== "" ? root.amount_in.trim() : params.amount;
+  const amountIn = validatedDecimalAmount(root.amount_in, FIAT_AMOUNT_DECIMALS) ?? validatedDecimalAmount(params.amount, FIAT_AMOUNT_DECIMALS);
   return { id, bankDetails: parseBankDetails(body), moreInfoUrl, expiresAt, amountIn };
 }
 

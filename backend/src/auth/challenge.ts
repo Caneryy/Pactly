@@ -21,7 +21,7 @@
  * checked against an injectable clock so an "expired" test never has to
  * sleep for real minutes.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Keypair, StrKey, WebAuth, type Transaction } from "@stellar/stellar-sdk";
 import { SignJWT, jwtVerify } from "jose";
 
@@ -42,7 +42,7 @@ import {
 const CHALLENGE_TIMEOUT_SECONDS = 300;
 
 /** How long a Pactly JWT is valid for once issued. */
-const JWT_TTL_SECONDS = 3600;
+export const JWT_TTL_SECONDS = 5 * 60;
 
 /** Derived once per process from `PACTLY_AUTH_SIGNING_SECRET`, prefixed so
  * this never collides with the same secret's other use as the JWT's HMAC
@@ -185,6 +185,7 @@ export interface PactlyJwtOptions {
   /** Injectable clock -- defaults to the real one. A test fixes this to
    * assert the expiry behavior without a real wall-clock wait. */
   now?: () => Date;
+  sessionId?: string;
 }
 
 /** Issues a Pactly JWT for `walletAddress`, valid for {@link JWT_TTL_SECONDS}
@@ -192,7 +193,7 @@ export interface PactlyJwtOptions {
 export async function issuePactlyJwt(walletAddress: string, options: PactlyJwtOptions = {}): Promise<string> {
   const now = (options.now ?? (() => new Date()))();
   const expiresAt = new Date(now.getTime() + JWT_TTL_SECONDS * 1000);
-  return new SignJWT({ sub: walletAddress })
+  return new SignJWT({ sub: walletAddress, sid: options.sessionId, jti: randomUUID() })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt(now)
     .setExpirationTime(expiresAt)
@@ -201,6 +202,7 @@ export async function issuePactlyJwt(walletAddress: string, options: PactlyJwtOp
 
 export interface VerifiedPactlyJwt {
   walletAddress: string;
+  sessionId: string;
 }
 
 /** Check if a JWT error is specifically an expiry error */
@@ -224,10 +226,10 @@ export async function verifyPactlyJwt(token: string, options: PactlyJwtOptions =
   const now = (options.now ?? (() => new Date()))();
   try {
     const { payload } = await jwtVerify(token, jwtSecret(), { algorithms: ["HS256"], currentDate: now });
-    if (typeof payload.sub !== "string" || payload.sub.length === 0) {
+    if (typeof payload.sub !== "string" || payload.sub.length === 0 || typeof payload.sid !== "string" || !payload.sid) {
       throw new PactlyJwtError();
     }
-    return { walletAddress: payload.sub };
+    return { walletAddress: payload.sub, sessionId: payload.sid };
   } catch (error) {
     const jwtError = error as Error;
     if (isJwtExpiredError(jwtError)) {

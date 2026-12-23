@@ -13,6 +13,8 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
+    "audit:verify": "tsx src/audit/verify.ts",
+    "e2e": "tsx e2e/run.ts",
     "seed:demo": "tsx src/seed/demo.ts",
     "demo:reset": "tsx src/seed/reset.ts",
     "bench:queries": "tsx scripts/bench-queries.ts"

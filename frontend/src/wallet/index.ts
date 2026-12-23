@@ -13,16 +13,15 @@ import { IndexedDBStorage } from "passkey-kit/storage";
 import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 import { Transaction } from "@stellar/stellar-sdk";
 
-import { ApiError, apiPost } from "../api/client";
+import { ApiError, apiGet, apiPost } from "../api/client";
+import { clearSession, readSession, writeSession, type StoredSession } from "../lib/pactlySession";
 
-const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
 const RPC_URL = "https://soroban-testnet.stellar.org";
 /** Canonical smart-wallet WASM (passkey-kit docs/deployments-2026-09-01.md). */
 const WALLET_WASM_HASH = "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e";
 
-export interface Session {
-  token: string;
+export interface Session extends StoredSession {
   /**
    * Classic `G…` rail behind the Passkey Kit smart wallet. Face ID still
    * creates/connects a `C…` contract; deposits and lock need this account
@@ -97,45 +96,17 @@ function normaliseSignerExpiration(kit: PasskeyKit): void {
 }
 
 export function getSession(): Session | undefined {
-  try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) {
-      return undefined;
-    }
-    const parsed = JSON.parse(raw) as Partial<Session>;
-    if (typeof parsed.token === "string" && typeof parsed.walletAddress === "string") {
-      // Early kit sessions used the `C…` contract as `sub`. That cannot
-      // SEP-10 or lock — drop it so the next passkey prompt mints the rail.
-      if (parsed.walletAddress.startsWith("C")) {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
-        return undefined;
-      }
-      return {
-        token: parsed.token,
-        walletAddress: parsed.walletAddress,
-        passkeyContractId: typeof parsed.passkeyContractId === "string" ? parsed.passkeyContractId : undefined,
-      };
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
+  return readSession();
 }
 
 function saveSession(session: Session): void {
-  try {
-    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    // Best-effort.
-  }
+  writeSession(session);
 }
 
 export function signOut(): void {
-  try {
-    sessionStorage.removeItem(SESSION_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
+  const token = getSession()?.token;
+  clearSession();
+  if (token) void fetch("/api/auth/sign-out", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${token}` } }).catch(() => undefined);
   getKit().disconnect();
 }
 
@@ -150,6 +121,9 @@ interface KitSessionResponse {
   token: string;
   walletAddress: string;
   contractId: string;
+  renewalToken: string;
+  expiresAt: number;
+  sessionId: string;
 }
 
 interface KitSubmitResponse {
@@ -168,6 +142,9 @@ async function issueSession(contractId: string, credentialId: string): Promise<S
     token: verified.token,
     walletAddress: verified.walletAddress,
     passkeyContractId: verified.contractId,
+    renewalToken: verified.renewalToken,
+    expiresAt: verified.expiresAt,
+    sessionId: verified.sessionId,
   };
 }
 
@@ -183,6 +160,10 @@ async function connectExisting(): Promise<Session> {
 }
 
 async function createAndDeploy(): Promise<Session> {
+  const policy = await apiGet<{ walletWasmHash: string }>("/auth/passkey-kit/config");
+  if (policy.walletWasmHash !== WALLET_WASM_HASH) {
+    throw new Error("This app and its wallet fee sponsor use different wallet builds.");
+  }
   const kit = getKit();
   const created = await kit.createWallet("Pactly", "pactly-user");
   const submitted = await apiPost<KitSubmitResponse>("/auth/passkey-kit/submit", { xdr: created.signedTx });
@@ -265,7 +246,7 @@ async function signInvokeAuth(unsignedXdr: string): Promise<string> {
  * lock and SEP-10 go through `POST /me/sign`. A leftover `C…` session still
  * signs Soroban auth in the browser.
  */
-export async function signXdr(unsignedXdr: string, walletAddress: string): Promise<string> {
+export async function signXdr(unsignedXdr: string, walletAddress: string, assertionToken?: string): Promise<string> {
   let session = getSession();
   if (!session) {
     throw new ApiError({ code: "UNAUTHORIZED", message: "Your session ended. Sign in again to continue." }, 401);
@@ -284,12 +265,20 @@ export async function signXdr(unsignedXdr: string, walletAddress: string): Promi
     session = await connectExisting();
     saveSession(session);
   }
-  const { signedXdr } = await apiPost<{ signedXdr: string }>(
+  const activeSession = session;
+  const sign = (confirmation?: string) => apiPost<{ signedXdr: string }>(
     "/me/sign",
-    { unsignedXdr, passkeyContractId: session.passkeyContractId },
-    session.token,
+    { unsignedXdr, passkeyContractId: activeSession.passkeyContractId },
+    activeSession.token,
+    { assertionToken: confirmation },
   );
-  return signedXdr;
+  try {
+    return (await sign(assertionToken)).signedXdr;
+  } catch (error) {
+    if (!(error instanceof ApiError) || !["ASSERTION_REQUIRED", "ASSERTION_STALE"].includes(error.code)) throw error;
+    const fresh = await assertMoneyAction(activeSession);
+    return (await sign(fresh)).signedXdr;
+  }
 }
 
 interface MoneyAssertionOptionsResponse {

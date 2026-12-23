@@ -72,6 +72,7 @@ import {
   type EscrowDisputeResolutionRow,
 } from "../../db/escrowDisputeResolutions.js";
 import type { BookingRow } from "../../db/bookings.js";
+import { appendAuditEntrySync, auditedTransaction } from "../../db/auditLog.js";
 import type { Db, DbOrTx } from "../../db/client.js";
 import type { DisputeOutcome, EscrowState } from "../../db/schema.js";
 
@@ -432,7 +433,7 @@ export async function processEscrowRow(
     // awaited write actually ran (mirrors `chain/event-worker.ts`'s
     // `processEvent`). Left outside the `try` above on purpose -- see this
     // function's own note by that block.
-    const result = db.transaction((tx) => {
+    const result = auditedTransaction(db, (tx) => {
       const inserted = insertEscrowProcessedEventIfNewSync(tx, {
         bookingId: booking.id,
         contractId: row.contractId,
@@ -457,6 +458,20 @@ export async function processEscrowRow(
       // state write that declines (booking already terminal) never counts.
       if (wrote && toApply.escrowState === "released") {
         recordVerifiedSessionCountedSync(tx, booking.id, booking.providerProfileId, Math.floor(Date.now() / 1000));
+      }
+      if (inserted) {
+        appendAuditEntrySync(tx, {
+          actorWallet: null,
+          role: "system",
+          action: `chain.${toApply.action}`,
+          target: { type: "booking", id: booking.id },
+          detail: {
+            contractId: row.contractId,
+            ledgerSeq: row.lastLedgerSeq,
+            amount: toApply.amount.toString(),
+            escrowState: toApply.escrowState,
+          },
+        });
       }
       return { inserted, wrote };
     });

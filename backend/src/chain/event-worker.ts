@@ -12,6 +12,7 @@
 import { getCursor, setCursor } from "../db/cursor.js";
 import { getBookingById, recordVerifiedSessionCountedSync, updateEscrowStateSync } from "../db/bookings.js";
 import { insertProcessedEventIfNewSync } from "../db/processedEvents.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db, DbOrTx } from "../db/client.js";
 import type { EscrowState } from "../db/schema.js";
 import type { ChainEvent, EventName, FetchEvents } from "./events.js";
@@ -23,10 +24,14 @@ import type { ChainEvent, EventName, FetchEvents } from "./events.js";
  * verified-session counter (on `released` alone) and provider-cancellation
  * counter (on `cancelled` alone) can later tell them apart (AD-4).
  */
-export function escrowStateForEvent(eventType: EventName): EscrowState {
+export function escrowStateForEvent(eventType: EventName, amount = "0"): EscrowState {
   switch (eventType) {
     case "locked":
+    case "dispute_opened":
+    case "dispute_withdrawn":
       return "locked";
+    case "dispute_resolved":
+      return amount === "0" ? "refunded" : "released";
     case "released":
     case "forfeited":
       return "released";
@@ -69,7 +74,7 @@ export async function processEvent(
   // Synchronous throughout, per better-sqlite3's transaction contract: an
   // `await` inside this callback would let the driver COMMIT before the
   // awaited write actually ran.
-  const isNew = db.transaction((tx) => {
+  const isNew = auditedTransaction(db, (tx) => {
     const inserted = insertProcessedEventIfNewSync(tx, {
       bookingId: event.bookingId,
       eventType: event.eventType,
@@ -80,7 +85,7 @@ export async function processEvent(
       processedAt: Date.now(),
     });
     if (inserted && booking) {
-      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType));
+      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType, event.amount));
       // Issue #2: only a genuine `released` event counts as a verified
       // session -- `forfeited` (also mapped to `released`) is a no-show
       // outcome, not a completed appointment. The booking-level marker keeps
@@ -88,6 +93,15 @@ export async function processEvent(
       if (event.eventType === "released") {
         recordVerifiedSessionCountedSync(tx, event.bookingId, booking.providerProfileId, Math.floor(Date.now() / 1000));
       }
+    }
+    if (inserted) {
+      appendAuditEntrySync(tx, {
+        actorWallet: null,
+        role: "system",
+        action: `chain.${event.eventType}`,
+        target: { type: "booking", id: event.bookingId },
+        detail: { amount: event.amount.toString(), ledgerSeq: String(event.ledger) },
+      });
     }
     return inserted;
   });

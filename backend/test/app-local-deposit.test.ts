@@ -4,6 +4,7 @@
  * `tr-mock-anchor.fly.dev`. Covers the I/O matrix's HTTP-boundary rows.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Account, Keypair, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";
@@ -71,6 +72,15 @@ function transactionBody(status: string) {
       status,
       more_info_url: `https://${HOME}/sep6/tx/dep-1`,
       amount_in: "97.51",
+      amount_in_asset: "iso4217:TRY",
+      ...(status === "completed"
+        ? {
+            amount_out: "2.0000000",
+            amount_fee: "0.0500000",
+            amount_out_asset: `stellar:USDC:${USDC_ISSUER}`,
+            amount_fee_asset: `stellar:USDC:${USDC_ISSUER}`,
+          }
+        : {}),
       instructions: DEPOSIT_OPEN_BODY.instructions,
     },
   };
@@ -153,7 +163,7 @@ function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike 
 }
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 
@@ -412,9 +422,22 @@ test("GET /bookings/:id/deposit/local maps completed to Money received and exten
 
     state.txStatus = "completed";
     const done = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers: await authHeader(client) });
-    const doneBody = (await done.json()) as { status: string; statusLabel: string };
+    const doneBody = (await done.json()) as {
+      status: string;
+      statusLabel: string;
+      amountIn?: string;
+      amountOut?: string;
+      amountFee?: string;
+      amountInAsset?: string;
+      amountOutAsset?: string;
+    };
     assert.equal(doneBody.status, "received");
     assert.equal(doneBody.statusLabel, "Money received");
+    assert.equal(doneBody.amountIn, "97.51");
+    assert.equal(doneBody.amountOut, "2.0000000");
+    assert.equal(doneBody.amountFee, "0.0500000");
+    assert.equal(doneBody.amountInAsset, "iso4217:TRY");
+    assert.equal(doneBody.amountOutAsset, `stellar:USDC:${USDC_ISSUER}`);
   } finally {
     closeDatabase(result);
   }

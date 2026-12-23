@@ -1,5 +1,5 @@
 /**
- * Reads and decodes the escrow contract's money events off the Soroban RPC
+ * Reads and decodes the escrow contract's events off the Soroban RPC
  * `getEvents` method. This is the only module that knows the wire shape
  * `contracts/escrow/src/events.rs` promises -- topics `(name, booking_id)`,
  * data `amount` -- so `event-worker.ts` never touches an `ScVal`.
@@ -8,9 +8,13 @@ import { rpc, scValToNative } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
 import { ChainConfigError } from "./errors.js";
+import { createRpcServer } from "./rpcServer.js";
 
-/** The five, and only five, names the contract ever emits. */
-export const EVENT_NAMES = ["locked", "released", "refunded", "cancelled", "forfeited"] as const;
+/** All contract event names, including dispute transitions. */
+export const EVENT_NAMES = [
+  "locked", "released", "refunded", "cancelled", "forfeited",
+  "dispute_opened", "dispute_withdrawn", "dispute_resolved",
+] as const;
 export type EventName = (typeof EVENT_NAMES)[number];
 
 function isEventName(value: unknown): value is EventName {
@@ -19,7 +23,8 @@ function isEventName(value: unknown): value is EventName {
 
 /** One decoded contract event, already stripped of `ScVal` -- `bookingId`
  * as the 32-hex-character shape `db/schema.ts` stores, `amount` as an
- * integer string (AD-7), never a `number` or a float. */
+ * integer string (AD-7), never a `number` or a float. For `dispute_resolved`,
+ * `amount` is the professional's share; zero means a full refund. */
 export interface ChainEvent {
   /** The RPC event's own id -- opaque, kept for traceability only; the
    * dedupe key is `(bookingId, eventType)`, not this. */
@@ -49,7 +54,7 @@ export function decodeEvent(raw: rpc.Api.EventResponse): ChainEvent | undefined 
   const name = scValToNative(raw.topic[0] as NonNullable<(typeof raw.topic)[0]>);
   if (!isEventName(name)) {
     // Defensive only: the contract's own `events.rs` promises exactly
-    // these five topic names, but a consumer should never crash on a
+    // these topic names, but a consumer should never crash on a
     // topic it does not recognize.
     return undefined;
   }
@@ -108,6 +113,6 @@ export function realFetchEvents(): FetchEvents {
         "before starting the event worker (see `npm run setup:testnet`).",
     );
   }
-  const server = new rpc.Server(config.sorobanRpcUrl);
+  const server = createRpcServer(config.sorobanRpcUrl);
   return defaultFetchEvents(server, config.escrowContractId);
 }

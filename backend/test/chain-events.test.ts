@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { nativeToScVal, type rpc } from "@stellar/stellar-sdk";
 
-import { decodeEvent, realFetchEvents } from "../src/chain/events.js";
+import { decodeEvent, EVENT_NAMES, realFetchEvents } from "../src/chain/events.js";
 import { ChainConfigError } from "../src/chain/errors.js";
 import { config } from "../src/config.js";
 
@@ -79,7 +79,18 @@ test("decodeEvent round-trips an i128-max amount as an identical string", () => 
   assert.equal(decoded?.eventType, "forfeited");
 });
 
-test("decodeEvent drops an event whose topic[0] is not one of the five recognized names, rather than throwing", () => {
+test("decodeEvent recognizes dispute event names and their amount payloads", () => {
+  for (const name of ["dispute_opened", "dispute_withdrawn", "dispute_resolved"] as const) {
+    assert.ok(EVENT_NAMES.includes(name));
+    const bookingIdHex = randomBytes(16).toString("hex");
+    const decoded = decodeEvent(fakeEventResponse({ eventName: name, bookingIdHex, amount: 7n }));
+    assert.equal(decoded?.eventType, name);
+    assert.equal(decoded?.bookingId, bookingIdHex);
+    assert.equal(decoded?.amount, "7");
+  }
+});
+
+test("decodeEvent drops an event whose topic[0] is not recognized, rather than throwing", () => {
   const bookingIdHex = randomBytes(16).toString("hex");
   const raw = fakeEventResponse({ eventName: "not_a_real_event", bookingIdHex, amount: 1n });
   assert.equal(decodeEvent(raw), undefined);

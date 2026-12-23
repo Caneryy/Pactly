@@ -23,6 +23,10 @@ export interface LockButtonProps {
    * reason is shown beneath it. The server refuses the lock for the same
    * reason regardless, so this is a convenience, never the only check. */
   blockedReason?: string;
+  /** Issue #251: the latest shortfall, in plain words. Shown under the
+   * button so the client can top up and try again. Does not disable the
+   * button -- a later tap re-reads the wallet. */
+  shortfallReason?: string;
   onClick: () => void;
   /** Fires when the user taps "Try again" after the 60s timeout --
    * re-runs the same signature request. Kept under its historical name so
@@ -62,7 +66,7 @@ export function formatUsdc(amount: string): string {
  * Issue #178: the button now shows the server deposit amount ("Lock 2.00
  * USDC with Pactly") and disables itself when that amount is missing.
  */
-export function LockButton({ waitingOn, actionLabel, depositAmount, disabled, blockedReason, onClick, onOpenWalletAgain }: LockButtonProps) {
+export function LockButton({ waitingOn, actionLabel, depositAmount, disabled, blockedReason, shortfallReason, onClick, onOpenWalletAgain }: LockButtonProps) {
   const [showTryAgain, setShowTryAgain] = useState(false);
 
   useEffect(() => {
@@ -98,6 +102,11 @@ export function LockButton({ waitingOn, actionLabel, depositAmount, disabled, bl
       {!waitingOn && blockedReason && (
         <p className="lock-button-group__hint" role="status">
           {blockedReason}
+        </p>
+      )}
+      {!waitingOn && !blockedReason && shortfallReason && (
+        <p className="lock-button-group__hint" role="status">
+          {shortfallReason}
         </p>
       )}
       {waitingOn && showTryAgain && (

@@ -2,6 +2,7 @@
  * Test for marking a client as arrived.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -16,7 +17,7 @@ import { createBookingHold } from "../src/services/booking.js";
 /** Every route here is behind `requirePactlyAuth`, which wants a Pactly
  * token -- never the bare wallet address. */
 async function authHeaders(walletAddress: string): Promise<{ Authorization: string }> {
-  return { Authorization: `Bearer ${await issuePactlyJwt(walletAddress)}` };
+  return { Authorization: `Bearer ${await sessionJwt(walletAddress)}` };
 }
 
 function arrivedAt(sqlite: ReturnType<typeof openTestDatabase>["sqlite"], bookingId: string): number | null {

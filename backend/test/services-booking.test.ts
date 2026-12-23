@@ -283,6 +283,8 @@ test("lockDeposit: two concurrent first-deploy calls deploy exactly once -- the 
       ...unreachableEscrowAdapter(),
       deploy: async () => {
         deployCalls += 1;
+        // A real deploy is a network call, so the other request arrives during it.
+        await new Promise((resolve) => setImmediate(resolve));
         return { contractId, unsignedXdr: "unsigned-xdr", txHash: "tx-hash" };
       },
     };

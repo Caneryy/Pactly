@@ -526,7 +526,7 @@ impl Harness {
                 let payee = match next_state {
                     BookingState::Released => booking.professional,
                     BookingState::Refunded => booking.client,
-                    BookingState::Locked => {
+                    BookingState::Locked | BookingState::Disputed => {
                         return Err(format!("{fn_name} predicted a non-terminal state"));
                     }
                 };

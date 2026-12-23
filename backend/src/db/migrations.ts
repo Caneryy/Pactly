@@ -11,7 +11,30 @@
  */
 import type { Database } from "better-sqlite3";
 
+import { computeAuditHash, computeReasonHash, GENESIS_HASH, type HashedAuditFields } from "../audit/chain.js";
+
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS idempotency_responses (
+    wallet_address TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    status INTEGER,
+    response_body TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sponsor_submissions (
+    id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    reserved_fee INTEGER NOT NULL,
+    charged_fee INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending'
+  )`,
   `CREATE TABLE IF NOT EXISTS wallet_login_failures (
     bucket TEXT PRIMARY KEY,
     count INTEGER NOT NULL,
@@ -144,6 +167,19 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pactly_sessions (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    renewal_hash TEXT NOT NULL UNIQUE,
+    revoked_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS rotated_renewals (
+    renewal_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES pactly_sessions(id)
+  )`,
   `CREATE TABLE IF NOT EXISTS anchor_jwts (
     wallet_address TEXT PRIMARY KEY,
     jwt TEXT NOT NULL,
@@ -170,6 +206,13 @@ const STATEMENTS: readonly string[] = [
     contract_id TEXT NOT NULL,
     deployed_at INTEGER NOT NULL,
     PRIMARY KEY (booking_id, contract_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS custodial_signature_audit (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    transaction_hash TEXT NOT NULL,
+    signed_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS escrow_events (
     id TEXT PRIMARY KEY,
@@ -349,6 +392,15 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #237: a wallet's sessions, for the device list.
+  { name: "idx_pactly_sessions_wallet", sql: "ON pactly_sessions(wallet_address)" },
+  // Issue #281: one booking's audit trail, and entries by transaction.
+  { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
+  { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },
+  // Issue #229: the purge of expired idempotency responses.
+  { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
+  // Issue #286: the daily sponsorship budget sum.
+  { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
 ];
 
 /**
@@ -603,6 +655,21 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in TEXT`);
   }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee_asset TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_updated_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_updated_at INTEGER`);
   }
@@ -728,7 +795,85 @@ export function runMigrations(sqlite: Database): void {
     sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN wallet_contract TEXT");
   }
 
+  createAuditLog(sqlite);
   // Issue #261: last, so every column an index names already exists on a
   // database created before that column did.
   createIndexes(sqlite);
+}
+
+/** Issue #281: the hash-chained audit log. The decisions already recorded in
+ * `admin_decision_audit` become its first entries; that table stays as it is
+ * and keeps the reasons admins wrote. */
+function createAuditLog(sqlite: Database): void {
+  sqlite
+    .transaction(() => {
+      if (sqlite.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_log'`).get()) return;
+      sqlite.exec(`
+        CREATE TABLE audit_log (
+          seq INTEGER PRIMARY KEY,
+          actor_wallet TEXT,
+          role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          target_type TEXT,
+          target_id TEXT,
+          tx_hash TEXT,
+          request_id TEXT,
+          created_at INTEGER NOT NULL,
+          detail TEXT NOT NULL,
+          prev_hash TEXT NOT NULL,
+          hash TEXT NOT NULL UNIQUE
+        );
+        CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        -- Also stops INSERT OR REPLACE, which skips the delete trigger.
+        CREATE TRIGGER audit_log_extends_chain BEFORE INSERT ON audit_log
+          WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM audit_log)
+            OR NEW.prev_hash IS NOT COALESCE((SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1), '${GENESIS_HASH}')
+          BEGIN SELECT RAISE(ABORT, 'audit_log entry does not extend the chain'); END;
+      `);
+
+      const decisions = sqlite
+        .prepare(`SELECT id, admin_wallet, action, target_id, reason, decided_at FROM admin_decision_audit ORDER BY decided_at, id`)
+        .iterate() as IterableIterator<{
+        id: string;
+        admin_wallet: string;
+        action: string;
+        target_id: string;
+        reason: string | null;
+        decided_at: number;
+      }>;
+      const entries: (HashedAuditFields & { hash: string })[] = [];
+      let prevHash = GENESIS_HASH;
+      for (const decision of decisions) {
+        const fields: HashedAuditFields = {
+          seq: entries.length + 1,
+          prevHash,
+          actorWallet: decision.admin_wallet,
+          role: "admin",
+          action: `admin.${decision.action}`,
+          targetType: decision.action === "resolve-dispute" ? "booking" : "application",
+          targetId: decision.target_id,
+          txHash: null,
+          requestId: null,
+          createdAt: decision.decided_at,
+          detail: JSON.stringify({
+            decisionId: decision.id,
+            ...(decision.reason === null ? {} : { reasonHash: computeReasonHash(decision.id, decision.reason) }),
+            imported: true,
+          }),
+        };
+        prevHash = computeAuditHash(fields);
+        entries.push({ ...fields, hash: prevHash });
+      }
+      const insert = sqlite.prepare(`
+        INSERT INTO audit_log
+          (seq, actor_wallet, role, action, target_type, target_id, tx_hash, request_id, created_at, detail, prev_hash, hash)
+        VALUES
+          (@seq, @actorWallet, @role, @action, @targetType, @targetId, @txHash, @requestId, @createdAt, @detail, @prevHash, @hash)
+      `);
+      for (const entry of entries) insert.run(entry);
+    })
+    .immediate();
 }
