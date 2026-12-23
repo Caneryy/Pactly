@@ -42,7 +42,7 @@ export function SignInPanel({
       const result = await signIn();
       // signIn() may return either a Session or { overLimit: true; waitMs }
       if ((result as { overLimit?: boolean }).overLimit) {
-        const waitMs = (result as { overLimit: true; waitMs: number }).waitMs;
+        const waitMs = (result as unknown as { overLimit: true; waitMs: number }).waitMs;
         if (onRateLimited) {
           onRateLimited(waitMs);
         }

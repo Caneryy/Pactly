@@ -6,6 +6,7 @@
  * provider cancellation, unknown booking id, and the two states staying
  * independent.
  */
+import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 

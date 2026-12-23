@@ -191,6 +191,11 @@ export async function listApprovedProviderProfilesForDiscover(
       suspensionReason: providerProfiles.suspensionReason,
       bookingsPaused: providerProfiles.bookingsPaused,
       timezone: providerProfiles.timezone,
+      reminderTiming: providerProfiles.reminderTiming,
+      intakeQuestions: providerProfiles.intakeQuestions,
+      noticeText: providerProfiles.noticeText,
+      noticeEndDate: providerProfiles.noticeEndDate,
+      intakeAnswers: providerProfiles.intakeAnswers,
       verifiedSessionCount: providerProfiles.verifiedSessionCount,
       providerCancellationCount: providerProfiles.providerCancellationCount,
       createdAt: providerProfiles.createdAt,
@@ -198,7 +203,7 @@ export async function listApprovedProviderProfilesForDiscover(
     .from(providerProfiles)
     .leftJoin(categories, eq(providerProfiles.categoryId, categories.id))
     .where(and(...conditions));
-  return rows;
+  return rows as ProviderProfileRow[];
 }
 
 export interface ProviderRulesValues {

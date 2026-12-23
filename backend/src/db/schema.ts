@@ -127,12 +127,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * shop as not taking bookings and `holdSlot` refuses a new hold; existing
    * bookings, locks, releases and disputes are untouched. */
   bookingsPaused: integer("bookings_paused", { mode: "boolean" }).notNull().default(false),
-  /** An admin suspension (not the shop's own pause). Non-null while the
-   * shop is suspended: it is hidden from discovery and search and cannot
-   * take new bookings. Clearing both puts the shop back into discovery
-   * with no re-approval. Existing bookings are never touched. */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   /** Issue #128: notice text shown on public profile and booking page
    * until `noticeEndDate`. Non-null means the notice is active. */
   noticeText: text("notice_text").notNull().default(''),
@@ -150,13 +144,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * A client cancelling, a refund, or a dispute with any other reason never
    * touches it. */
   providerCancellationCount: integer("provider_cancellation_count").notNull().default(0),
-  /**
-   * Admin suspension of a shop: `suspendedAt` hides it from discovery and
-   * booking until cleared; `suspensionReason` is the latest reason an admin
-   * gave. Once cleared, the shop returns without a second approval.
-   */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -864,7 +851,15 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   expiresAt: integer("expires_at").notNull(),
 });
 
-export const ADMIN_DECISION_ACTIONS = ["approve-application", "reject-application", "resolve-dispute"] as const;
+export const ADMIN_DECISION_ACTIONS = [
+  "approve-application",
+  "reject-application",
+  "resolve-dispute",
+  "reconcile-booking",
+  "recheck-submission",
+  "release-hold",
+  "acknowledge-anomaly",
+] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
 
 /** An append-only record of every admin decision: who decided, what they did,
@@ -1013,6 +1008,80 @@ export type EscrowContractDeploymentRow = typeof escrowContractDeployments.$infe
  * `(booking_id, wallet_address)` plus the event's own order, so a party
  * only ever reads rows for their own wallet on bookings they belong to).
  */
+export const streamEvents = sqliteTable("stream_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  bookingId: text("booking_id").notNull(),
+  eventType: text("event_type").notNull(),
+  /** JSON-encoded identifiers + new state only. */
+  state: text("state").notNull(),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+});
+
+export const NOTIFICATION_KINDS = [
+  "deposit_locked",
+  "approval_needed",
+  "released",
+  "dispute_opened",
+  "dispute_resolved",
+  "reminder",
+  "hold_about_to_end",
+  "slot_offered",
+] as const;
+export type NotificationKindValue = (typeof NOTIFICATION_KINDS)[number];
+
+export const NOTIFICATION_STATES = ["pending", "delivered", "failed", "abandoned"] as const;
+export type NotificationState = (typeof NOTIFICATION_STATES)[number];
+
+/** Issue #278: durable outbound notification queue. One row per message to
+ * send, enqueued in the same transaction as the change that causes it. */
+export const notifications = sqliteTable("notifications", {
+  id: text("id").primaryKey(),
+  recipientWallet: text("recipient_wallet").notNull(),
+  /** The recipient's own contact address (never the other party's). */
+  recipientAddress: text("recipient_address"),
+  kind: text("kind", { enum: NOTIFICATION_KINDS }).notNull(),
+  bookingId: text("booking_id").notNull(),
+  /** JSON payload containing identifiers + state only. */
+  payload: text("payload").notNull().default("{}"),
+  state: text("state", { enum: NOTIFICATION_STATES }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  /** UTC epoch milliseconds. */
+  nextAttemptAt: integer("next_attempt_at").notNull(),
+  lastAttemptAt: integer("last_attempt_at"),
+  deliveredAt: integer("delivered_at"),
+  lastError: text("last_error"),
+  /** Unique idempotency key -- a message is never sent twice for one event. */
+  dedupeKey: text("dedupe_key").notNull().unique(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const notificationPreferences = sqliteTable(
+  "notification_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+/** Issue #280: reconciler anomalies surfaced on the admin operations page,
+ * ack'ed with an admin note. */
+export const reconcilerAnomalies = sqliteTable("reconciler_anomalies", {
+  id: text("id").primaryKey(),
+  bookingId: text("booking_id").notNull(),
+  contractId: text("contract_id").notNull(),
+  reason: text("reason").notNull(),
+  ledgerSeq: text("ledger_seq").notNull(),
+  status: text("status", { enum: ["open", "acknowledged"] }).notNull().default("open"),
+  note: text("note"),
+  acknowledgedBy: text("acknowledged_by"),
+  acknowledgedAt: integer("acknowledged_at"),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const escrowEvents = sqliteTable("escrow_events", {
   id: text("id").primaryKey(),
   bookingId: text("booking_id")

@@ -1,10 +1,13 @@
-import { formatSlotTime, stellarExplorerContractUrl, stellarExplorerTransactionUrl, trustlessWorkViewerUrl } from "../lib/stellar";
+import { formatSlotTime } from "../lib/time";
+import { stellarExplorerContractUrl, stellarExplorerTransactionUrl, trustlessWorkViewerUrl } from "../lib/stellar";
 
 export interface EscrowProofProps {
   contractId?: string;
   txHash?: string;
   serviceName?: string;
   slotStartsAt?: number;
+  released?: boolean;
+  releaseTxHash?: string | null;
 }
 
 /** DESIGN.md's `Escrow proof`: a secondary mono label under the funded
@@ -15,7 +18,7 @@ export interface EscrowProofProps {
  * Viewer (roles, milestones, balances read straight from its read model).
  * Always secondary evidence, never a competing CTA -- rendered as plain
  * text and links, never a button. */
-export function EscrowProof({ contractId, txHash, serviceName, slotStartsAt }: EscrowProofProps) {
+export function EscrowProof({ contractId, txHash, serviceName, slotStartsAt, released, releaseTxHash }: EscrowProofProps) {
   return (
     <p className="escrow-proof">
       <span>DEPOSIT HELD IN ESCROW BY TRUSTLESS WORK</span>

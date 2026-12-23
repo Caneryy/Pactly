@@ -5,6 +5,7 @@
  * amount at the top of the range stored and read back as the identical
  * string, with no precision lost.
  */
+import "./testConfigEnv.js";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";

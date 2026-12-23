@@ -9,6 +9,7 @@
  * `(booking_id, event_type)`), then advance the cursor -- so a restart
  * resumes from where it left off rather than from the first ledger.
  */
+import { logger } from "../observability/logger.js";
 import { getCursor, setCursor } from "../db/cursor.js";
 import { getBookingById, recordVerifiedSessionCountedSync, updateEscrowStateSync } from "../db/bookings.js";
 import { insertProcessedEventIfNewSync } from "../db/processedEvents.js";
@@ -110,7 +111,7 @@ export async function processEvent(
 }
 
 function defaultLog(message: string): void {
-  console.error(message);
+  logger.warn(message);
 }
 
 export interface EventWorkerDeps {

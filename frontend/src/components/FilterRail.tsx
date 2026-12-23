@@ -46,6 +46,8 @@ export interface FilterFieldsProps {
   onMaxDepositBpsChange: (bps: number | undefined) => void;
   availability: DiscoverAvailability | undefined;
   onAvailabilityChange: (value: DiscoverAvailability | undefined) => void;
+  neighborhood?: string;
+  onNeighborhoodChange?: (value: string | undefined) => void;
   /** Issue #138: sort order */
   sort?: string;
   onSortChange?: (sort: string | undefined) => void;
@@ -156,7 +158,7 @@ function DepositCapField({
 function NeighborhoodField({
   neighborhood,
   onNeighborhoodChange,
-}: Pick<FilterFieldsProps, "neighborhood" | "onNeighborhoodChange">) {
+}: { neighborhood: string; onNeighborhoodChange: (value: string | undefined) => void }) {
   const [text, setText] = useState(neighborhood);
 
   useEffect(() => {
@@ -199,6 +201,8 @@ export function FilterFields({
   onMaxDepositBpsChange,
   availability,
   onAvailabilityChange,
+  neighborhood,
+  onNeighborhoodChange,
   sort,
   onSortChange,
 }: FilterFieldsProps) {
@@ -221,6 +225,20 @@ export function FilterFields({
             </button>
           ))}
         </div>
+      </div>
+
+      <div className="filter-field">
+        <h3 className="filter-field__heading">Neighbourhood</h3>
+        {neighborhood !== undefined && onNeighborhoodChange ? (
+          <NeighborhoodField neighborhood={neighborhood} onNeighborhoodChange={onNeighborhoodChange} />
+        ) : (
+          <input
+            type="text"
+            value={neighborhood ?? ""}
+            placeholder="e.g. Kadıköy"
+            onChange={(event) => onNeighborhoodChange?.(event.target.value)}
+          />
+        )}
       </div>
 
       <div className="filter-field">
@@ -267,7 +285,7 @@ export function FilterFields({
       <div className="filter-field">
         <h3 className="filter-field__heading">Sort</h3>
         <label className="filter-field__sort">
-          <select value={sort} onChange={(event) => onSortChange(event.target.value as DiscoverSort)}>
+          <select value={sort ?? ""} onChange={(event) => onSortChange?.(event.target.value as DiscoverSort)}>
             {DISCOVER_SORT_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}

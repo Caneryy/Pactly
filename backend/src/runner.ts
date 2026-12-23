@@ -16,12 +16,26 @@ import type { Db } from "./db/client.js";
 import { expireHolds } from "./services/booking.js";
 import { realListEscrows, runReconcilerOnce } from "./escrow/trustless-work/reconciler.js";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
+import { logger } from "./observability/logger.js";
+import { defaultMetrics } from "./observability/metrics.js";
+import { recordJobRun } from "./observability/jobs.js";
+import { processNotifications } from "./notifications/job.js";
+import { createLogTransport, createWebhookTransport } from "./notifications/transports.js";
+import type { NotificationTransport } from "./notifications/types.js";
 
 const RECONCILER_INTERVAL_MS = 15_000;
 const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+const NOTIFICATION_INTERVAL_MS = 10_000;
 
 function defaultLog(message: string): void {
-  console.error(message);
+  logger.warn(message);
+}
+
+function defaultNotificationTransport(): NotificationTransport {
+  if (config.notificationWebhookUrl) {
+    return createWebhookTransport({ url: config.notificationWebhookUrl, secret: config.notificationWebhookSecret });
+  }
+  return createLogTransport();
 }
 
 /** `true` only once every Trustless Work variable the adapter/reconciler
@@ -38,11 +52,20 @@ function defaultTrustlessWorkConfigComplete(): boolean {
  * bad tick can never stop the timer that schedules the next one (let alone
  * crash the process). */
 async function runTickIsolated(name: string, fn: () => Promise<void>, log: (message: string) => void): Promise<void> {
+  const startedAt = Date.now();
   try {
     await fn();
+    const durationMs = Date.now() - startedAt;
+    defaultMetrics.incCounter("pactly_job_runs_total", { job: name, outcome: "ok" });
+    defaultMetrics.observeHistogram("pactly_job_duration_seconds", durationMs / 1000, { job: name });
+    recordJobRun(name, "ok", durationMs);
   } catch (error) {
+    const durationMs = Date.now() - startedAt;
     const reason = error instanceof Error ? (error.stack ?? error.message) : String(error);
     log(`[runner] ${name} tick failed: ${reason}`);
+    defaultMetrics.incCounter("pactly_job_runs_total", { job: name, outcome: "failed" });
+    defaultMetrics.observeHistogram("pactly_job_duration_seconds", durationMs / 1000, { job: name });
+    recordJobRun(name, "failed", durationMs);
   }
 }
 
@@ -67,6 +90,8 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  notificationTransport?: NotificationTransport;
+  notificationIntervalMs?: number;
 }
 
 export interface RunnerHandle {
@@ -85,10 +110,13 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
   const holdExpiryIntervalMs = options.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS;
   const trustlessWorkConfigComplete = options.reconcilerConfigComplete ?? defaultTrustlessWorkConfigComplete;
   const listEscrows = options.listEscrows ?? realListEscrows();
+  const notificationIntervalMs = options.notificationIntervalMs ?? NOTIFICATION_INTERVAL_MS;
+  const notificationTransport = options.notificationTransport ?? defaultNotificationTransport();
 
   let stopped = false;
   let reconcilerTimer: NodeJS.Timeout | undefined;
   let holdExpiryTimer: NodeJS.Timeout | undefined;
+  let notificationTimer: NodeJS.Timeout | undefined;
   let warnedConfigIncomplete = false;
 
   function scheduleReconciler(): void {
@@ -140,14 +168,31 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
     holdExpiryTimer.unref?.();
   }
 
+  function scheduleNotifications(): void {
+    if (stopped) return;
+    notificationTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "notifications",
+        async () => {
+          await processNotifications(db, notificationTransport, { log });
+        },
+        log,
+      );
+      scheduleNotifications();
+    }, notificationIntervalMs);
+    notificationTimer.unref?.();
+  }
+
   scheduleReconciler();
   scheduleHoldExpiry();
+  scheduleNotifications();
 
   return {
     stop: () => {
       stopped = true;
       if (reconcilerTimer) clearTimeout(reconcilerTimer);
       if (holdExpiryTimer) clearTimeout(holdExpiryTimer);
+      if (notificationTimer) clearTimeout(notificationTimer);
     },
   };
 }
@@ -162,6 +207,14 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
   const log = options.log ?? defaultLog;
   const trustlessWorkConfigComplete = options.reconcilerConfigComplete ?? defaultTrustlessWorkConfigComplete;
   const listEscrows = options.listEscrows ?? realListEscrows();
+  const notificationTransport = options.notificationTransport ?? defaultNotificationTransport();
+  await runTickIsolated(
+    "notifications",
+    async () => {
+      await processNotifications(db, notificationTransport, { log });
+    },
+    log,
+  );
   await runTickIsolated(
     "hold-expiry",
     async () => {

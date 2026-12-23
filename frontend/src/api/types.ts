@@ -79,6 +79,11 @@ export interface ProviderProfile {
   slots: number[];
   /** Issue #65: present on the owner's own profile only. */
   breaks?: ProviderBreak[];
+  /** Issue #128: notice shown on the public profile. */
+  noticeText?: string;
+  noticeEndDate?: number;
+  /** Issue #145: intake questions defined by the shop. */
+  intakeQuestions?: Array<{ id: string; text: string; isRequired: boolean }>;
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
 }
@@ -108,6 +113,8 @@ export interface ProviderProfileEditInput {
   languages: string[];
   sessionLengthMinutes: number;
   location: string;
+  noticeText?: string;
+  noticeEndDate?: number;
 }
 
 export interface CategoriesResponse {
@@ -908,6 +915,8 @@ export interface ProviderProfileEditInput {
   languages: string[];
   sessionLengthMinutes: number;
   location: string;
+  noticeText?: string;
+  noticeEndDate?: number;
 }
 
 /** A verified review on a public profile (issue #3). */
@@ -915,6 +924,56 @@ export interface ProviderReview {
   id: string;
   bookingId: string;
   rating: number;
-  comment: string | null;
+  comment: string;
   createdAt: number;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #280: admin operations
+// ---------------------------------------------------------------------------
+
+export interface AdminOperationsTimelineEvent {
+  type: string;
+  at: number | null;
+  label: string;
+  txHash?: string | null;
+  contractId?: string | null;
+  lifecycleAction?: string | null;
+  ledgerSeq?: string | null;
+  state?: string | null;
+}
+
+export interface AdminOperationsEntry {
+  bookingId: string;
+  causes: string[];
+  shop: { id: string; displayName: string } | null;
+  providerProfileId: string;
+  clientWalletAddress: string;
+  escrowState: string | null;
+  balanceState: string;
+  contractId: string | null;
+  slotStartsAt: number | null;
+  holdExpiresAt: number | null;
+  lastReconciledAt: number | null;
+  deploySubmittedAt: number | null;
+  anchorStatus: string | null;
+  anomalyId?: string;
+  reason?: string;
+  timeline: AdminOperationsTimelineEvent[];
+}
+
+export interface AdminOperationsGroup {
+  cause: string;
+  total: number;
+  entries: AdminOperationsEntry[];
+}
+
+export interface AdminOperationsResponse {
+  groups: AdminOperationsGroup[];
+  total: number;
+  page: number;
+  pageSize: number;
+  thresholds: { unconfirmedSubmissionSeconds: number; staleReconcileSeconds: number };
+  jobs: Array<{ name: string; lastRunAt: number | null; lastOutcome: string | null; lastDurationMs: number | null }>;
+  feePayer: { address: string | null; balance: string | null };
 }

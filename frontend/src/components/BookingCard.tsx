@@ -41,9 +41,6 @@ export interface BookingCardProps {
   balanceState: BalanceState;
   /** UTC epoch seconds. */
   cancelDeadline: number;
-  /** UTC epoch seconds from the booking payload -- keeps the free-cancel
-   * countdown and the cancel action aligned with the server's clock. */
-  serverTime?: number;
   /** UTC epoch seconds -- when the provider marked the client as arrived. */
   arrivedAt?: number | null;
   /** `"shop-closed-date"` when the shop closed this date and released this
@@ -132,7 +129,6 @@ export function BookingCard({
   pendingAction,
   balanceState,
   cancelDeadline,
-  serverTime,
   arrivedAt,
   holdReleasedReason,
   contractId,
@@ -271,6 +267,7 @@ export function BookingCard({
         disputeDeadline={disputeDeadline}
         cancelDeadline={cancelDeadline}
         serverTime={serverTime}
+        arrivedAt={arrivedAt ?? null}
         session={session}
         receivingAddress={receivingAddress}
         onActionSubmitted={onActionSubmitted}

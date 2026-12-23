@@ -21,6 +21,10 @@ import {
 
 /** AC5: six skeleton cards match the real card layout on first load. */
 const SKELETON_COUNT = 6;
+const NON_NEGATIVE_INTEGER_STRING = /^(0|[1-9]\d*)$/;
+const MIN_DEPOSIT_RATE_BPS_FILTER = 1;
+const MAX_DEPOSIT_RATE_BPS_FILTER = 10000;
+const AVAILABILITY_VALUES: ReadonlySet<string> = new Set(["24h", "week"]);
 
 /**
  * `/discover` -- the Discover page, in the "Editorial Warmth" format
@@ -65,6 +69,7 @@ export function DiscoverPage() {
   const minPrice = minPriceRaw !== null && NON_NEGATIVE_INTEGER_STRING.test(minPriceRaw) ? minPriceRaw : undefined;
   const maxPriceRaw = searchParams.get("maxPrice");
   const maxPrice = maxPriceRaw !== null && NON_NEGATIVE_INTEGER_STRING.test(maxPriceRaw) ? maxPriceRaw : undefined;
+  const neighborhood = (searchParams.get("neighborhood") ?? "").trim();
   const maxDepositBpsRaw = searchParams.get("maxDepositBps");
   const maxDepositBpsParsed =
     maxDepositBpsRaw !== null && /^\d+$/.test(maxDepositBpsRaw) ? Number(maxDepositBpsRaw) : undefined;
@@ -76,7 +81,8 @@ export function DiscoverPage() {
       : undefined;
   const whenRaw = searchParams.get("when");
   const availability = whenRaw && AVAILABILITY_VALUES.has(whenRaw as DiscoverAvailability) ? (whenRaw as DiscoverAvailability) : undefined;
-  const sort = searchParams.get("sort") ?? undefined;
+  const sortRaw = searchParams.get("sort");
+  const sort: DiscoverSort | undefined = sortRaw === "price-asc" || sortRaw === "price-desc" || sortRaw === "soonest" ? sortRaw : undefined;
 
   function updateParams(mutate: (params: URLSearchParams) => void): void {
     const next = new URLSearchParams(searchParams);
@@ -138,6 +144,20 @@ export function DiscoverPage() {
         params.delete("maxDepositBps");
       }
     });
+  }
+
+  function setNeighborhood(value: string | undefined): void {
+    updateParams((params) => {
+      if (value && value.trim()) {
+        params.set("neighborhood", value.trim());
+      } else {
+        params.delete("neighborhood");
+      }
+    });
+  }
+
+  function clearAllFilters(): void {
+    setSearchParams(new URLSearchParams());
   }
 
   function setAvailability(value: DiscoverAvailability | undefined): void {
@@ -208,7 +228,7 @@ export function DiscoverPage() {
   // backend already returned (soonest first), so the URL stays the only
   // source of truth for both.
   const visibleProviders = useMemo(
-    () => applyDiscoverView(providers, neighborhood, sort),
+    () => applyDiscoverView(providers, neighborhood, sort ?? DEFAULT_DISCOVER_SORT),
     [providers, neighborhood, sort],
   );
   const [featured, ...rest] = visibleProviders;
@@ -251,6 +271,8 @@ export function DiscoverPage() {
     onMaxDepositBpsChange: setMaxDepositBps,
     availability,
     onAvailabilityChange: setAvailability,
+    neighborhood,
+    onNeighborhoodChange: setNeighborhood,
     sort,
     onSortChange: setSort,
   };

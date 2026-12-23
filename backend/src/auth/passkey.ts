@@ -17,6 +17,7 @@
  * the credential and this module looks it up by id.
  */
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -31,6 +32,7 @@ import {
 import { config } from "../config.js";
 import { createCustodialAccount, encryptSecret } from "../custodial/keys.js";
 import type { Db } from "../db/client.js";
+import { passkeyCredentials } from "../db/schema.js";
 import {
   consumeWebauthnChallenge,
   getPasskeyCredentialById,
@@ -293,7 +295,7 @@ export async function finishPasskeyLogin(
   // Issue #134: track failed passkey attempts; clear on success
   if (credential.userId) {
     await db.update(passkeyCredentials)
-      .set({ failedAttempts: 0, failuresResetAt: Number(new Date()) })
+      .set({ failedAttempts: 0, failuresResetAt: Date.now() })
       .where(eq(passkeyCredentials.id, credential.id));
   }
 
@@ -322,11 +324,11 @@ export async function finishPasskeyLoginWithLimit(
 
   // Check failure limit before attempting verification
   const failureCheck = checkPasskeyFailureLimit(
-    credential.failedAttempts,
-    credential.failuresResetAt,
+    credential.failedAttempts ?? 0,
+    credential.failuresResetAt ?? undefined,
   );
   if (failureCheck.overLimit) {
-    return { overLimit: true, waitMs: failureCheck.waitMs };
+    return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
   }
 
   let verification;
@@ -335,16 +337,17 @@ export async function finishPasskeyLoginWithLimit(
   } catch (error) {
     if (error instanceof PasskeyInvalidError) {
       // Issue #134: increment failure counter on sign-in failure
+      const nextFailedAttempts = (credential.failedAttempts ?? 0) + 1;
       await db.update(passkeyCredentials)
-        .set({ failedAttempts: credential.failedAttempts + 1, failuresResetAt: Number(new Date()) })
+        .set({ failedAttempts: nextFailedAttempts, failuresResetAt: Date.now() })
         .where(eq(passkeyCredentials.id, credential.id));
       // Check if we just exceeded the limit
       const newFailureCheck = checkPasskeyFailureLimit(
-        credential.failedAttempts + 1,
-        Number(new Date()),
+        nextFailedAttempts,
+        Date.now(),
       );
       if (newFailureCheck.overLimit) {
-        return { overLimit: true, waitMs: newFailureCheck.waitMs };
+        return { overLimit: true, waitMs: newFailureCheck.waitMs ?? 0 };
       }
     }
     throw error;

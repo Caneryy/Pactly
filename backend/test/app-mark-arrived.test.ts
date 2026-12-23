@@ -52,6 +52,7 @@ test("POST /bookings/:id/arrived refuses before appointment start", async () => 
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const futureSlot = now + 3600; // 1 hour in future
+    await addSlot(result, "slot-future", providerProfileId, futureSlot);
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED",
@@ -66,7 +67,6 @@ test("POST /bookings/:id/arrived refuses before appointment start", async () => 
     await lockBooking(result, bookingId);
 
     // Create the slot
-    await addSlot(result, "slot-future", providerProfileId, futureSlot);
 
     const app = createApp(result.db);
     const response = await app.request(`/bookings/${bookingId}/arrived`, {
@@ -90,6 +90,7 @@ test("POST /bookings/:id/arrived accepts at or after appointment start", async (
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const pastSlot = now - 300; // 5 minutes ago
+    await addSlot(result, "slot-past", providerProfileId, pastSlot);
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED2",
@@ -104,7 +105,6 @@ test("POST /bookings/:id/arrived accepts at or after appointment start", async (
     await lockBooking(result, bookingId);
 
     // Create the slot
-    await addSlot(result, "slot-past", providerProfileId, pastSlot);
 
     const app = createApp(result.db);
     const response = await app.request(`/bookings/${bookingId}/arrived`, {
@@ -133,6 +133,7 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const pastSlot = now - 300;
+    await addSlot(result, "slot-past2", providerProfileId, pastSlot);
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED3",
@@ -144,7 +145,6 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
     });
 
     await lockBooking(result, bookingId);
-    await addSlot(result, "slot-past2", providerProfileId, pastSlot);
 
     const app = createApp(result.db);
     const headers = await authHeaders(providerWallet);
@@ -181,6 +181,7 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const pastSlot = now - 300;
+    await addSlot(result, "slot-past3", providerProfileId, pastSlot);
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: clientWallet,
@@ -192,7 +193,6 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
     });
 
     await lockBooking(result, bookingId);
-    await addSlot(result, "slot-past3", providerProfileId, pastSlot);
 
     const app = createApp(result.db);
 

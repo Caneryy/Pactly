@@ -69,6 +69,7 @@ test("lockDeposit refuses a short anchor deposit amount", async () => {
       providerProfileId,
       clientWalletAddress: clientAddress,
       depositAmount,
+      anchorDeposit: "none",
     });
 
     // Simulate an anchor transfer that credited less than required
@@ -107,6 +108,7 @@ test("lockDeposit allows an exact anchor deposit amount", async () => {
       providerProfileId,
       clientWalletAddress: clientAddress,
       depositAmount,
+      anchorDeposit: "none",
     });
 
     // Simulate an anchor transfer that credited exactly the required amount
@@ -139,6 +141,7 @@ test("lockDeposit allows a greater anchor deposit amount", async () => {
       providerProfileId,
       clientWalletAddress: clientAddress,
       depositAmount,
+      anchorDeposit: "none",
     });
 
     // Simulate an anchor transfer that credited more than required
@@ -170,6 +173,7 @@ test("lockDeposit refuses when anchor deposit ID exists but amountIn is null", a
       providerProfileId,
       clientWalletAddress: clientAddress,
       depositAmount,
+      anchorDeposit: "none",
     });
 
     // Simulate an anchor deposit that was opened but never credited

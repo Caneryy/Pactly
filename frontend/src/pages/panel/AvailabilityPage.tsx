@@ -32,6 +32,7 @@ const GRID_STEP_MINUTES = 15;
 interface GridDay {
   dayLabel: string;
   cells: number[];
+  gapCells: number[];
 }
 
 /**
@@ -67,7 +68,10 @@ function buildGridDays(now: number, timeZone?: string, bufferMinutes = 0): GridD
       // Gap cells are the last `gapCount` cells before 20:00.
       const startIndex = Math.max(0, cells.length - gapCount);
       for (let i = startIndex; i < cells.length; i += 1) {
-        gapCells.push(cells[i]);
+        const cell = cells[i];
+        if (cell !== undefined) {
+          gapCells.push(cell);
+        }
       }
     }
     if (cells.length > 0 || gapCells.length > 0) {
@@ -177,7 +181,17 @@ export function AvailabilityPage() {
   const updateTimezone = useUpdateProviderTimezone(session);
   const updateBreaks = useUpdateProviderBreaks(session);
   const closedDatesQuery = useClosedDates(session);
-  const { rate } = useTryRate();
+  const { rate, currency, decimals, isFallback } = useTryRate();
+  const [error, setError] = useState<string | undefined>();
+  const [editTitle, setEditTitle] = useState("");
+  const [editBio, setEditBio] = useState("");
+  const [editLanguages, setEditLanguages] = useState("");
+  const [editSessionLength, setEditSessionLength] = useState("");
+  const [editLocation, setEditLocation] = useState("");
+  const [exportFrom, setExportFrom] = useState("");
+  const [exportTo, setExportTo] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | undefined>();
 
   // The price is stored in USDC smallest units (AD-7) but typed in TRY.
   // Until the provider actually edits the field, what it shows is *derived*
@@ -243,7 +257,7 @@ export function AvailabilityPage() {
   }, [profileQuery.data]);
 
   const now = useMemo(() => Math.floor(Date.now() / 1000), []);
-  const gridDays = useMemo(() => buildGridDays(now, profile.timezone, bufferMinutes), [now, bufferMinutes]);
+  const gridDays = useMemo(() => buildGridDays(now, profileQuery.data?.timezone, Number(bufferMinutesInput) || 0), [now, bufferMinutesInput, profileQuery.data?.timezone]);
   const sessionSeconds = (profileQuery.data?.sessionLengthMinutes ?? 30) * 60;
 
   function handleSignOut(): void {
@@ -451,12 +465,16 @@ export function AvailabilityPage() {
           .filter(Boolean),
         sessionLengthMinutes: Number(editSessionLength),
         location: editLocation,
+        noticeText: editNoticeText,
+        noticeEndDate: Number(editNoticeEndDate) || 0,
       });
       setEditTitle(saved.title);
       setEditBio(saved.bio ?? "");
       setEditLanguages((saved.languages ?? []).join(", "));
       setEditSessionLength(String(saved.sessionLengthMinutes));
       setEditLocation(saved.location);
+      setEditNoticeText(saved.noticeText ?? "");
+      setEditNoticeEndDate(String(saved.noticeEndDate ?? ""));
     } catch {
       // Surfaced through `updateProfile.error`/`profileErrorDetails`.
     }
@@ -498,7 +516,7 @@ export function AvailabilityPage() {
           title="Availability & rules"
           lede="Sign in to manage your price, deposit rate, cancellation window and open slots."
         />
-        <SignInPanel onSignedIn={setSession} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={setSession}  />
       </div>
     );
   }

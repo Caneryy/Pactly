@@ -41,7 +41,8 @@
  */
 import { randomBytes } from "node:crypto";
 import { TransactionBuilder } from "@stellar/stellar-sdk";
-import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { logger } from "../observability/logger.js";
 
 import { config } from "../config.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
@@ -118,6 +119,8 @@ import {
 } from "../db/escrowDisputeResolutions.js";
 import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
+import { publishStreamEventSync } from "../http/stream.js";
+import { cancelBookingNotificationsSync, scheduleHoldExpiringSync } from "../notifications/bookingHooks.js";
 import { listContractDeployments, recordContractDeployment } from "../db/escrowContractDeployments.js";
 import { escrowDisputeOpenings, bookings } from "../db/schema.js";
 import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEscrowDisputeOpening } from "../db/escrowDisputeOpenings.js";
@@ -607,6 +610,11 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
     throw new SlotTakenError(sameDaySlots.filter((startsAt) => startsAt !== input.slotStartsAt));
   }
 
+  db.transaction((tx) => {
+    scheduleHoldExpiringSync(tx, bookingId, holdExpiresAt, now);
+  });
+  publishStreamEventSync(db, bookingId, "hold_taken", { holdState: "held" });
+
   return {
     bookingId,
     holdExpiresAt,
@@ -821,12 +829,19 @@ export async function declineHold(
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<void> {
   const booking = await getBookingForProvider(db, bookingId, providerWalletAddress);
+  if (booking.escrowState !== null || booking.deploySubmittedAt !== null || booking.declinedAt !== null) {
+    throw new BookingEscrowStateError(
+      `Booking "${bookingId}" must be an unlocked hold to decline it (escrowState is "${booking.escrowState}")`,
+    );
+  }
   const declined = await declineBookingHold(db, booking.id, now);
   if (!declined) {
     throw new BookingEscrowStateError(
       `Booking "${bookingId}" must be an unlocked hold to decline it (escrowState is "${booking.escrowState}")`,
     );
   }
+  // declineBookingHold itself already emits the stream event and cancels
+  // pending notifications.
 }
 
 export interface LockDepositDeps {
@@ -1137,8 +1152,8 @@ export async function fundDeposit(
     throw new BookingEscrowStateError(`Booking "${bookingId}" already has escrow_state "${booking.escrowState}"; cannot fund again`);
   }
   requireHoldNotDeclined(booking);
-  requireHoldNotExpired(booking, now);
   await requireSlotNotInPast(db, booking, now);
+  requireHoldNotExpired(booking, now);
 
   if (booking.escrowFundTxHash) {
     const reachedSuccess = deps.transactionReachedSuccess ?? ((txHash: string) => transactionReachedSuccess(txHash));
@@ -1966,10 +1981,11 @@ export async function submitBalancePayment(
   const result = await submitBalancePaymentTransaction(signedXdr, deps);
   const recorded = await markBalancePaidPlatform(db, bookingId, result.txHash);
   if (!recorded) {
-    console.error(
-      `[balance-payment] booking ${bookingId} confirmed on chain (tx ${result.txHash}) but could not be recorded -- ` +
-        "balance_state was no longer \"unpaid\" by the time the write ran",
-    );
+    logger.error("balance payment could not be recorded", {
+      bookingId,
+      txHash: result.txHash,
+      reason: "balance_state was no longer unpaid by the time the write ran",
+    });
     throw new BalanceAlreadySettledError(bookingId, result.txHash);
   }
   return result;
@@ -2182,6 +2198,8 @@ export async function cancelHold(
     // The booking changed between the read above and the delete.
     throw new BookingEscrowStateError("This booking changed while cancelling. Reload and try again.");
   }
+  db.transaction((tx) => cancelBookingNotificationsSync(tx, bookingId));
+  publishStreamEventSync(db, bookingId, "hold_released", { holdState: "cancelled" });
 }
 
 /**
@@ -2716,7 +2734,7 @@ export async function submitSignedTransaction(
  */
 const loggedConflictPairs = new Set<string>();
 
-export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = console.error): number {
+export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = (message) => logger.warn(message)): number {
   const potentialDoubleSales = listPotentialDoubleSales(db, now);
   for (const risk of potentialDoubleSales) {
     log(
@@ -2735,6 +2753,25 @@ export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000),
       `[hold-expiry] anomaly: slot ${pair.slotId} has conflicting bookings ${pair.bookingIdA} and ${pair.bookingIdB}, ` +
         "both locked/released or actively held -- this should be impossible; investigate a possible double-sale",
     );
+  }
+
+  // Emit one `hold_expired` stream event per expired unpaid hold, and cancel
+  // its pending hold-about-to-end notification. Only bookings that have not
+  // already had an expiry event are touched.
+  const expiredRows = db.all<{ id: string }>(sql`
+    SELECT b.id AS id FROM bookings b
+    WHERE b.escrow_state IS NULL
+      AND b.hold_expires_at IS NOT NULL
+      AND b.hold_expires_at < ${now}
+      AND b.declined_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM stream_events e
+        WHERE e.booking_id = b.id AND e.event_type = 'hold_expired'
+      )
+  `);
+  for (const row of expiredRows) {
+    db.transaction((tx) => cancelBookingNotificationsSync(tx, row.id));
+    publishStreamEventSync(db, row.id, "hold_expired", { holdState: "expired" });
   }
 
   return potentialDoubleSales.length + newlyLoggedConflicts;

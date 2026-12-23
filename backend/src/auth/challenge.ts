@@ -207,7 +207,7 @@ export interface VerifiedPactlyJwt {
 function isJwtExpiredError(error: Error): boolean {
   return (
     error.name === "JWTExpired" ||
-    error.code === "ERR_JWT_EXPIRED" ||
+    (error as Error & { code?: string }).code === "ERR_JWT_EXPIRED" ||
     /expired/i.test(error.message)
   );
 }
@@ -232,7 +232,7 @@ export async function verifyPactlyJwt(token: string, options: PactlyJwtOptions =
     const jwtError = error as Error;
     if (isJwtExpiredError(jwtError)) {
       // Include the original jose JWTExpired error as cause for frontend detection
-      const expiryError = new PactlyJwtError("The session token is expired.");
+      const expiryError = new PactlyJwtError();
       ;(expiryError as any).cause = jwtError;
       throw expiryError;
     }

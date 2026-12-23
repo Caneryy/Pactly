@@ -36,6 +36,8 @@
  * not a Trustless Work constant, since the SDK's own types carry no decimals
  * field at all.
  */
+import { defaultMetrics } from "../../observability/metrics.js";
+import { logger } from "../../observability/logger.js";
 import {
   TrustlessWorkClient,
   type ApproveMilestonesPayload,
@@ -155,10 +157,16 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
  * {@link EscrowConfigError} the lazily-constructed client seam throws
  * before ever reaching the network, most notably) passes through
  * unchanged rather than being re-wrapped as a generic request failure. */
-export async function callTrustlessWork<T>(fn: () => Promise<T>): Promise<T> {
+export async function callTrustlessWork<T>(fn: () => Promise<T>, method = "unknown"): Promise<T> {
+  const startedAt = Date.now();
   try {
-    return await fn();
+    const result = await fn();
+    defaultMetrics.incCounter("pactly_escrow_calls_total", { method, outcome: "ok" });
+    logger.debug("escrow adapter call succeeded", { method, durationMs: Date.now() - startedAt });
+    return result;
   } catch (error) {
+    defaultMetrics.incCounter("pactly_escrow_calls_total", { method, outcome: error instanceof EscrowConfigError ? "config_error" : "error" });
+    logger.warn("escrow adapter call failed", { method, error: error instanceof Error ? error.message : String(error) });
     if (error instanceof EscrowConfigError) throw error;
     throw translateTrustlessWorkError(error);
   }
@@ -266,7 +274,7 @@ export async function deploy(
   };
   const attribution: AttributionHeaders | undefined = deps.platformId ? { platformId: deps.platformId } : undefined;
 
-  const response = await callTrustlessWork(() => deps.deployEscrow(payload, attribution));
+  const response = await callTrustlessWork(() => deps.deployEscrow(payload, attribution), "deploy");
   return { contractId: response.contractId, unsignedXdr: response.unsignedXdr, txHash: response.txHash };
 }
 
@@ -278,7 +286,7 @@ export async function fund(
   const deps = defaultDeps(overrides);
   const amount = toHumanAmount(input.amount);
   const payload: FundEscrowPayload = { amount, contractId: input.contractId, signer: input.clientAddress };
-  const response = await callTrustlessWork(() => deps.fundEscrow(payload));
+  const response = await callTrustlessWork(() => deps.fundEscrow(payload), "fund");
   return toUnsignedTransaction(response);
 }
 
@@ -300,7 +308,7 @@ export async function complete(
     serviceProvider: input.providerAddress,
     updates: [{ index: 0, newStatus: "completed" }],
   };
-  const response = await callTrustlessWork(() => deps.changeMilestoneStatus(payload));
+  const response = await callTrustlessWork(() => deps.changeMilestoneStatus(payload), "complete");
   return toUnsignedTransaction(response);
 }
 
@@ -317,7 +325,7 @@ export async function approve(
     approver: input.clientAddress,
     milestoneIndexes: [0],
   };
-  const response = await callTrustlessWork(() => deps.approveMilestones(payload));
+  const response = await callTrustlessWork(() => deps.approveMilestones(payload), "approve");
   return toUnsignedTransaction(response);
 }
 
@@ -332,7 +340,7 @@ export async function release(
     contractId: input.contractId,
     releaseSigner: input.providerAddress,
   };
-  const response = await callTrustlessWork(() => deps.releaseFunds(payload));
+  const response = await callTrustlessWork(() => deps.releaseFunds(payload), "release");
   return toUnsignedTransaction(response);
 }
 
@@ -349,7 +357,7 @@ export async function startDispute(
     signer: input.signerAddress,
     reason: input.reason,
   };
-  const response = await callTrustlessWork(() => deps.startDispute(payload));
+  const response = await callTrustlessWork(() => deps.startDispute(payload), "startDispute");
   return toUnsignedTransaction(response);
 }
 
@@ -397,7 +405,7 @@ export async function resolveDispute(
     disputeResolver: platformAddress,
     distributions,
   };
-  const response = await callTrustlessWork(() => deps.resolveDispute(payload));
+  const response = await callTrustlessWork(() => deps.resolveDispute(payload), "resolveDispute");
   return toUnsignedTransaction(response);
 }
 
@@ -417,7 +425,7 @@ export async function submit(
   overrides: Partial<EscrowCallDeps> = {},
 ): Promise<SubmitTransactionResult> {
   const deps = defaultDeps(overrides);
-  const response = await callTrustlessWork(() => deps.sendTransaction(signedXdr));
+  const response = await callTrustlessWork(() => deps.sendTransaction(signedXdr), "submit");
   return { txHash: response.txHash };
 }
 

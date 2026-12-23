@@ -221,6 +221,48 @@ const STATEMENTS: readonly string[] = [
   )`,
   // Passkey pivot: users with an embedded custodial account, their passkey
   // credentials, and the consume-once WebAuthn challenges.
+  `CREATE TABLE IF NOT EXISTS stream_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    booking_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    recipient_wallet TEXT NOT NULL,
+    recipient_address TEXT,
+    kind TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_attempt_at INTEGER,
+    delivered_at INTEGER,
+    last_error TEXT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notification_preferences (
+    wallet_address TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS reconciler_anomalies (
+    id TEXT PRIMARY KEY,
+    booking_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    ledger_seq TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    note TEXT,
+    acknowledged_by TEXT,
+    acknowledged_at INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS admin_decision_audit (
     id TEXT PRIMARY KEY,
     admin_wallet TEXT NOT NULL,
@@ -562,6 +604,9 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "provider_profiles", "intake_questions")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_questions TEXT NOT NULL DEFAULT '[]'`);
   }
+  if (!hasColumn(sqlite, "provider_profiles", "intake_answers")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
+  }
   if (!hasColumn(sqlite, "bookings", "intake_answers")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
   }
@@ -608,5 +653,12 @@ export function runMigrations(sqlite: Database): void {
   // Issue #152: a client's own silence of the reminder on one booking.
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
+  }
+  // Issue #134: failed passkey attempt counter and its reset timestamp.
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER`);
   }
 }

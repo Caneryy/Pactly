@@ -10,7 +10,6 @@ import { TryAmount } from "../../components/TryAmount";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { shortenStellarId } from "../../lib/stellar";
 import { SignInPanel } from "../../components/SignInPanel";
-import { useRateLimit } from "../../hooks/useRateLimit";
 import { getSession, signOut, type Session } from "../../wallet";
 
 const MAX_ADMIN_NOTE = 1000;
@@ -236,6 +235,7 @@ export function ApplicationsPage() {
         session ? (
           <>
             <Link to="/admin/resolutions">Resolutions</Link>
+            <Link to="/admin/operations">Operations</Link>
             <button type="button" className="button-ghost" onClick={handleSignOut}>
               Sign out
             </button>
@@ -254,7 +254,7 @@ export function ApplicationsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        <SignInPanel onSignedIn={handleSignedIn} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={handleSignedIn}  />
       </div>
     );
   }

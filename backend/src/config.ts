@@ -190,6 +190,15 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Issue #279: token required by `/metrics`; empty disables token access. */
+  metricsToken: string;
+  /** Issue #279: comma-separated IP allowlist for `/metrics`. */
+  metricsAllowlist: string[];
+  /** Issue #278: optional signed webhook for notification delivery. */
+  notificationWebhookUrl: string;
+  notificationWebhookSecret: string;
+  notificationMaxAttempts: number;
+  notificationBackoffMs: number;
 }
 
 function loadConfig(): Config {
@@ -217,6 +226,12 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    metricsToken: optional("PACTLY_METRICS_TOKEN", ""),
+    metricsAllowlist: optionalList("PACTLY_METRICS_ALLOWLIST", ""),
+    notificationWebhookUrl: optional("PACTLY_NOTIFICATION_WEBHOOK_URL", ""),
+    notificationWebhookSecret: optional("PACTLY_NOTIFICATION_WEBHOOK_SECRET", ""),
+    notificationMaxAttempts: optionalPositiveInt("PACTLY_NOTIFICATION_MAX_ATTEMPTS", 5),
+    notificationBackoffMs: optionalPositiveInt("PACTLY_NOTIFICATION_BACKOFF_MS", 60_000),
   };
 }
 

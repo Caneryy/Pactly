@@ -14,6 +14,8 @@ import { EventsPage } from "./pages/me-events/EventsPage";
 import { ResolutionsPage } from "./pages/admin/ResolutionsPage";
 import { ApplicationsPage } from "./pages/admin/ApplicationsPage";
 import { ApplyPage } from "./pages/apply/ApplyPage";
+import { OperationsPage } from "./pages/admin/OperationsPage";
+import { useBookingStreamSession } from "./api/hooks";
 
 /** The minimal top bar every screen shares (Task list): brand, and the
  * escrow-provenance note DESIGN.md/EXPERIENCE.md require to be visible
@@ -39,6 +41,7 @@ function TopBar() {
 }
 
 export function App() {
+  useBookingStreamSession();
   return (
     <>
       <TopBar />
@@ -57,6 +60,7 @@ export function App() {
         <Route path="/panel/cash-out" element={<CashOutPage />} />
         <Route path="/admin/resolutions" element={<ResolutionsPage />} />
         <Route path="/admin/applications" element={<ApplicationsPage />} />
+        <Route path="/admin/operations" element={<OperationsPage />} />
       </Routes>
     </>
   );

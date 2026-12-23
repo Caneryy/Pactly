@@ -128,6 +128,7 @@ function saveSession(session: Session): void {
   } catch {
     // Best-effort.
   }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("pactly-session-change"));
 }
 
 export function signOut(): void {
@@ -136,6 +137,7 @@ export function signOut(): void {
   } catch {
     // ignore
   }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("pactly-session-change"));
   getKit().disconnect();
 }
 
