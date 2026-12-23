@@ -15,11 +15,14 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type BetterSqlite3 from "better-sqlite3";
+
 import { config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { releaseJobLease } from "./db/jobs.js";
 import { realListEscrows } from "./escrow/trustless-work/reconciler.js";
 import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
+import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
 export { HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
@@ -64,6 +67,82 @@ export interface StartRunnerOptions {
   skewToleranceMs?: number;
   now?: () => number;
   random?: () => number;
+  /** Issue #263: database upkeep (backups, integrity checks). Only the
+   * long-lived process passes this; the serverless path never does. */
+  maintenance?: RunnerMaintenanceOptions;
+}
+
+/** Issue #263: the database upkeep jobs. */
+export interface RunnerMaintenanceOptions {
+  /** The raw handle of the database `db` wraps -- backups read through it. */
+  sqlite: BetterSqlite3.Database;
+  /** Where rotating backups go; empty or absent turns the backup job off. */
+  backupDir?: string;
+  backupIntervalMs?: number;
+  backupKeep?: number;
+  integrityIntervalMs?: number;
+  /** Called when a scheduled integrity check fails. Defaults to logging a
+   * clear message and exiting the process: serving from a damaged file
+   * would only spread the damage into new writes and backups. */
+  onIntegrityFailure?: (error: IntegrityCheckError) => void;
+}
+
+const BACKUP_INTERVAL_MS = 60 * 60_000;
+const BACKUP_KEEP = 24;
+const INTEGRITY_INTERVAL_MS = 6 * 60 * 60_000;
+
+function defaultIntegrityFailure(log: (message: string) => void): (error: IntegrityCheckError) => void {
+  return (error) => {
+    log(
+      `[runner] ${error.message}. Stopping the server: restore the newest good backup with ` +
+        "`npm run -w backend db:restore -- <backup file>` before starting it again.",
+    );
+    process.exit(1);
+  };
+}
+
+function maintenanceJob(name: string, intervalMs: number, run: JobDefinition["run"]): JobDefinition {
+  return {
+    name,
+    intervalMs,
+    timeoutMs: 10 * 60_000,
+    jitterMs: Math.round(intervalMs / 10),
+    maxBackoffMs: Math.max(intervalMs, 10 * 60_000),
+    run,
+  };
+}
+
+/** Backups and integrity checks run under the same leases as every other
+ * job, so instances sharing one database file write one backup per
+ * interval between them. */
+function maintenanceJobs(maintenance: RunnerMaintenanceOptions | undefined, log: (message: string) => void): JobDefinition[] {
+  if (!maintenance) return [];
+  const jobs: JobDefinition[] = [];
+  const directory = maintenance.backupDir;
+  if (directory) {
+    jobs.push(
+      maintenanceJob("backup", maintenance.backupIntervalMs ?? BACKUP_INTERVAL_MS, async (context) => {
+        context.assertLease();
+        const { path, pruned } = await writeRotatingBackup(maintenance.sqlite, directory, maintenance.backupKeep ?? BACKUP_KEEP);
+        log(`[runner] backup written to ${path}${pruned.length > 0 ? `; pruned ${pruned.length} old backup(s)` : ""}`);
+      }),
+    );
+  }
+  const onFailure = maintenance.onIntegrityFailure ?? defaultIntegrityFailure(log);
+  jobs.push(
+    maintenanceJob("integrity-check", maintenance.integrityIntervalMs ?? INTEGRITY_INTERVAL_MS, () => {
+      try {
+        checkIntegrity(maintenance.sqlite);
+      } catch (error) {
+        if (error instanceof IntegrityCheckError) {
+          onFailure(error);
+          return;
+        }
+        throw error;
+      }
+    }),
+  );
+  return jobs;
 }
 
 export interface RunnerHandle {
@@ -73,6 +152,10 @@ export interface RunnerHandle {
 }
 
 function resolveJobs(db: Db, options: StartRunnerOptions, log: (message: string) => void): JobDefinition[] {
+  return [...resolveRegistryJobs(db, options, log), ...maintenanceJobs(options.maintenance, log)];
+}
+
+function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message: string) => void): JobDefinition[] {
   return (
     options.jobs ??
     buildJobRegistry({

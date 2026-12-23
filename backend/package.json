@@ -17,6 +17,9 @@
     "e2e": "tsx e2e/run.ts",
     "seed:demo": "tsx src/seed/demo.ts",
     "demo:reset": "tsx src/seed/reset.ts",
+    "db:backup": "tsx src/db/maintenanceCli.ts backup",
+    "db:check": "tsx src/db/maintenanceCli.ts check",
+    "db:restore": "tsx src/db/maintenanceCli.ts restore",
     "bench:queries": "tsx scripts/bench-queries.ts"
   },
   "dependencies": {

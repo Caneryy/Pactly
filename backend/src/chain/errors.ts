@@ -18,7 +18,7 @@ export class ChainConfigError extends Error {
 
 /**
  * One-to-one with `contracts/escrow/src/error.rs`'s `Error` enum. Discriminant
- * numbers are the contract's own (1-9, 16-19, 100-102) and must never be renumbered, since
+ * numbers are the contract's own (1-9, 16-19, 100-103) and must never be renumbered, since
  * `error.rs`'s own doc comment makes the same promise on the Rust side.
  */
 export const CONTRACT_ERROR_CONDITIONS = [
@@ -38,6 +38,7 @@ export const CONTRACT_ERROR_CONDITIONS = [
   "NoPendingAdmin",
   "InvalidAdmin",
   "Paused",
+  "BatchTooLarge",
 ] as const;
 
 export type ContractErrorCondition = (typeof CONTRACT_ERROR_CONDITIONS)[number];
@@ -59,6 +60,7 @@ const CONTRACT_ERROR_BY_CODE: Readonly<Record<number, ContractErrorCondition>> =
   100: "NoPendingAdmin",
   101: "InvalidAdmin",
   102: "Paused",
+  103: "BatchTooLarge",
 };
 
 /** The condition named in plain language, for the error message a caller
@@ -83,6 +85,7 @@ const CONTRACT_ERROR_DESCRIPTIONS: Readonly<Record<ContractErrorCondition, strin
   NoPendingAdmin: "there is no pending administrator proposal",
   InvalidAdmin: "the proposed administrator is not a valid replacement",
   Paused: "new escrow bookings are paused",
+  BatchTooLarge: "too many booking ids were requested in one call",
 };
 
 /** A contract call the chain itself refused -- `.condition` names exactly

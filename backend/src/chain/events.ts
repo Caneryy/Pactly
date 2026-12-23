@@ -1,8 +1,10 @@
 /**
- * Reads and decodes the escrow contract's events off the Soroban RPC
- * `getEvents` method. This is the only module that knows the wire shape
- * `contracts/escrow/src/events.rs` promises -- topics `(name, booking_id)`,
- * data `amount` -- so `event-worker.ts` never touches an `ScVal`.
+ * Reads and decodes the escrow contract's money events off the Soroban RPC
+ * `getEvents` method. This is the only module that knows the wire shapes
+ * `contracts/escrow/src/events.rs` promises -- the original
+ * `(name, booking_id)` + bare `amount` layout, and schema `v1`'s
+ * `(name, "v1", booking_id)` + structured payload -- so `event-worker.ts`
+ * never touches an `ScVal`.
  */
 import { rpc, scValToNative } from "@stellar/stellar-sdk";
 
@@ -10,6 +12,7 @@ import { config } from "../config.js";
 import { ChainConfigError } from "./errors.js";
 import { createRpcServer } from "./rpcServer.js";
 
+/** The five, and only five, names the contract ever emits. */
 /** All contract event names, including dispute transitions. */
 export const EVENT_NAMES = [
   "locked", "released", "refunded", "cancelled", "forfeited",
@@ -17,14 +20,24 @@ export const EVENT_NAMES = [
 ] as const;
 export type EventName = (typeof EVENT_NAMES)[number];
 
+/** Resulting on-chain booking state carried by a schema-v1 payload. */
+export const BOOKING_STATES = ["locked", "released", "refunded"] as const;
+export type BookingEventState = (typeof BOOKING_STATES)[number];
+
+/** Schema version topic of the structured layout. The original layout has no
+ * version topic and is treated as schema 0. */
+export const EVENT_SCHEMA_V1 = "v1";
+
 function isEventName(value: unknown): value is EventName {
   return typeof value === "string" && (EVENT_NAMES as readonly string[]).includes(value);
 }
 
 /** One decoded contract event, already stripped of `ScVal` -- `bookingId`
  * as the 32-hex-character shape `db/schema.ts` stores, `amount` as an
- * integer string (AD-7), never a `number` or a float. For `dispute_resolved`,
- * `amount` is the professional's share; zero means a full refund. */
+ * integer string (AD-7), never a `number` or a float.
+ *
+ * Fields after `amount` are present on the schema-v1 layout and absent on
+ * the original single-value layout, so one `ChainEvent` covers both. */
 export interface ChainEvent {
   /** The RPC event's own id -- opaque, kept for traceability only; the
    * dedupe key is `(bookingId, eventType)`, not this. */
@@ -33,6 +46,14 @@ export interface ChainEvent {
   bookingId: string;
   eventType: EventName;
   amount: string;
+  /** `0` for the original single-value layout, `1` for schema `v1`. */
+  schemaVersion?: number;
+  state?: BookingEventState;
+  client?: string;
+  professional?: string;
+  token?: string;
+  /** UTC epoch seconds: `cancel_deadline` on `locked`, ledger time otherwise. */
+  timestamp?: number;
 }
 
 export interface FetchEventsResult {
@@ -47,26 +68,171 @@ export interface FetchEventsResult {
  * cursor to resume from. Defaults to the real RPC call. */
 export type FetchEvents = (cursor: string | undefined) => Promise<FetchEventsResult>;
 
-/** Exported so `decodeEvent` -- the only code that turns a raw RPC event
- * into the `ChainEvent` the worker consumes -- can be unit-tested on its
- * own, with hand-built `ScVal`s, never a real RPC round trip. */
-export function decodeEvent(raw: rpc.Api.EventResponse): ChainEvent | undefined {
-  const name = scValToNative(raw.topic[0] as NonNullable<(typeof raw.topic)[0]>);
-  if (!isEventName(name)) {
-    // Defensive only: the contract's own `events.rs` promises exactly
-    // these topic names, but a consumer should never crash on a
-    // topic it does not recognize.
-    return undefined;
+function bookingIdHex(value: unknown): string | undefined {
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value).toString("hex");
   }
-  const bookingIdBytes = scValToNative(raw.topic[1] as NonNullable<(typeof raw.topic)[1]>) as Uint8Array;
-  const amount = scValToNative(raw.value) as bigint;
+  if (Buffer.isBuffer(value)) {
+    return value.toString("hex");
+  }
+  return undefined;
+}
+
+function amountString(value: unknown): string | undefined {
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number" && Number.isInteger(value)) return String(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value)) return value;
+  return undefined;
+}
+
+function timestampSeconds(value: unknown): number | undefined {
+  if (typeof value === "bigint") {
+    const asNumber = Number(value);
+    return Number.isSafeInteger(asNumber) ? asNumber : undefined;
+  }
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  return undefined;
+}
+
+function addressString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function bookingState(value: unknown): BookingEventState | undefined {
+  if (value === 0 || value === 0n || value === "Locked" || value === "locked") return "locked";
+  if (value === 1 || value === 1n || value === "Released" || value === "released") return "released";
+  if (value === 2 || value === 2n || value === "Refunded" || value === "refunded") return "refunded";
+  if (Array.isArray(value) && value.length > 0) return bookingState(value[0]);
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if ("tag" in record) return bookingState(record.tag);
+    const keys = Object.keys(record);
+    if (keys.length === 1) return bookingState(keys[0]);
+  }
+  return undefined;
+}
+
+function payloadField(payload: Record<string, unknown>, key: string): unknown {
+  if (key in payload) return payload[key];
+  return undefined;
+}
+
+function contractIdOf(raw: rpc.Api.EventResponse): string | undefined {
+  const id = raw.contractId as unknown;
+  if (!id) return undefined;
+  if (typeof id === "string") return id;
+  if (
+    typeof id === "object" &&
+    id !== null &&
+    "contractId" in id &&
+    typeof (id as { contractId: unknown }).contractId === "function"
+  ) {
+    return (id as { contractId: () => string }).contractId();
+  }
+  if (typeof id === "object" && id !== null && "toString" in id) {
+    const text = String(id);
+    return text.startsWith("C") ? text : undefined;
+  }
+  return undefined;
+}
+
+function decodeOldLayout(
+  raw: rpc.Api.EventResponse,
+  name: EventName,
+): ChainEvent | undefined {
+  if (raw.topic.length !== 2) return undefined;
+  const bookingId = bookingIdHex(scValToNative(raw.topic[1] as NonNullable<(typeof raw.topic)[1]>));
+  const amount = amountString(scValToNative(raw.value));
+  if (!bookingId || amount === undefined) return undefined;
   return {
     id: raw.id,
     ledger: raw.ledger,
-    bookingId: Buffer.from(bookingIdBytes).toString("hex"),
+    bookingId,
     eventType: name,
-    amount: amount.toString(),
+    amount,
+    schemaVersion: 0,
   };
+}
+
+function decodeV1Layout(
+  raw: rpc.Api.EventResponse,
+  name: EventName,
+): ChainEvent | undefined {
+  if (raw.topic.length !== 3) return undefined;
+  const bookingId = bookingIdHex(scValToNative(raw.topic[2] as NonNullable<(typeof raw.topic)[2]>));
+  const payload = scValToNative(raw.value);
+  if (!bookingId || payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  const amount = amountString(payloadField(record, "amount"));
+  if (amount === undefined) return undefined;
+
+  const decoded: ChainEvent = {
+    id: raw.id,
+    ledger: raw.ledger,
+    bookingId,
+    eventType: name,
+    amount,
+    schemaVersion: 1,
+  };
+
+  const state = bookingState(payloadField(record, "state"));
+  if (state) decoded.state = state;
+  const client = addressString(payloadField(record, "client"));
+  if (client) decoded.client = client;
+  const professional = addressString(payloadField(record, "professional"));
+  if (professional) decoded.professional = professional;
+  const token = addressString(payloadField(record, "token"));
+  if (token) decoded.token = token;
+  const timestamp = timestampSeconds(payloadField(record, "timestamp"));
+  if (timestamp !== undefined) decoded.timestamp = timestamp;
+  return decoded;
+}
+
+/** Exported so `decodeEvent` -- the only code that turns a raw RPC event
+ * into the `ChainEvent` the worker consumes -- can be unit-tested on its
+ * own, with hand-built `ScVal`s, never a real RPC round trip.
+ *
+ * `expectedContractId` defaults to the configured escrow id. When that id
+ * is set, an event from any other contract is skipped even if it reuses
+ * Pactly's topic names. An unknown future schema version is skipped, never
+ * thrown on. A decode that cannot make sense of the payload also returns
+ * `undefined` rather than throwing, so one bad event cannot stall a page. */
+export function decodeEvent(
+  raw: rpc.Api.EventResponse,
+  expectedContractId: string = config.escrowContractId,
+): ChainEvent | undefined {
+  try {
+    if (!raw.topic || raw.topic.length < 2) return undefined;
+
+    const eventContractId = contractIdOf(raw);
+    if (expectedContractId && eventContractId && eventContractId !== expectedContractId) {
+      return undefined;
+    }
+    if (expectedContractId && !eventContractId) {
+      // A configured decoder must see the emitting contract. Tests that
+      // build events by hand leave `ESCROW_CONTRACT_ID` empty, so they
+      // still decode without a contract id on the fixture.
+      return undefined;
+    }
+
+    const topic0 = scValToNative(raw.topic[0] as NonNullable<(typeof raw.topic)[0]>);
+    if (!isEventName(topic0)) return undefined;
+
+    if (raw.topic.length === 2) {
+      return decodeOldLayout(raw, topic0);
+    }
+
+    const version = scValToNative(raw.topic[1] as NonNullable<(typeof raw.topic)[1]>);
+    if (version === EVENT_SCHEMA_V1) {
+      return decodeV1Layout(raw, topic0);
+    }
+    // Unknown future schema: skip rather than throw.
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -92,7 +258,7 @@ export function defaultFetchEvents(
     const response = await server.getEvents(request);
     const events: ChainEvent[] = [];
     for (const raw of response.events) {
-      const decoded = decodeEvent(raw);
+      const decoded = decodeEvent(raw, contractId);
       if (decoded) events.push(decoded);
     }
     return { events, cursor: response.cursor };

@@ -7,7 +7,9 @@
  * under test.
  */
 import "./testConfigEnv.js";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,6 +18,7 @@ import assert from "node:assert/strict";
 import { resetDemoDatabase } from "../src/seed/reset.js";
 import { DEMO_PROVIDERS } from "../src/seed/demoData.js";
 import { openDatabase, closeDatabase } from "../src/db/client.js";
+import { acquireServerLock, DatabaseInUseError, serverLockPath } from "../src/db/maintenance.js";
 import { listApprovedProviderProfiles } from "../src/db/providerProfiles.js";
 
 // A developer's own shell may already export these for local `seed:demo`
@@ -109,5 +112,44 @@ test("resetDemoDatabase run twice in a row is idempotent -- same seeded rows, no
     rmSync(`${databasePath}-wal`, { force: true });
     rmSync(`${databasePath}-shm`, { force: true });
     rmSync(`${databasePath}-journal`, { force: true });
+  }
+});
+
+test("resetDemoDatabase refuses to delete a database a running backend holds open, and changes nothing", async () => {
+  const databasePath = tempDatabasePath();
+  try {
+    const opened = openDatabase(databasePath);
+    opened.sqlite.exec(`INSERT INTO categories (id, name, slug) VALUES ('kept', 'Kept', 'kept')`);
+    closeDatabase(opened);
+    const before = readFileSync(databasePath);
+    // This test process stands in for the running backend.
+    const lock = acquireServerLock(databasePath);
+    try {
+      await assert.rejects(resetDemoDatabase(databasePath), (error: unknown) => {
+        assert.ok(error instanceof DatabaseInUseError);
+        assert.equal(error.pid, process.pid);
+        assert.match(error.message, /running backend/);
+        return true;
+      });
+      assert.ok(readFileSync(databasePath).equals(before), "the held database must not be touched");
+    } finally {
+      lock.release();
+    }
+    assert.equal(existsSync(serverLockPath(databasePath)), false, "release removes the lock");
+  } finally {
+    rmSync(dirname(databasePath), { recursive: true, force: true });
+  }
+});
+
+test("resetDemoDatabase ignores a stale lock left by a backend that has since exited", async () => {
+  const databasePath = tempDatabasePath();
+  try {
+    // The pid of a process that has certainly finished.
+    const exited = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+    writeFileSync(serverLockPath(databasePath), `${exited.stdout}\n`);
+    const { providerLinks } = await resetDemoDatabase(databasePath);
+    assert.equal(providerLinks.length, DEMO_PROVIDERS.length);
+  } finally {
+    rmSync(dirname(databasePath), { recursive: true, force: true });
   }
 });

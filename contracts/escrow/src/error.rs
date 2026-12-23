@@ -50,6 +50,13 @@ pub enum Error {
     /// allows. Distinct from [`Self::InvalidState`]: the booking is still
     /// `Locked`, it simply cannot move again.
     RescheduleLimitReached = 19,
+    /// `get_bookings` was asked for more ids than [`crate::MAX_GET_BOOKINGS`].
+    /// The call is rejected rather than truncated, so a caller never mistakes a
+    /// partial batch for a complete one.
+    ///
+    /// Discriminant 103, clear of the Stellar asset contract's own codes
+    /// (10 and up), which `try_create_booking` would otherwise decode as ours.
+    BatchTooLarge = 103,
     // Keep new codes clear of the Stellar Asset Contract's BalanceError (10):
     // the generated client otherwise decodes an underfunded transfer as ours.
     /// No administrator proposal exists to accept or cancel.

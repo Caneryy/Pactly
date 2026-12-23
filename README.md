@@ -175,11 +175,23 @@ This is what it prints on a fresh clone, right after `cp .env.example .env` (eve
   PACTLY_ADMIN_WALLETS = (not set)
   TRUSTLESS_WORK_PLATFORM_ADDRESS = (not set)
 [demo:reset] Trustless Work variables are incomplete -- discovery, profiles and holding a slot still work; locking, funding, completing, releasing and resolving a deposit will 503 ESCROW_UNAVAILABLE until TRUSTLESS_WORK_API_URL, TRUSTLESS_WORK_API_KEY and TRUSTLESS_WORK_PLATFORM_ADDRESS are all set (see .env.example).
-[demo:reset] if `npm run dev` is already running, restart the backend so it picks up the fresh database.
 [demo:reset] ready
 ```
 
-**If `npm run dev` is already running when you reset, restart the backend afterward.** It still has the old (now-deleted) database file open and keeps reading/writing it, so the freshly seeded data never shows up until it reopens the new one — the command's own last line says so.
+**Stop `npm run dev` before you reset.** A running backend keeps the database file open, so deleting it underneath would leave the backend serving the old data. While the backend is running, the reset refuses, names the backend's pid and changes nothing.
+
+#### Database upkeep
+
+The backend runs SQLite in write-ahead-log mode with a busy timeout, so the runner's background writes and request writes queue for each other instead of failing. It checks the file's integrity at startup and every `PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES` (default 6 h); if the file is damaged it stops with a message naming the restore command. Set `PACTLY_BACKUP_DIR` to have it write a consistent online backup every `PACTLY_BACKUP_INTERVAL_MINUTES` (default 60), keeping the newest `PACTLY_BACKUP_KEEP` (default 24).
+
+```bash
+npm run -w backend db:backup                     # one backup now, safe while the backend is running
+npm run -w backend db:backup -- ./my-copy.sqlite # ...or to a file you name
+npm run -w backend db:check                      # full integrity check of the live database
+npm run -w backend db:restore -- <backup file>   # stop the backend first
+```
+
+`db:restore` first checks the backup's integrity, and refuses a backup written by a newer version. A backup from an older version is migrated forward. The database it replaces is kept beside it as `<name>.before-restore-<time>`.
 
 Running it again is safe: the same categories, providers and slots come back, never duplicated. Set `SEED_PROVIDER_WALLET=G...` and `SEED_ADMIN_WALLET=G...` in `.env` first (see [Wallets and roles](#wallets-and-roles)) so the printed report tells you whether your own provider/admin wallets are actually wired up before you rehearse.
 

@@ -41,6 +41,15 @@ export function escrowStateForEvent(eventType: EventName, amount = "0"): EscrowS
   }
 }
 
+/** Prefer the structured payload's resulting state when the decoder supplied
+ * one; fall back to the event name for the original single-value layout. */
+export function escrowStateForChainEvent(event: ChainEvent): EscrowState {
+  if (event.state === "locked" || event.state === "released" || event.state === "refunded") {
+    return event.state;
+  }
+  return escrowStateForEvent(event.eventType, event.amount);
+}
+
 export type ProcessEventOutcome = "applied" | "duplicate" | "anomaly";
 
 export interface ProcessEventDeps {
@@ -85,7 +94,7 @@ export async function processEvent(
       processedAt: Date.now(),
     });
     if (inserted && booking) {
-      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType, event.amount));
+      updateEscrowState(tx, event.bookingId, escrowStateForChainEvent(event));
       // Issue #2: only a genuine `released` event counts as a verified
       // session -- `forfeited` (also mapped to `released`) is a no-show
       // outcome, not a completed appointment. The booking-level marker keeps
