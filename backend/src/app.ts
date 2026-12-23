@@ -261,7 +261,7 @@ import {
   beginBookingAnchorAuth,
   completeBookingAnchorAuth,
   openLocalDeposit,
-  pollLocalDeposit,
+  readLocalDeposit,
   simulateLocalDeposit,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
@@ -2371,7 +2371,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
-      const result = await pollLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      const result = await readLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);

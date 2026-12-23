@@ -15,6 +15,7 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "./anchor/http.js";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { config } from "./config.js";
@@ -26,7 +27,7 @@ import type { NotificationTransport } from "./notifications/types.js";
 import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
-export { HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
+export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -59,6 +60,8 @@ export interface StartRunnerOptions {
   /** Overrides the platform address `runReconcilerOnce` cross-checks every
    * row against -- defaults to `config.trustlessWorkPlatformAddress`. */
   reconcilerPlatformAddress?: string;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
   /** When set, reconcile only this booking instead of every open booking. */
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
@@ -174,6 +177,9 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.reconcilerPlatformAddress !== undefined ? { reconcilerPlatformAddress: options.reconcilerPlatformAddress } : {}),
       ...(options.reconcilerIntervalMs !== undefined ? { reconcilerIntervalMs: options.reconcilerIntervalMs } : {}),
       ...(options.holdExpiryIntervalMs !== undefined ? { holdExpiryIntervalMs: options.holdExpiryIntervalMs } : {}),
+      ...(options.anchorPollIntervalMs !== undefined ? { anchorPollIntervalMs: options.anchorPollIntervalMs } : {}),
+      ...(options.anchorFetch !== undefined ? { anchorFetch: options.anchorFetch } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
       ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
       ...(options.notificationTransport !== undefined ? { notificationTransport: options.notificationTransport } : {}),

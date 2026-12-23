@@ -468,7 +468,7 @@ test("the job listing shows registered jobs that never ran and rows for jobs no 
     result.sqlite.prepare(`INSERT INTO jobs (name, run_count) VALUES ('retired-job', 3)`).run();
     const listing = listJobStatus(result.db, JOB_NAMES);
     const byName = new Map(listing.map((row) => [row.name, row]));
-    assert.deepEqual([...byName.keys()], ["hold-expiry", "notifications", "reconciler", "retired-job"]);
+    assert.deepEqual([...byName.keys()], ["anchor-poll", "hold-expiry", "notifications", "reconciler", "retired-job"]);
     assert.equal(byName.get("hold-expiry")?.runCount, 1);
     assert.equal(byName.get("reconciler")?.runCount, 0, "registered but never run");
     assert.equal(byName.get("reconciler")?.registered, true);
@@ -500,8 +500,8 @@ test("GET /admin/jobs lists the job table to an admin and 404s for anyone else",
       const allowed = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt(admin)}` } });
       assert.equal(allowed.status, 200);
       const body = (await allowed.json()) as { jobs: Array<{ name: string; runCount: number; registered: boolean }> };
-      assert.deepEqual(body.jobs.map((row) => row.name), ["hold-expiry", "notifications", "reconciler"]);
-      assert.equal(body.jobs[0]!.runCount, 1);
+      assert.deepEqual(body.jobs.map((row) => row.name), ["anchor-poll", "hold-expiry", "notifications", "reconciler"]);
+      assert.equal(body.jobs.find((row) => row.name === "hold-expiry")?.runCount, 1);
       const refused = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt("GSOMEONEELSE")}` } });
       assert.equal(refused.status, 404);
     } finally {
