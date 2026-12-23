@@ -30,14 +30,12 @@ import {
 import {
   getProviderProfileByWallet,
   insertProviderProfile,
-  setProviderProfileApproved,
   setProviderProfileApprovedSync,
   updateProviderProfileFromApplication,
 } from "../db/providerProfiles.js";
 import type { ProviderApplicationState } from "../db/schema.js";
 import { requireUsdcTrustline, type UsdcTrustlineDeps } from "../anchor/trustline.js";
 import { computeDepositAmount, validateProviderRules } from "./profile.js";
-import { setProviderProfileApproved } from "../db/providerProfiles.js";
 
 const ASSET = "USDC";
 

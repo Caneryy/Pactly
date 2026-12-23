@@ -19,7 +19,6 @@ import {
   markClientReminderShown,
   markProviderReminderShown,
   updateEscrowStateSync,
-  declineBookingHold,
 } from "../src/db/bookings.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
 
@@ -43,8 +42,8 @@ test("Issue #153: do not remind anyone about a booking that was cancelled", asyn
     // Lock deposit
     updateEscrowStateSync(result.db, hold.bookingId, "locked");
 
-    // Decline / cancel hold
-    await declineBookingHold(result.db, hold.bookingId, NOW + 10);
+    // Cancelled after the lock: the escrow sends the deposit back
+    updateEscrowStateSync(result.db, hold.bookingId, "refunded");
 
     const bookingRow = await getBookingById(result.db, hold.bookingId);
     assert.ok(bookingRow);

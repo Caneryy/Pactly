@@ -64,6 +64,11 @@ export class FakeAuthenticator {
     return b64url(this.credentialId);
   }
 
+  get sec1PublicKey(): Uint8Array {
+    const key = this.publicKey.export({ format: "jwk" });
+    return Buffer.concat([Buffer.from([4]), Buffer.from(key.x!, "base64url"), Buffer.from(key.y!, "base64url")]);
+  }
+
   /** The COSE-encoded public key a real registration stores -- what
    * `verifyAuthenticationResponse` needs for this credential. */
   get cosePublicKeyBase64Url(): string {
