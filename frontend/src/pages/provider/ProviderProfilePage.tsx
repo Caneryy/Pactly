@@ -32,7 +32,6 @@ export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const [session] = useState<Session | undefined>(() => getSession());
-  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
   // The list behind the verified-session count is the shop owner's alone.
   const { data: ownProfile } = useOwnProviderProfile(session);
   const isOwner = ownProfile !== undefined && ownProfile.id === id;
