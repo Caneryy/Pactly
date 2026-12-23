@@ -309,7 +309,11 @@ SEP-6 is the local-currency rail. SEP-10/12/38 exist to open that deposit honest
 
 **Applying creates the profile, unapproved.** "List your shop" writes an application *and* an unapproved profile at once, so the applicant's panel opens immediately (with a pending banner) and slots can be set before approval; the marketplace and search already filter on `is_approved`, so nothing leaks. Approval flips one bit. Cost: rejected profiles stay in the table (unlisted) rather than being deleted.
 
-**A stateless deployment on purpose.** The live app runs the whole backend as one Vercel function with SQLite on `/tmp`: a cold start reseeds the demo listings and forgets bookings. That is fine for a judged demo and costs nothing; a persistent database is the first thing to change for real users.
+**One SQLite file in Vercel Blob.** The live app runs the whole backend as one Vercel function (`api/index.ts`). Its state is a single SQLite file stored in Vercel Blob (`pactly/state.sqlite`); only the first deployment seeds the demo listings, and bookings survive cold starts. Each request downloads the file into its own `/tmp` copy, runs, and uploads the copy back only if the request actually changed it, so a read-only request never uploads. The upload is conditional on the file's ETag still matching the downloaded one (`api/storage.ts`), so two overlapping requests cannot overwrite each other:
+- a request that only touched the database is replayed against the newer file;
+- a request that had already called an external service (a submitted transaction, an anchor deposit) is never run twice. Its row changes are recorded next to the database (`pactly/state.sqlite.outcomes/`) and merged into the newer file, and a real conflict is reported to the client as `409 STATE_CONFLICT`.
+
+The client's response is held back until the upload succeeds. A short lease (`pactly/state.sqlite.lease`) makes writing requests take turns, but it is best-effort and never blocks a request for long. A downloaded file that is truncated or not a database is refused with `503`, and nothing is uploaded over it. Cost: every request transfers the whole file, and writes are serialised through one object. That is fine at demo scale; a hosted database is the first thing to change for real users.
 
 ### Technical challenges and how we solved them
 

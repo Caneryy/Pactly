@@ -11,7 +11,6 @@ import { Address, BASE_FEE, Contract, Keypair, nativeToScVal, rpc, scValToNative
 
 import { resolveUsdcAsset } from "../src/anchor/usdc.js";
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import * as escrow from "../src/chain/client.js";
 import { ChainContractError } from "../src/chain/errors.js";
 import { runEventWorkerOnce } from "../src/chain/event-worker.js";
@@ -20,7 +19,7 @@ import { createRpcServer } from "../src/chain/rpcServer.js";
 import { config } from "../src/config.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getBookingById, type BookingRow } from "../src/db/bookings.js";
-import { closeDatabase, openTestDatabase, seedProviderProfile, type OpenDatabaseResult } from "../test/helpers.js";
+import { closeDatabase, openTestDatabase, seedProviderProfile, sessionJwt, type OpenDatabaseResult } from "../test/helpers.js";
 import type { Fixture } from "./deploy.js";
 
 const fixture = JSON.parse(readFileSync(process.env.PACTLY_E2E_FIXTURE!, "utf8")) as Fixture;
@@ -50,7 +49,7 @@ after(() => closeDatabase(database));
 async function request(path: string, wallet: Keypair, body?: unknown) {
   const response = await app.request(path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { authorization: `Bearer ${await issuePactlyJwt(wallet.publicKey())}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${await sessionJwt(wallet.publicKey())}`, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
