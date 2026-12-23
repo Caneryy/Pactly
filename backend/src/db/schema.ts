@@ -588,6 +588,20 @@ export const reviews = sqliteTable("reviews", {
   createdAt: integer("created_at").notNull(),
 });
 
+/** Issue #360: the exact origins (scheme + host) a shop lets frame its
+ * embeddable booking widget. No row means nobody may frame it. */
+export const shopEmbedOrigins = sqliteTable(
+  "shop_embed_origins",
+  {
+    providerProfileId: text("provider_profile_id")
+      .notNull()
+      .references(() => providerProfiles.id),
+    origin: text("origin").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.providerProfileId, table.origin] })],
+);
+
 /**
  * Issue #1 (Story 2.3): one row per SEP-6 cash-out a provider starts. The
  * anchor's own transaction id is the external identity; Pactly's `id` is

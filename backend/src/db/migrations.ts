@@ -105,6 +105,12 @@ const STATEMENTS: readonly string[] = [
     provider_cancellation_counted_at INTEGER,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS shop_embed_origins (
+    provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+    origin TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (provider_profile_id, origin)
+  )`,
   `CREATE TABLE IF NOT EXISTS reviews (
     id TEXT PRIMARY KEY,
     booking_id TEXT NOT NULL UNIQUE REFERENCES bookings(id),

@@ -14,6 +14,7 @@ import {
 } from "../../lib/providerProfileDraft";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { getSession, signOut, type Session } from "../../wallet";
+import { EmbedSettings } from "../../components/EmbedSettings";
 
 /**
  * `/panel/profile` -- the approved shop's own profile editor.
@@ -219,6 +220,8 @@ export function ProfileEditorPage() {
         </button>
         {dirty && <span style={{ marginLeft: "var(--space-3)", fontSize: "var(--text-14)" }}>Unsaved</span>}
       </form>
+
+      {session && saved && <EmbedSettings session={session} shopName={saved.displayName} />}
 
       {showPreview && (
         <div className="modal-overlay" onClick={() => setShowPreview(false)}>

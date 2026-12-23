@@ -251,6 +251,17 @@ import {
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
+import {
+  InvalidEmbedOriginError,
+  TooManyEmbedOriginsError,
+  addShopEmbedOrigin,
+  embedContentSecurityPolicy,
+  frameAncestorsFor,
+  removeShopEmbedOrigin,
+  renderEmbedHtml,
+} from "./services/embed.js";
+import { listEmbedOrigins } from "./db/embedOrigins.js";
+import { getProviderProfileByWallet } from "./db/providerProfiles.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -429,6 +440,9 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  /** Issue #360: the embeddable widget. `loadEmbedHtml` returns the built
+   * `embed.html` (defaults to fetching it from the first `PACTLY_RP_ORIGIN`). */
+  embed?: { loadEmbedHtml?: () => Promise<string> };
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -449,6 +463,37 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+
+  // Issue #360: the one page that may be framed. It is served here so its
+  // `frame-ancestors` can list this shop's origins; every other route keeps
+  // `X-Frame-Options: DENY` and the site policy's `frame-ancestors 'none'`.
+  let embedHtmlCache: { html: string; expires: number } | undefined;
+  const loadEmbedHtml = async (): Promise<string> => {
+    if (options.embed?.loadEmbedHtml) return options.embed.loadEmbedHtml();
+    if (embedHtmlCache && embedHtmlCache.expires > Date.now()) return embedHtmlCache.html;
+    const origin = (config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+    const response = await fetch(`${origin}/embed.html`);
+    if (!response.ok) throw new Error(`embed.html unavailable (${response.status})`);
+    const html = await response.text();
+    embedHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  app.get("/embed/:id", async (c) => {
+    let html: string;
+    try {
+      html = renderEmbedHtml(await loadEmbedHtml());
+    } catch {
+      return c.text("Widget unavailable", 503);
+    }
+    const ancestors = await frameAncestorsFor(db, c.req.param("id"));
+    c.header("Content-Security-Policy", embedContentSecurityPolicy(ancestors));
+    // Registered before the API-wide header middleware on purpose: this is the
+    // one response that must not carry `X-Frame-Options: DENY`.
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Cache-Control", "public, s-maxage=30");
+    return c.html(html);
+  });
 
   // Security headers middleware -- sets three API headers (AC1) and ensures
   // no wildcard CORS origin (AC3). Runs before every route.
@@ -714,6 +759,30 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * `404 NO_CUSTODIAL_ACCOUNT` `/me/sign` gives. Either flag still false
    * kicks the readiness job off again in the background -- the response
    * itself never waits on friendbot or the network. */
+  // Issue #360: the origins a shop lets frame its booking widget.
+  app.get("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    return c.json({ origins: await listEmbedOrigins(db, profile.id), providerId: profile.id });
+  });
+  app.post("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      return c.json(await addShopEmbedOrigin(db, profile.id, body?.origin), 201);
+    } catch (error) {
+      if (error instanceof InvalidEmbedOriginError) return c.json({ code: "INVALID_ORIGIN", message: error.message }, 400);
+      if (error instanceof TooManyEmbedOriginsError) return c.json({ code: "TOO_MANY_ORIGINS", message: error.message }, 409);
+      throw error;
+    }
+  });
+  app.delete("/me/provider/embed-origins", requirePactlyAuth, async (c) => {
+    const profile = await getProviderProfileByWallet(db, c.get("walletAddress"));
+    if (!profile) return c.json({ code: "NOT_A_PROVIDER", message: "This wallet does not own a provider profile." }, 404);
+    return c.json(await removeShopEmbedOrigin(db, profile.id, c.req.query("origin")));
+  });
+
   app.get("/me/account", requirePactlyAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
     const user = await getUserByWalletAddress(db, walletAddress);
