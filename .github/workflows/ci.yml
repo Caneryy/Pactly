@@ -1,0 +1,199 @@
+name: CI
+
+# `pull_request`, never `pull_request_target`: a pull request from a fork runs
+# with a read-only token and no secrets. Nothing here needs either.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # `-o pipefail`, so `| tee` never hides a failing test run.
+    shell: bash
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: Skip the matrix for a docs-only change
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE"...HEAD | grep -qvE '(\.md$|^_bmad-output/|^\.claude/|^LICENSE$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  backend:
+    name: Backend
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: npm
+          cache-dependency-path: package-lock.json
+      # `npm ci` never edits the lockfile and fails when it disagrees with a
+      # package.json; better-sqlite3 is fetched or compiled by this step.
+      - run: npm ci
+      - name: Lockfile is up to date
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          git diff --exit-code -- package-lock.json
+      - name: Native SQLite module loads
+        working-directory: backend
+        run: node -e "new (require('better-sqlite3'))(':memory:').exec('select 1')"
+      - run: npm run -w backend typecheck
+      # No env file is provided: `test/testConfigEnv.ts` writes its own fixture
+      # with placeholder values, so a real credential can never be read here.
+      - run: npm run -w backend test 2>&1 | tee backend-test.log
+      - run: npm run -w backend build
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: backend-test-output
+          path: backend-test.log
+          if-no-files-found: ignore
+
+  frontend:
+    name: Frontend
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run -w frontend typecheck
+      - run: npm run -w frontend test 2>&1 | tee frontend-test.log
+      - run: npm run -w frontend build
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: frontend-test-output
+          path: frontend-test.log
+          if-no-files-found: ignore
+
+  scripts:
+    name: Scripts
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run -w scripts typecheck
+      - run: npm run -w scripts test 2>&1 | tee scripts-test.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: scripts-test-output
+          path: scripts-test.log
+          if-no-files-found: ignore
+
+  contracts:
+    name: Contracts
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain named in rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/escrow/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'contracts/escrow/Cargo.lock') }}
+      # `--locked` fails instead of rewriting an out-of-date Cargo.lock.
+      - run: npm run contracts:test -- --locked 2>&1 | tee contracts-test.log
+      - name: Contract snapshots are up to date
+        run: |
+          changed="$(git status --porcelain -- contracts/escrow/test_snapshots)"
+          if [ -n "$changed" ]; then
+            echo "::error::Contract test snapshots changed. Run 'npm run contracts:test' and commit the result."
+            echo "$changed"
+            git diff -- contracts/escrow/test_snapshots
+            exit 1
+          fi
+      # The snapshots the test run wrote, so a stale set can be replaced
+      # with the CI-generated files.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: contracts-test-snapshots
+          path: contracts/escrow/test_snapshots
+          if-no-files-found: ignore
+      - run: npm run contracts:build -- --locked
+      - name: Record wasm size and hash
+        run: |
+          wasm=contracts/escrow/target/wasm32v1-none/release/pactly_escrow.wasm
+          {
+            echo "file:   $(basename "$wasm")"
+            echo "bytes:  $(wc -c < "$wasm" | tr -d ' ')"
+            echo "sha256: $(sha256sum "$wasm" | cut -d' ' -f1)"
+          } | tee wasm-info.txt
+          { echo '### Escrow wasm'; echo '```'; cat wasm-info.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: contracts-output
+          path: |
+            contracts-test.log
+            wasm-info.txt
+            contracts/escrow/target/wasm32v1-none/release/pactly_escrow.wasm
+          if-no-files-found: ignore
+
+  # One stable check to require in branch protection: green when every job
+  # passed, and also when a docs-only change skipped them.
+  ci:
+    name: CI
+    if: always()
+    needs: [changes, backend, frontend, scripts, contracts]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ "$RESULTS" != *failure* && "$RESULTS" != *cancelled* ]]
