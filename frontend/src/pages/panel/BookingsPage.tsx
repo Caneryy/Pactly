@@ -97,7 +97,7 @@ export function BookingsPage() {
           title="Bookings"
           lede="Sign in to see your incoming bookings."
         />
-        <SignInPanel onSignedIn={setSession} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={setSession} />
       </div>
     );
   }
@@ -286,6 +286,7 @@ export function BookingsPage() {
                         balanceState={booking.balanceState}
                         slotStartsAt={booking.slotStartsAt}
                         disputeDeadline={booking.disputeDeadline}
+                        arrivedAt={booking.arrivedAt}
                         cancelDeadline={booking.cancelDeadline}
                         serverTime={booking.serverTime}
                         session={session}

@@ -78,11 +78,16 @@ const ESCROW_TYPE = "single-release" as const;
 const ASSET_DECIMALS = 7;
 const SMALLEST_UNIT_SCALE = 10 ** ASSET_DECIMALS;
 
+/** The SDK waits forever unless told otherwise. Long enough for a submit,
+ * which answers only once the ledger has closed. */
+export const TRUSTLESS_WORK_TIMEOUT_MS = 60_000;
+
 export interface EscrowCallDeps {
   apiUrl: string;
   apiKey: string;
   platformId: string;
   platformAddress: string;
+  timeoutMs: number;
   deployEscrow: (
     payload: DeploySingleReleaseEscrowPayload,
     attribution?: AttributionHeaders,
@@ -107,6 +112,7 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
+  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
 
   // Constructed lazily, and only once: a caller who overrides every stage
   // it exercises (every unit test) never causes this to be built, let
@@ -125,7 +131,7 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
           "(see .env.example) -- refused up front rather than sent as a blank credential.",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey });
+    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
     return client;
   };
 
@@ -134,6 +140,7 @@ function defaultDeps(overrides: Partial<EscrowCallDeps>): EscrowCallDeps {
     apiKey,
     platformId,
     platformAddress,
+    timeoutMs,
     deployEscrow:
       overrides.deployEscrow ??
       ((payload, attribution) => getClient().rest.deployEscrow(payload, ESCROW_TYPE, attribution)),

@@ -14,7 +14,8 @@
  * `migrations.ts` is this schema's hand-written DDL (no drizzle-kit in this
  * workspace); a column added here must be added there too.
  */
-import { sqliteTable, text, integer, primaryKey, unique } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
@@ -127,12 +128,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * shop as not taking bookings and `holdSlot` refuses a new hold; existing
    * bookings, locks, releases and disputes are untouched. */
   bookingsPaused: integer("bookings_paused", { mode: "boolean" }).notNull().default(false),
-  /** An admin suspension (not the shop's own pause). Non-null while the
-   * shop is suspended: it is hidden from discovery and search and cannot
-   * take new bookings. Clearing both puts the shop back into discovery
-   * with no re-approval. Existing bookings are never touched. */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   /** Issue #128: notice text shown on public profile and booking page
    * until `noticeEndDate`. Non-null means the notice is active. */
   noticeText: text("notice_text").notNull().default(''),
@@ -150,15 +145,15 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * A client cancelling, a refund, or a dispute with any other reason never
    * touches it. */
   providerCancellationCount: integer("provider_cancellation_count").notNull().default(0),
-  /**
-   * Admin suspension of a shop: `suspendedAt` hides it from discovery and
-   * booking until cleared; `suspensionReason` is the latest reason an admin
-   * gave. Once cleared, the shop returns without a second approval.
-   */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   createdAt: integer("created_at").notNull(),
-});
+}, (table) => [
+  // Issue #261: discover reads approved, unsuspended shops only -- a
+  // partial index, since `is_approved` alone has two values and a plain
+  // index on it would barely narrow anything.
+  index("idx_provider_profiles_discoverable")
+    .on(table.categoryId)
+    .where(sql`is_approved = 1 AND suspended_at IS NULL`),
+]);
 
 /**
  * Story 3.1: a concrete, bookable slot (architecture ERD:
@@ -553,7 +548,17 @@ export const bookings = sqliteTable("bookings", {
   note: text("note"),
 
   createdAt: integer("created_at").notNull(),
-});
+}, (table) => [
+  // Issue #261 -- every index here is mirrored in `migrations.ts`'s
+  // `INDEXES`, and `test/db-query-plans.test.ts` proves each is used.
+  index("idx_bookings_slot_id").on(table.slotId),
+  index("idx_bookings_client_wallet").on(table.clientWalletAddress, table.escrowState, table.holdExpiresAt),
+  index("idx_bookings_provider_state").on(table.providerProfileId, table.escrowState),
+  // Open escrows only: the reconcile poll and the double-sale detector.
+  index("idx_bookings_open_escrow")
+    .on(table.escrowState, table.holdExpiresAt)
+    .where(sql`escrow_contract_id IS NOT NULL AND (escrow_state IS NULL OR escrow_state NOT IN ('released', 'refunded'))`),
+]);
 
 /** At most one review per booking, and only for a booking whose deposit was
  * released -- enforced by the service that writes this table (Story 4.4),
@@ -624,7 +629,9 @@ export const usedChallengeNonces = sqliteTable("used_challenge_nonces", {
   nonce: text("nonce").primaryKey(),
   expiresAt: integer("expires_at").notNull(),
   usedAt: integer("used_at").notNull(),
-});
+}, (table) => [
+  index("idx_used_challenge_nonces_expires_at").on(table.expiresAt),
+]);
 
 /**
  * The anchor's JWT cache (Story 2.1): one row per wallet, keyed by wallet
@@ -821,6 +828,7 @@ export const passkeyCredentials = sqliteTable("passkey_credentials", {
   failedAttempts: integer("failed_attempts").notNull().default(0),
   /** Epoch ms when the failure counter was last reset. Used to compute wait time. */
   failuresResetAt: integer("failures_reset_at"),
+  walletContract: text("wallet_contract"),
 });
 
 /**
@@ -846,7 +854,7 @@ export const providerBreaks = sqliteTable(
   (table) => [unique().on(table.providerProfileId, table.weekday, table.startMinute)],
 );
 
-export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert"] as const;
+export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert", "wallet_login"] as const;
 export type WebauthnChallengeKind = (typeof WEBAUTHN_CHALLENGE_KINDS)[number];
 
 /** A pending passkey ceremony's challenge: issued by the `/options` step,
@@ -862,7 +870,11 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   userId: text("user_id"),
   displayName: text("display_name"),
   expiresAt: integer("expires_at").notNull(),
-});
+  walletContract: text("wallet_contract"),
+  credentialId: text("credential_id"),
+}, (table) => [
+  index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
+]);
 
 export const ADMIN_DECISION_ACTIONS = ["approve-application", "reject-application", "resolve-dispute"] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
@@ -879,7 +891,9 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
   reason: text("reason"),
   /** UTC epoch milliseconds. */
   decidedAt: integer("decided_at").notNull(),
-});
+}, (table) => [
+  index("idx_admin_decision_audit_decided_at").on(sql`decided_at DESC`, sql`id DESC`),
+]);
 
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   bookingId: text("booking_id").primaryKey(),
@@ -969,7 +983,11 @@ export const waitlistEntries = sqliteTable(
     /** UTC epoch seconds. */
     createdAt: integer("created_at").notNull(),
   },
-  (table) => [unique().on(table.providerProfileId, table.clientWalletAddress, table.date)],
+  (table) => [
+    unique().on(table.providerProfileId, table.clientWalletAddress, table.date),
+    index("idx_waitlist_entries_provider_date").on(table.providerProfileId, table.date),
+    index("idx_waitlist_entries_client").on(table.clientWalletAddress),
+  ],
 );
 
 export type WaitlistEntryRow = typeof waitlistEntries.$inferSelect;
@@ -1025,4 +1043,38 @@ export const escrowEvents = sqliteTable("escrow_events", {
   type: text("type", { enum: ["lock", "release", "dispute", "resolve"] }).notNull(),
   /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
   createdAt: integer("created_at").notNull(),
+}, (table) => [
+  index("idx_escrow_events_booking_wallet").on(table.bookingId, table.walletAddress),
+]);
+
+/**
+ * Issue #264: one row per background job (`src/jobs/registry.ts`). The
+ * lease columns make sure only one instance runs a job at a time; the
+ * shared `nextRunAt` makes a job run once per interval across every
+ * instance, not once per instance; the rest is the job's history, shown
+ * by `GET /admin/jobs`. All times are epoch milliseconds.
+ */
+export const jobs = sqliteTable("jobs", {
+  name: text("name").primaryKey(),
+  /** The instance running the job right now, or null when free. */
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: integer("lease_expires_at"),
+  /** The earliest time any instance may start the job again. */
+  nextRunAt: integer("next_run_at"),
+  lastStartedAt: integer("last_started_at"),
+  lastFinishedAt: integer("last_finished_at"),
+  lastSucceededAt: integer("last_succeeded_at"),
+  lastDurationMs: integer("last_duration_ms"),
+  lastError: text("last_error"),
+  lastErrorAt: integer("last_error_at"),
+  /** Failures since the last success; drives the backoff. */
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  runCount: integer("run_count").notNull().default(0),
+});
+
+export const walletLoginFailures = sqliteTable("wallet_login_failures", {
+  bucket: text("bucket").primaryKey(),
+  count: integer("count").notNull(),
+  blockedUntil: integer("blocked_until").notNull(),
+  expiresAt: integer("expires_at").notNull(),
 });

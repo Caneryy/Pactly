@@ -1,8 +1,8 @@
 //! Foreseeable failures of the escrow contract.
 //!
 //! Discriminants are explicit and stable: clients off chain map these numbers to
-//! messages, so Stories 1.3 to 1.5 append new variants with new numbers and
-//! never renumber an existing one.
+//! messages, so new variants use unused numbers and never renumber an existing
+//! one.
 
 use soroban_sdk::contracterror;
 
@@ -33,4 +33,12 @@ pub enum Error {
     /// A timing refusal, not an illegal state: the same call becomes legal once
     /// the booking's `cancel_deadline` has passed.
     TooEarly = 9,
+    // Keep new codes clear of the Stellar Asset Contract's BalanceError (10):
+    // the generated client otherwise decodes an underfunded transfer as ours.
+    /// No administrator proposal exists to accept or cancel.
+    NoPendingAdmin = 100,
+    /// A proposal cannot name the current admin or this contract.
+    InvalidAdmin = 101,
+    /// New bookings are disabled until the administrator resumes them.
+    Paused = 102,
 }

@@ -10,6 +10,8 @@
 //! Story 1.5 extends the same `#[contractimpl]` block with the three ways a
 //! booking ends without that confirmation — `cancel_by_professional`,
 //! `cancel_by_client` and `claim_no_show` — each signed by the party it serves.
+//! An administrator can propose and cancel a successor; only the proposed
+//! address can accept. The administrator can also pause new deposits.
 
 pub mod error;
 pub mod events;
@@ -70,6 +72,73 @@ impl EscrowContract {
         storage::get_admin(&env)
     }
 
+    /// Propose a replacement administrator. A later proposal replaces this one.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+
+        if new_admin == admin || new_admin == env.current_contract_address() {
+            return Err(Error::InvalidAdmin);
+        }
+
+        storage::set_pending_admin(&env, &new_admin);
+        events::AdminProposed { admin, new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept the role using the pending administrator's own authorization.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let new_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+        new_admin.require_auth();
+
+        let old_admin = storage::get_admin(&env)?;
+        storage::set_admin(&env, &new_admin);
+        storage::clear_pending_admin(&env);
+        events::AdminAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw the current administrator's pending proposal.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        let proposed_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+
+        storage::clear_pending_admin(&env);
+        events::AdminCancelled {
+            admin,
+            proposed_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending proposal, if there is one.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        storage::get_pending_admin(&env)
+    }
+
+    /// Toggle the deposit pause. Repeating the current value requires auth but
+    /// does not write storage or publish a change event.
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        if storage::is_paused(&env) != paused {
+            storage::set_paused(&env, paused);
+            events::PauseChanged { admin, paused }.publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Read whether new deposits are disabled.
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
     /// Lock a booking's deposit in the contract's custody.
     ///
     /// Requires `client`'s authorization, and `payer`'s as well when the two
@@ -94,6 +163,7 @@ impl EscrowContract {
     /// when the professional is the client or this contract, or when the
     /// payer is the professional or this contract, and
     /// [`Error::BookingExists`] for an id already in use.
+    /// [`Error::Paused`] while new deposits are disabled.
     pub fn create_booking(
         env: Env,
         booking_id: BookingId,
@@ -113,6 +183,10 @@ impl EscrowContract {
         // next, so no deposit can be locked in a contract that has no admin.
         if !storage::has_admin(&env) {
             return Err(Error::NotInitialized);
+        }
+
+        if storage::is_paused(&env) {
+            return Err(Error::Paused);
         }
 
         if amount <= 0 {
@@ -404,3 +478,6 @@ fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod proptests;

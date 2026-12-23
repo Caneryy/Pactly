@@ -22,6 +22,11 @@ import {
  * (AC4's "for bookings whose escrow_state is not terminal"). */
 export const TERMINAL_ESCROW_STATES: readonly EscrowState[] = ["released", "refunded"];
 
+/** {@link TERMINAL_ESCROW_STATES} as an inline SQL list -- `('released',
+ * 'refunded')` -- for a predicate that must match a partial index's `WHERE`
+ * clause literally (a bound parameter never does). */
+const TERMINAL_ESCROW_STATES_SQL = sql.raw(`(${TERMINAL_ESCROW_STATES.map((state) => `'${state}'`).join(", ")})`);
+
 export interface NewBooking {
   id: string;
   providerProfileId: string;
@@ -960,7 +965,14 @@ export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooki
         // three-valued logic means a plain `NOT IN` silently excludes NULL
         // rows, which would make the very first "funded" transition
         // unreachable for every booking.
-        or(isNull(bookings.escrowState), notInArray(bookings.escrowState, [...TERMINAL_ESCROW_STATES])),
+        //
+        // Issue #261: written with literal states rather than
+        // `notInArray`'s bound parameters, so SQLite can prove it implies
+        // the `idx_bookings_open_escrow` partial index's own `WHERE` clause
+        // and read only open escrows instead of scanning every booking
+        // ever made (this runs every 15 seconds). Same rows either way;
+        // `TERMINAL_ESCROW_STATES_SQL` is built from the constant above.
+        sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
     );
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));

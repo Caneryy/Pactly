@@ -3,9 +3,8 @@
  * never instead of, `chain-client.test.ts`'s coverage of the same
  * translation exercised through the client as a unit). Fixtures mirror the
  * real shape a Soroban host error message takes -- as returned by
- * `simulateTransaction`'s `error` field -- for a few of the nine conditions
- * `contracts/escrow/src/error.rs` declares (discriminants 1-9, unchanged
- * since that file promises never to renumber them).
+ * `simulateTransaction`'s `error` field -- for a few conditions declared in
+ * `contracts/escrow/src/error.rs` (existing discriminants 1-9 stay unchanged).
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -62,6 +61,13 @@ test("translateHostErrorMessage maps error.rs discriminant 8 (InvalidParties)", 
   const error = translateHostErrorMessage(hostErrorMessage(8));
   assert.ok(error instanceof ChainContractError);
   assert.equal(error.condition, "InvalidParties");
+});
+
+test("translateHostErrorMessage maps error.rs discriminant 102 (Paused)", () => {
+  const error = translateHostErrorMessage(hostErrorMessage(102));
+  assert.ok(error instanceof ChainContractError);
+  assert.equal(error.condition, "Paused");
+  assert.match(error.message, /paused/);
 });
 
 test("translateHostErrorMessage returns a ChainRequestError for an unrecognized contract error code", () => {
