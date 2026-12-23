@@ -46,7 +46,7 @@ export interface BookingCardProps {
   arrivedAt?: number | null;
   /** `"shop-closed-date"` when the shop closed this date and released this
    * unpaid hold -- shown as "no deposit was taken". */
-  holdReleasedReason?: "shop-closed-date" | null;
+  holdReleasedReason?: "shop-closed-date" | "transfer-failed" | "transfer-expired" | "transfer-refunded" | null;
   /** The explorer link (AC4) appears only when this exists. */
   contractId: string | null;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
@@ -181,6 +181,21 @@ export function BookingCard({
       {holdReleasedReason === "shop-closed-date" && (
         <p className="booking-card__notice" role="status">
           The shop closed this date. No deposit was taken.
+        </p>
+      )}
+      {holdReleasedReason === "transfer-failed" && (
+        <p className="booking-card__notice" role="status">
+          The bank transfer did not go through. The slot was released.
+        </p>
+      )}
+      {holdReleasedReason === "transfer-expired" && (
+        <p className="booking-card__notice" role="status">
+          The bank transfer expired. The slot was released.
+        </p>
+      )}
+      {holdReleasedReason === "transfer-refunded" && (
+        <p className="booking-card__notice" role="status">
+          The bank transfer was refunded. The slot was released.
         </p>
       )}
 

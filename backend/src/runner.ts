@@ -15,14 +15,18 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "./anchor/http.js";
+import type BetterSqlite3 from "better-sqlite3";
+
 import { config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { releaseJobLease } from "./db/jobs.js";
 import { realListEscrows } from "./escrow/trustless-work/reconciler.js";
 import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
+import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
-export { HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
+export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS, TTL_KEEPER_INTERVAL_MS } from "./jobs/registry.js";
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -35,6 +39,28 @@ function defaultLog(message: string): void {
  * `reconciler.ts` already enforce at the call level. */
 function defaultTrustlessWorkConfigComplete(): boolean {
   return Boolean(config.trustlessWorkApiUrl && config.trustlessWorkApiKey && config.trustlessWorkPlatformAddress);
+}
+
+/** Issue #219: the keeper only runs against the native contract, with an
+ * operations account to pay the fees. */
+function defaultTtlKeeperEnabled(): boolean {
+  return config.escrowProvider === "native" && Boolean(config.escrowOpsSecret && config.escrowContractId);
+}
+
+async function runLiveTtlKeeper(db: Db, log: (message: string) => void): Promise<void> {
+  const { runTtlKeeperOnce } = await import("./chain/ttl-keeper.js");
+  const live = await import("./chain/ttl-keeper-live.js");
+  await runTtlKeeperOnce({
+    db,
+    readEntries: live.liveReadEntries(config.escrowContractId),
+    restoreEntry: live.liveRestoreEntry(config.escrowContractId),
+    extendBooking: live.liveExtendBooking(config.escrowContractId),
+    extendInstance: live.liveExtendInstance(config.escrowContractId),
+    marginLedgers: config.ttlMarginLedgers,
+    batchSize: config.ttlBatchSize,
+    ceiling: config.ttlTickCeiling,
+    log,
+  });
 }
 
 export interface StartRunnerOptions {
@@ -52,6 +78,17 @@ export interface StartRunnerOptions {
   /** Overrides the platform address `runReconcilerOnce` cross-checks every
    * row against -- defaults to `config.trustlessWorkPlatformAddress`. */
   reconcilerPlatformAddress?: string;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  ttlKeeperIntervalMs?: number;
+  /** Overrides the skip check. Defaults to native provider + ops secret + contract id. */
+  ttlKeeperEnabled?: () => boolean;
+  /** Replaces the keeper pass itself (tests only). */
+  runTtlKeeper?: () => Promise<void>;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -64,6 +101,82 @@ export interface StartRunnerOptions {
   skewToleranceMs?: number;
   now?: () => number;
   random?: () => number;
+  /** Issue #263: database upkeep (backups, integrity checks). Only the
+   * long-lived process passes this; the serverless path never does. */
+  maintenance?: RunnerMaintenanceOptions;
+}
+
+/** Issue #263: the database upkeep jobs. */
+export interface RunnerMaintenanceOptions {
+  /** The raw handle of the database `db` wraps -- backups read through it. */
+  sqlite: BetterSqlite3.Database;
+  /** Where rotating backups go; empty or absent turns the backup job off. */
+  backupDir?: string;
+  backupIntervalMs?: number;
+  backupKeep?: number;
+  integrityIntervalMs?: number;
+  /** Called when a scheduled integrity check fails. Defaults to logging a
+   * clear message and exiting the process: serving from a damaged file
+   * would only spread the damage into new writes and backups. */
+  onIntegrityFailure?: (error: IntegrityCheckError) => void;
+}
+
+const BACKUP_INTERVAL_MS = 60 * 60_000;
+const BACKUP_KEEP = 24;
+const INTEGRITY_INTERVAL_MS = 6 * 60 * 60_000;
+
+function defaultIntegrityFailure(log: (message: string) => void): (error: IntegrityCheckError) => void {
+  return (error) => {
+    log(
+      `[runner] ${error.message}. Stopping the server: restore the newest good backup with ` +
+        "`npm run -w backend db:restore -- <backup file>` before starting it again.",
+    );
+    process.exit(1);
+  };
+}
+
+function maintenanceJob(name: string, intervalMs: number, run: JobDefinition["run"]): JobDefinition {
+  return {
+    name,
+    intervalMs,
+    timeoutMs: 10 * 60_000,
+    jitterMs: Math.round(intervalMs / 10),
+    maxBackoffMs: Math.max(intervalMs, 10 * 60_000),
+    run,
+  };
+}
+
+/** Backups and integrity checks run under the same leases as every other
+ * job, so instances sharing one database file write one backup per
+ * interval between them. */
+function maintenanceJobs(maintenance: RunnerMaintenanceOptions | undefined, log: (message: string) => void): JobDefinition[] {
+  if (!maintenance) return [];
+  const jobs: JobDefinition[] = [];
+  const directory = maintenance.backupDir;
+  if (directory) {
+    jobs.push(
+      maintenanceJob("backup", maintenance.backupIntervalMs ?? BACKUP_INTERVAL_MS, async (context) => {
+        context.assertLease();
+        const { path, pruned } = await writeRotatingBackup(maintenance.sqlite, directory, maintenance.backupKeep ?? BACKUP_KEEP);
+        log(`[runner] backup written to ${path}${pruned.length > 0 ? `; pruned ${pruned.length} old backup(s)` : ""}`);
+      }),
+    );
+  }
+  const onFailure = maintenance.onIntegrityFailure ?? defaultIntegrityFailure(log);
+  jobs.push(
+    maintenanceJob("integrity-check", maintenance.integrityIntervalMs ?? INTEGRITY_INTERVAL_MS, () => {
+      try {
+        checkIntegrity(maintenance.sqlite);
+      } catch (error) {
+        if (error instanceof IntegrityCheckError) {
+          onFailure(error);
+          return;
+        }
+        throw error;
+      }
+    }),
+  );
+  return jobs;
 }
 
 export interface RunnerHandle {
@@ -73,6 +186,10 @@ export interface RunnerHandle {
 }
 
 function resolveJobs(db: Db, options: StartRunnerOptions, log: (message: string) => void): JobDefinition[] {
+  return [...resolveRegistryJobs(db, options, log), ...maintenanceJobs(options.maintenance, log)];
+}
+
+function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message: string) => void): JobDefinition[] {
   return (
     options.jobs ??
     buildJobRegistry({
@@ -83,6 +200,14 @@ function resolveJobs(db: Db, options: StartRunnerOptions, log: (message: string)
       ...(options.reconcilerPlatformAddress !== undefined ? { reconcilerPlatformAddress: options.reconcilerPlatformAddress } : {}),
       ...(options.reconcilerIntervalMs !== undefined ? { reconcilerIntervalMs: options.reconcilerIntervalMs } : {}),
       ...(options.holdExpiryIntervalMs !== undefined ? { holdExpiryIntervalMs: options.holdExpiryIntervalMs } : {}),
+      ...(options.anchorPollIntervalMs !== undefined ? { anchorPollIntervalMs: options.anchorPollIntervalMs } : {}),
+      ...(options.anchorFetch !== undefined ? { anchorFetch: options.anchorFetch } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.ttlKeeperIntervalMs !== undefined ? { ttlKeeperIntervalMs: options.ttlKeeperIntervalMs } : {}),
+      ttlKeeperEnabled: options.ttlKeeperEnabled ?? defaultTtlKeeperEnabled,
+      runTtlKeeper: options.runTtlKeeper ?? (() => runLiveTtlKeeper(db, log)),
+      ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
+      ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
     })
   );
 }

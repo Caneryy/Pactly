@@ -25,24 +25,28 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      escrow: ${{ steps.diff.outputs.escrow }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
-        name: Skip the matrix for a docs-only change
+        name: Find out which jobs this change needs
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --name-only "$BASE"...HEAD | grep -qvE '(\.md$|^_bmad-output/|^\.claude/|^LICENSE$)'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only "$BASE"...HEAD)"
           else
-            echo "code=false" >> "$GITHUB_OUTPUT"
+            files="unknown contracts/"
           fi
+          matches() { grep -qE "$@" <<< "$files" && echo true || echo false; }
+          {
+            # Everything but a docs-only change.
+            echo "code=$(matches -v '(\.md$|^_bmad-output/|^\.claude/|^LICENSE$)')"
+            # What the end-to-end suite runs through.
+            echo "escrow=$(matches '(^|/)contracts/|^backend/(e2e|src/chain|src/escrow)/|^rust-toolchain\.toml$|^\.github/workflows/ci\.yml$|^unknown ')"
+          } | tee -a "$GITHUB_OUTPUT"
 
   backend:
     name: Backend
@@ -184,12 +188,43 @@ jobs:
             contracts/escrow/target/wasm32v1-none/release/pactly_escrow.wasm
           if-no-files-found: ignore
 
+  e2e:
+    name: End to end (local network)
+    needs: changes
+    if: needs.changes.outputs.escrow == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: rustup toolchain install
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/escrow/target
+          key: cargo-e2e-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'contracts/escrow/Cargo.lock') }}
+      # `--require`: a runner without Docker is a failure here, not a skip.
+      - run: npm run e2e -- --require 2>&1 | tee e2e.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-output
+          path: e2e.log
+          if-no-files-found: ignore
+
   # One stable check to require in branch protection: green when every job
-  # passed, and also when a docs-only change skipped them.
+  # passed, and also when a change did not need some of them.
   ci:
     name: CI
     if: always()
-    needs: [changes, backend, frontend, scripts, contracts]
+    needs: [changes, backend, frontend, scripts, contracts, e2e]
     runs-on: ubuntu-latest
     steps:
       - env:

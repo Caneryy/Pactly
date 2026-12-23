@@ -52,6 +52,16 @@ export class EscrowRequestError extends Error {
   }
 }
 
+/** The circuit breaker is open (or a half-open probe is already in
+ * flight). Callers fail immediately with `retryAfterSeconds` for
+ * `Retry-After`, without waiting on Trustless Work. */
+export class EscrowCircuitOpenError extends EscrowRequestError {
+  constructor(public readonly retryAfterSeconds: number) {
+    super("Trustless Work is unavailable right now.");
+    this.name = "EscrowCircuitOpenError";
+  }
+}
+
 /**
  * Translates whatever a Trustless Work SDK call throws into one of this
  * module's typed errors. Uses the real package's own `toTrustlessWorkError`

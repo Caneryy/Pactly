@@ -11,7 +11,7 @@
  */
 import { eq, inArray } from "drizzle-orm";
 
-import type { Db } from "./client.js";
+import type { Db, DbOrTx } from "./client.js";
 import { escrowDisputeOpenings, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "./schema.js";
 
 export interface NewEscrowDisputeOpening {
@@ -40,9 +40,8 @@ export interface NewEscrowDisputeOpening {
  * story, so this stays an upsert rather than an insert-only write. The
  * booking-level precondition is `submitSignedTransaction`'s own job, checked
  * before this is ever called. Does not overwrite `withdrawnAt` if already set. */
-export async function recordEscrowDisputeOpening(db: Db, values: NewEscrowDisputeOpening): Promise<void> {
-  await db
-    .insert(escrowDisputeOpenings)
+export function recordEscrowDisputeOpeningSync(db: DbOrTx, values: NewEscrowDisputeOpening): void {
+  db.insert(escrowDisputeOpenings)
     .values({ ...values, suggestedOutcome: values.suggestedOutcome ?? null, withdrawnAt: null })
     .onConflictDoUpdate({
       target: escrowDisputeOpenings.bookingId,
@@ -58,7 +57,12 @@ export async function recordEscrowDisputeOpening(db: Db, values: NewEscrowDisput
         openedAt: values.openedAt,
         withdrawnAt: null,
       },
-    });
+    })
+    .run();
+}
+
+export async function recordEscrowDisputeOpening(db: Db, values: NewEscrowDisputeOpening): Promise<void> {
+  recordEscrowDisputeOpeningSync(db, values);
 }
 
 export type EscrowDisputeOpeningRow = typeof escrowDisputeOpenings.$inferSelect;

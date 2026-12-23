@@ -5,6 +5,7 @@
  * refresh it, and assert the *second* price is the one submitted.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, WebAuth } from "@stellar/stellar-sdk";
@@ -197,7 +198,7 @@ function fakeJwt(sub: string): string {
 }
 
 async function headers(wallet: string): Promise<Record<string, string>> {
-  return { authorization: `Bearer ${await issuePactlyJwt(wallet)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(wallet)}`, "content-type": "application/json" };
 }
 
 async function seedHold(result: ReturnType<typeof openTestDatabase>, client: string) {

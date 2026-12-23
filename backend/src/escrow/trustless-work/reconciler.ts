@@ -72,6 +72,7 @@ import {
   type EscrowDisputeResolutionRow,
 } from "../../db/escrowDisputeResolutions.js";
 import type { BookingRow } from "../../db/bookings.js";
+import { appendAuditEntrySync, auditedTransaction } from "../../db/auditLog.js";
 import type { Db, DbOrTx } from "../../db/client.js";
 import type { DisputeOutcome, EscrowState } from "../../db/schema.js";
 
@@ -432,7 +433,7 @@ export async function processEscrowRow(
     // awaited write actually ran (mirrors `chain/event-worker.ts`'s
     // `processEvent`). Left outside the `try` above on purpose -- see this
     // function's own note by that block.
-    const result = db.transaction((tx) => {
+    const result = auditedTransaction(db, (tx) => {
       const inserted = insertEscrowProcessedEventIfNewSync(tx, {
         bookingId: booking.id,
         contractId: row.contractId,
@@ -457,6 +458,20 @@ export async function processEscrowRow(
       // state write that declines (booking already terminal) never counts.
       if (wrote && toApply.escrowState === "released") {
         recordVerifiedSessionCountedSync(tx, booking.id, booking.providerProfileId, Math.floor(Date.now() / 1000));
+      }
+      if (inserted) {
+        appendAuditEntrySync(tx, {
+          actorWallet: null,
+          role: "system",
+          action: `chain.${toApply.action}`,
+          target: { type: "booking", id: booking.id },
+          detail: {
+            contractId: row.contractId,
+            ledgerSeq: row.lastLedgerSeq,
+            amount: toApply.amount.toString(),
+            escrowState: toApply.escrowState,
+          },
+        });
       }
       return { inserted, wrote };
     });
@@ -536,12 +551,21 @@ export async function fetchOwnedEscrows(
   contractIds: string[],
 ): Promise<EscrowSummary[]> {
   const rows: EscrowSummary[] = [];
+  let pagesFollowed = 0;
   for (let start = 0; start < contractIds.length; start += LIST_ESCROWS_CHUNK_SIZE) {
     const chunk = contractIds.slice(start, start + LIST_ESCROWS_CHUNK_SIZE);
     let cursor: string | undefined;
     for (;;) {
-      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }));
+      const page = await callTrustlessWork(() => listEscrows({ contractIds: chunk, cursor, limit: 100 }), {
+        idempotentRead: true,
+      });
       rows.push(...page.data);
+      pagesFollowed += 1;
+      if (pagesFollowed >= config.trustlessWorkListMaxPages && page.hasMore) {
+        throw new EscrowRequestError(
+          `Trustless Work's listEscrows kept returning hasMore after ${config.trustlessWorkListMaxPages} pages`,
+        );
+      }
       if (!page.hasMore || !page.nextCursor) break;
       if (page.nextCursor === cursor) {
         // A page claiming more data exists, at the exact same cursor it

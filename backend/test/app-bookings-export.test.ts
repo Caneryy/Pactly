@@ -5,6 +5,7 @@
  * the shop name is escaped/kept out of the filename.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -89,7 +90,7 @@ test("GET /me/provider/bookings/export is CSV, and an inverted range is a 400", 
     const providerProfileId = await seedProviderProfile(result, { walletAddress, isApproved: true });
     await seedBookingAtSlot(result, providerProfileId, 1200, "d".repeat(32), "GEXPORTCLIENT4");
     const app = createApp(result.db);
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const headers = { authorization: `Bearer ${token}` };
 
     const ok = await app.request("/me/provider/bookings/export?from=1000&to=2000", { headers });

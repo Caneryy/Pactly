@@ -26,6 +26,8 @@ export interface RateLimitSettings {
   /** Every `/bookings/...` route and `GET /me/bookings`. Its own bucket,
    * so browsing never eats into booking actions or the reverse. */
   booking: RateLimitRule;
+  sponsorDeployment?: RateLimitRule;
+  sponsorWallet?: RateLimitRule;
   /** Read the client IP from `X-Forwarded-For` / `X-Real-IP`. Only safe
    * behind a proxy that overwrites those headers (Vercel does); otherwise
    * any client could pick a fresh IP per request. */
@@ -94,6 +96,17 @@ export function clientIp(c: Context, trustProxy: boolean): string {
   return "unknown";
 }
 
+export const SPONSOR_PATH = "/auth/passkey-kit/submit";
+
+export function sponsorshipLimit(c: Context, settings: RateLimitSettings, wallet?: string) {
+  const rule = wallet ? settings.sponsorWallet : settings.sponsorDeployment;
+  if (!rule) return undefined;
+  const key = wallet ? `sponsor-wallet:${wallet}` : `sponsor-deploy:${clientIp(c, settings.trustProxy)}`;
+  const now = (settings.now ?? Date.now)();
+  const window = (settings.store ?? defaultRateLimitStore).hit(key, rule.windowSeconds * 1000, now);
+  return window.count > rule.max ? Math.max(1, Math.ceil((window.resetAtMs - now) / 1000)) : undefined;
+}
+
 function rateLimit(
   bucket: string,
   rule: RateLimitRule,
@@ -117,6 +130,12 @@ function rateLimit(
     }
     await next();
   };
+}
+
+/** The discovery limit on its own, for public read routes registered ahead
+ * of {@link applyRateLimits} (issue #361's preview pages). */
+export function discoveryRateLimit(settings: RateLimitSettings): MiddlewareHandler {
+  return rateLimit("discovery", settings.discovery, settings);
 }
 
 /** Registers both limits on `app`. Must run before the routes are

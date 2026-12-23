@@ -21,6 +21,7 @@
     "dev:fake": "concurrently --kill-others-on-fail --names backend,frontend --prefix-colors blue,magenta \"npm run dev:fake -w backend\" \"npm run dev -w frontend\"",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run contracts:test && npm run test --workspaces --if-present",
+    "e2e": "npm run --silent e2e -w backend --",
     "contracts:build": "cargo build --manifest-path contracts/escrow/Cargo.toml --target wasm32v1-none --release",
     "contracts:test": "cargo test --manifest-path contracts/escrow/Cargo.toml",
     "setup:testnet": "npm run --silent setup:testnet -w scripts",
