@@ -134,9 +134,10 @@ export function CashOutPage() {
           return;
         }
       }
+      const response = started as StartCashOutResponse;
       let signed: string;
       try {
-        signed = await signXdr(started.unsignedXdr, session.walletAddress);
+        signed = await signXdr(response.unsignedXdr, session.walletAddress);
       } catch {
         setNotice({
           text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
@@ -145,7 +146,7 @@ export function CashOutPage() {
         await cashOutsQuery.refetch();
         return;
       }
-      const view = await submitCashOut(started.cashOutId, signed, session);
+      const view = await submitCashOut(response.cashOutId, signed, session);
       setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
       setAmount("");
       await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
@@ -172,9 +173,10 @@ export function CashOutPage() {
         }
       }
       setIdentity(undefined);
+      const response = started as StartCashOutResponse;
       let signed: string;
       try {
-        signed = await signXdr(started.unsignedXdr, session.walletAddress);
+        signed = await signXdr(response.unsignedXdr, session.walletAddress);
       } catch {
         setNotice({
           text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
@@ -183,7 +185,7 @@ export function CashOutPage() {
         await cashOutsQuery.refetch();
         return;
       }
-      const view = await submitCashOut(started.cashOutId, signed, session);
+      const view = await submitCashOut(response.cashOutId, signed, session);
       setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
       setAmount("");
       await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
