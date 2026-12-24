@@ -7,6 +7,7 @@ import {
   fundDepositWithRetry,
   getBooking,
   getLocalDeposit,
+  getLocalDepositIdentity,
   getQuote,
   lockDeposit,
   openLocalDeposit,
@@ -14,6 +15,7 @@ import {
   rescheduleBooking,
   reconcileBooking,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   submitSignedTransaction,
   updateIntakeAnswers,
@@ -24,7 +26,7 @@ import {
   useTryRate,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
+import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse, Sep12Field } from "../../api/types";
 import { DepositPill } from "../../components/DepositPill";
 import { EscrowConfirmation } from "../../components/EscrowConfirmation";
 import { EscrowLane } from "../../components/EscrowLane";
@@ -970,6 +972,13 @@ export function BookingPage() {
       }
       return;
     }
+    // Issue #258: the anchor needs identity information before the deposit
+    // can proceed. Show the generated form; once the fields are approved,
+    // the deposit opens automatically and the panel switches to bank details.
+    if ("needsIdentity" in result && result.needsIdentity) {
+      setLocalDeposit(result as LocalDepositView);
+      return;
+    }
     setLocalDeposit(result);
     if (result.holdExpiresAt) {
       setHold((current) => (current ? { ...current, holdExpiresAt: result.holdExpiresAt ?? current.holdExpiresAt } : current));
@@ -1022,6 +1031,39 @@ export function BookingPage() {
         setHold(undefined);
         setHoldError({ message });
         setPhase("idle");
+        return;
+      }
+      setLocalNotice(message);
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
+  /** Issue #258: submits SEP-12 identity fields for the deposit. Once the
+   * anchor approves them, the deposit opens automatically and the panel
+   * switches to bank details. If the anchor still needs information, the
+   * form is re-rendered with the updated field set. */
+  async function submitLocalDepositIdentityFields(fields: Record<string, string>): Promise<void> {
+    if (!hold || !session) return;
+    setLocalBusy(true);
+    setLocalNotice(undefined);
+    try {
+      const result = await submitLocalDepositIdentity(hold.bookingId, fields, session);
+      // Issue #258: if the anchor still needs information, re-render the
+      // form with the updated field set; otherwise the deposit opened and
+      // the panel shows bank details.
+      if ("needsIdentity" in result && result.needsIdentity) {
+        setLocalDeposit(result as LocalDepositView);
+      } else if ("holdExpiresAt" in result) {
+        setLocalDeposit(result as LocalDepositView);
+        if (result.holdExpiresAt) {
+          setHold((current) => (current ? { ...current, holdExpiresAt: result.holdExpiresAt ?? current.holdExpiresAt } : current));
+        }
+      }
+    } catch (error) {
+      const message = localDepositErrorMessage(error);
+      if (message === "unauthorized") {
+        handleUnauthorized();
         return;
       }
       setLocalNotice(message);
@@ -1361,6 +1403,7 @@ export function BookingPage() {
                     busy={localBusy}
                     onSimulate={() => void handleSimulate()}
                     onRetry={() => void retryFailedDeposit()}
+                    onSubmitIdentity={(fields) => submitLocalDepositIdentityFields(fields)}
                   />
                 )}
                 {localReceived && (

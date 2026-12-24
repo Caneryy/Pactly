@@ -7,6 +7,7 @@
 import { config } from "../config.js";
 import {
   AmountOutOfRangeError,
+  AnchorKycError,
   AnchorQuoteUnavailableError,
   AnchorQuoteUnsupportedError,
   QuoteMismatchError,
@@ -22,7 +23,12 @@ import {
   type BankDetails,
   type Sep6Transaction,
 } from "../anchor/sep6-deposit.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  readCustomer,
+  submitCustomerFields,
+  type CustomerStatus,
+  type Sep12Field,
+} from "../anchor/sep12.js";
 import {
   DEFAULT_QUOTE_MAX_AGE_SECONDS,
   fetchIndicativePrice,
@@ -334,7 +340,8 @@ export async function completeBookingAnchorAuth(
 
 export type OpenLocalDepositResult =
   | { needsTrustline: true; unsignedXdr: string }
-  | ({ needsTrustline?: false } & LocalDepositView);
+  | ({ needsTrustline?: false } & LocalDepositView)
+  | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> };
 
 async function enforceLimits(
   depositAmount: string,
@@ -402,10 +409,21 @@ async function openAgainstAnchor(
   walletAddress: string,
   deps: LocalDepositDeps,
   confirmedTryAmount?: string,
-): Promise<LocalDepositView> {
+): Promise<LocalDepositView | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> }> {
   const nowMs = deps.now?.() ?? Date.now();
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+
+  // Issue #258: check SEP-12 identity status before opening the deposit.
+  // If the anchor needs information, return it so the client can fill a
+  // form; the deposit is opened automatically once the fields are approved.
+  const customer = await readCustomer({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  if (customer.status === "NEEDS_INFO") {
+    return { needsIdentity: true, fields: customer.fields, existing: customer.existing };
+  }
+  if (customer.status === "REJECTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} rejected this wallet for SEP-12.`);
+  }
+
   const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
   const localAmount = toConfiguredDecimalPlaces(quote.fiat.amount, quote.fiat.decimals);
   const opened = await openSep6Deposit(
@@ -497,6 +515,42 @@ export async function retryFailedDeposit(
     throw new BookingEscrowStateError("Deposit is not in a failed state and cannot be retried.");
   }
   return startAnchorDeposit(db, booking, walletAddress, deps, nowSeconds);
+}
+
+/** Issue #258: submits SEP-12 identity field values for a deposit and,
+ * once the anchor approves them, proceeds to open the deposit
+ * (automatic resume on approval). If the anchor still needs information,
+ * returns the updated field set so the client can correct and resubmit.
+ */
+export async function submitLocalDepositIdentity(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  fields: Record<string, string>,
+  deps: LocalDepositDeps = {},
+): Promise<OpenLocalDepositResult> {
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const booking = await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
+  if (booking.escrowState !== null) {
+    throw new BookingEscrowStateError("This booking's deposit is already locked.");
+  }
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  await submitCustomerFields({ token, account: walletAddress, fields }, { fetchImpl: deps.fetchImpl });
+
+  // Re-check: did the anchor approve?
+  const customer = await readCustomer({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  if (customer.status === "NEEDS_INFO") {
+    return { needsIdentity: true, fields: customer.fields, existing: customer.existing };
+  }
+  if (customer.status === "REJECTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} rejected this wallet for SEP-12.`);
+  }
+  if (customer.status !== "ACCEPTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} is still processing SEP-12 for this wallet.`);
+  }
+
+  // Approved! Proceed to open the deposit (automatic resume on approval).
+  return openAgainstAnchor(db, booking, walletAddress, deps);
 }
 
 export async function submitLocalDepositTrustline(

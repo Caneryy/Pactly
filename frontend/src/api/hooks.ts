@@ -33,8 +33,11 @@ import type {
   SubmitResponse,
   SuggestResponse,
   AnchorChallengeResponse,
+  CustomerIdentityResult,
   LocalDepositView,
   OpenLocalDepositResponse,
+  Sep12Field,
+  StartCashOutIdentityResult,
   AdminApplicationsResponse,
   AdminProviderApplication,
   DepositPreviewInput,
@@ -722,6 +725,29 @@ export function simulateLocalDeposit(bookingId: string, session: Session): Promi
 }
 
 // ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields for local-currency deposits.
+// ---------------------------------------------------------------------------
+
+export function getLocalDepositIdentity(
+  bookingId: string,
+  session: Session,
+): Promise<CustomerIdentityResult> {
+  return apiGet<CustomerIdentityResult>(`/bookings/${bookingId}/deposit/local/identity`, session.token);
+}
+
+export function submitLocalDepositIdentity(
+  bookingId: string,
+  fields: Record<string, string>,
+  session: Session,
+): Promise<CustomerIdentityResult | LocalDepositView | OpenLocalDepositResponse> {
+  return apiPost<CustomerIdentityResult | LocalDepositView | OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/identity`,
+    { fields },
+    session.token,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Issue #1 (Story 2.3): provider cash-out. The balance and the list are
 // cached queries; start/submit are imperative because each waits on a
 // wallet signature.
@@ -763,6 +789,26 @@ export function submitCashOut(cashOutId: string, signedXdr: string, session: Ses
 
 export function getCashOut(cashOutId: string, session: Session): Promise<CashOutView> {
   return apiGet<CashOutView>(`/me/provider/cash-out/${encodeURIComponent(cashOutId)}`, session.token);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields for provider cash-out.
+// ---------------------------------------------------------------------------
+
+export function getCashOutIdentity(session: Session): Promise<CustomerIdentityResult> {
+  return apiGet<CustomerIdentityResult>("/me/provider/cash-out/identity", session.token);
+}
+
+export function submitCashOutIdentity(
+  amount: string,
+  fields: Record<string, string>,
+  session: Session,
+): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
+  return apiPost<StartCashOutIdentityResult | StartCashOutResponse>(
+    "/me/provider/cash-out/identity",
+    { amount, fields },
+    session.token,
+  );
 }
 
 // ---------------------------------------------------------------------------

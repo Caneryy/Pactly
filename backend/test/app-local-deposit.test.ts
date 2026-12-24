@@ -98,6 +98,10 @@ interface RouterState {
   depositBody?: unknown;
   txStatus: string;
   txFail?: boolean;
+  sep12CustomerStatus?: string;
+  sep12CustomerFields?: any[];
+  sep12CustomerExisting?: any;
+  sep12SubmitCalls?: any[];
 }
 
 function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike {
@@ -127,7 +131,19 @@ function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike 
       return json(200, { deposit: { USDC: usdc } });
     }
     if (parsed.pathname === "/sep12/customer") {
-      return json(200, { status: "ACCEPTED" });
+      if (init?.method === "PUT") {
+        const body = init.body ? JSON.parse(init.body) : undefined;
+        state.sep12SubmitCalls = state.sep12SubmitCalls ?? [];
+        const { account, ...fields } = body ?? {};
+        state.sep12SubmitCalls.push({ fields });
+        state.sep12CustomerStatus = "ACCEPTED";
+        return json(200, { status: "ACCEPTED" });
+      }
+      return json(200, {
+        status: state.sep12CustomerStatus ?? "ACCEPTED",
+        fields: state.sep12CustomerFields ?? [],
+        existing: state.sep12CustomerExisting ?? {},
+      });
     }
     if (parsed.pathname === "/sep6/deposit") {
       state.depositCalls += 1;
@@ -579,6 +595,130 @@ test("POST /bookings/:id/deposit/local returns 401 ANCHOR_AUTH_REQUIRED without 
     assert.equal(response.status, 401);
     const body = (await response.json()) as { code: string };
     assert.equal(body.code, "ANCHOR_AUTH_REQUIRED");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/deposit/local/identity pauses when NEEDS_INFO, then resumes on approve", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12CustomerStatus: "NEEDS_INFO",
+      sep12CustomerFields: [{ id: "full_name", type: "text", description: "Full name", required: true }],
+      sep12CustomerExisting: {},
+      sep12SubmitCalls: [],
+    };
+    const app = createApp(result.db, {
+      localDepositDeps: {
+        fetchImpl: makeRouter(anchorServer, state),
+        hasTrustline: async () => true,
+      },
+    });
+
+    // First open: anchor needs identity info, returns 409 with fields.
+    const identity = await app.request(`/bookings/${hold.bookingId}/deposit/local`, {
+      method: "POST",
+      headers: await authHeader(client),
+    });
+    assert.equal(identity.status, 409);
+    const identityBody = (await identity.json()) as {
+      needsIdentity: boolean;
+      fields: Array<{ id: string; type: string; description: string; required: boolean }>;
+      existing: Record<string, unknown>;
+    };
+    assert.ok(identityBody.needsIdentity);
+    assert.equal(identityBody.fields.length, 1);
+    assert.equal(identityBody.fields[0]!.id, "full_name");
+
+    // Submit the field: anchor approves, deposit opens.
+    const submitted = await app.request(`/bookings/${hold.bookingId}/deposit/local/identity`, {
+      method: "POST",
+      headers: { ...await authHeader(client), "content-type": "application/json" },
+      body: JSON.stringify({ fields: { full_name: "Jane Doe" } }),
+    });
+    assert.equal(submitted.status, 200);
+    const submittedBody = (await submitted.json()) as { status: string; statusLabel: string };
+    assert.equal(submittedBody.status, "waiting");
+    assert.equal(submittedBody.statusLabel, "Waiting for your transfer");
+
+    // The submit call was recorded.
+    assert.equal(state.sep12SubmitCalls!.length, 1);
+    assert.equal(state.sep12SubmitCalls![0].fields.full_name, "Jane Doe");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/deposit/local/identity returns 404 for a wallet that is not this booking's client", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const hold = await seedHeldBooking(result, Keypair.random().publicKey());
+    const app = createApp(result.db, {
+      localDepositDeps: {
+        fetchImpl: makeRouter(Keypair.random(), { depositCalls: 0, simulateCalls: 0, txStatus: "pending_user_transfer_start", sep12CustomerStatus: "ACCEPTED", sep12CustomerFields: [], sep12CustomerExisting: {}, sep12SubmitCalls: [] }),
+        hasTrustline: async () => true,
+      },
+    });
+    const response = await app.request(`/bookings/${hold.bookingId}/deposit/local/identity`, {
+      method: "POST",
+      headers: { ...await authHeader(Keypair.random().publicKey()), "content-type": "application/json" },
+      body: JSON.stringify({ fields: {} }),
+    });
+    assert.equal(response.status, 404);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "BOOKING_NOT_FOUND");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /bookings/:id/deposit/local/identity returns NEEDS_INFO fields before deposit", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12CustomerStatus: "NEEDS_INFO",
+      sep12CustomerFields: [{ id: "id_scan", type: "binary", description: "ID scan", required: true }],
+      sep12CustomerExisting: {},
+      sep12SubmitCalls: [],
+    };
+    const app = createApp(result.db, {
+      localDepositDeps: {
+        fetchImpl: makeRouter(anchorServer, state),
+        hasTrustline: async () => true,
+      },
+    });
+
+    const identity = await app.request(`/bookings/${hold.bookingId}/deposit/local/identity`, {
+      method: "GET",
+      headers: await authHeader(client),
+    });
+    assert.equal(identity.status, 200);
+    const identityBody = (await identity.json()) as {
+      status: string;
+      fields: Array<{ id: string; type: string; description: string; required: boolean }>;
+      existing: Record<string, unknown>;
+    };
+    assert.equal(identityBody.status, "NEEDS_INFO");
+    assert.equal(identityBody.fields.length, 1);
+    assert.equal(identityBody.fields[0]!.type, "binary");
   } finally {
     closeDatabase(result);
   }

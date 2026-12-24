@@ -13,11 +13,19 @@
 import { Horizon, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
-import { AmountOutOfRangeError, AnchorQuoteUnavailableError } from "../anchor/errors.js";
+import {
+  AmountOutOfRangeError,
+  AnchorAuthRequiredError,
+  AnchorKycError,
+  AnchorQuoteUnavailableError,
+} from "../anchor/errors.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  readCustomer,
+  submitCustomerFields,
+  type Sep12Field,
+} from "../anchor/sep12.js";
 import { fetchIndicativePrice } from "../anchor/sep38.js";
-import { AnchorAuthRequiredError } from "../anchor/errors.js";
 import { fetchSep6WithdrawLimits, openSep6Withdraw } from "../anchor/sep6-withdraw.js";
 import { fetchSep6Transaction } from "../anchor/sep6-deposit.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
@@ -275,25 +283,21 @@ export interface StartCashOutResult {
   unsignedXdr: string;
 }
 
-export async function startCashOut(
+export type StartCashOutResultOrIdentity =
+  | StartCashOutResult
+  | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> };
+
+/** Steps 5-15 of startCashOut, run once SEP-12 identity is approved.
+ * Shared by startCashOut and submitCashOutIdentity so an approved identity
+ * immediately resumes the cash-out (automatic resume on approval). */
+async function startCashOutAfterIdentity(
   db: Db,
   walletAddress: string,
   amount: string,
-  deps: CashOutDeps = {},
+  token: string,
+  nowSeconds: number,
+  deps: CashOutDeps,
 ): Promise<StartCashOutResult> {
-  await requireProvider(db, walletAddress);
-  if (!/^\d+$/.test(amount)) {
-    throw new InvalidCashOutAmountError("Enter the amount as a whole number of USDC.");
-  }
-  const amountUnits = BigInt(amount);
-  if (amountUnits <= 0n) {
-    throw new InvalidCashOutAmountError("Enter an amount greater than zero.");
-  }
-
-  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  const nowMs = deps.now?.() ?? Date.now();
-  const nowSeconds = Math.floor(nowMs / 1000);
-
   const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl });
   const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl });
   const fiatMinor = fiatToMinor(quote.fiat.amount);
@@ -309,11 +313,10 @@ export async function startCashOut(
   const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
   const readBalance = deps.readBalance ?? defaultReadBalance;
   const wallet = await readBalance(walletAddress, usdc.code, usdc.issuer);
-  if (!wallet.hasTrustline || BigInt(wallet.balance) < amountUnits) {
+  if (!wallet.hasTrustline || BigInt(wallet.balance) < BigInt(amount)) {
     throw new InsufficientBalanceError();
   }
 
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
   const opened = await openSep6Withdraw(
     {
       token,
@@ -366,6 +369,77 @@ export async function startCashOut(
   });
 
   return { cashOutId: id, unsignedXdr: built.unsignedXdr };
+}
+
+export async function startCashOut(
+  db: Db,
+  walletAddress: string,
+  amount: string,
+  deps: CashOutDeps = {},
+): Promise<StartCashOutResultOrIdentity> {
+  await requireProvider(db, walletAddress);
+  if (!/^\d+$/.test(amount)) {
+    throw new InvalidCashOutAmountError("Enter the amount as a whole number of USDC.");
+  }
+  const amountUnits = BigInt(amount);
+  if (amountUnits <= 0n) {
+    throw new InvalidCashOutAmountError("Enter an amount greater than zero.");
+  }
+
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  const nowMs = deps.now?.() ?? Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+
+  // Issue #258: check SEP-12 identity status before starting the cash-out.
+  const customer = await readCustomer({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  if (customer.status === "NEEDS_INFO") {
+    return { needsIdentity: true, fields: customer.fields, existing: customer.existing };
+  }
+  if (customer.status === "REJECTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} rejected this wallet for SEP-12.`);
+  }
+
+  return startCashOutAfterIdentity(db, walletAddress, amount, token, nowSeconds, deps);
+}
+
+/** Issue #258: submits SEP-12 identity field values for a cash-out and,
+ * once the anchor approves them, proceeds to start the cash-out
+ * (automatic resume on approval). If the anchor still needs information,
+ * returns the updated field set so the client can correct and resubmit.
+ */
+export async function submitCashOutIdentity(
+  db: Db,
+  walletAddress: string,
+  amount: string,
+  fields: Record<string, string>,
+  deps: CashOutDeps = {},
+): Promise<StartCashOutResultOrIdentity> {
+  await requireProvider(db, walletAddress);
+  if (!/^\d+$/.test(amount)) {
+    throw new InvalidCashOutAmountError("Enter the amount as a whole number of USDC.");
+  }
+  const amountUnits = BigInt(amount);
+  if (amountUnits <= 0n) {
+    throw new InvalidCashOutAmountError("Enter an amount greater than zero.");
+  }
+
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  await submitCustomerFields({ token, account: walletAddress, fields }, { fetchImpl: deps.fetchImpl });
+
+  // Re-check: did the anchor approve?
+  const customer = await readCustomer({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  if (customer.status === "NEEDS_INFO") {
+    return { needsIdentity: true, fields: customer.fields, existing: customer.existing };
+  }
+  if (customer.status === "REJECTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} rejected this wallet for SEP-12.`);
+  }
+  if (customer.status !== "ACCEPTED") {
+    throw new AnchorKycError(`${config.anchorHomeDomain} is still processing SEP-12 for this wallet.`);
+  }
+
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  return startCashOutAfterIdentity(db, walletAddress, amount, token, nowSeconds, deps);
 }
 
 /** Records the signed payment as sent only after the network confirms it. */

@@ -217,9 +217,12 @@ import {
   AnchorUnavailableError,
   QuoteMismatchError,
   QuoteStaleError,
+  Sep12NeedsInfoError,
   UsdcTrustlineMissingError,
 } from "./anchor/errors.js";
 import { fetchIndicativePrice, type Sep38FetchLike } from "./anchor/sep38.js";
+import { readCustomer } from "./anchor/sep12.js";
+import { requireFreshAnchorJwt } from "./services/auth.js";
 import type { AnchorFetchLike } from "./anchor/http.js";
 import type { UsdcTrustlineDeps } from "./anchor/trustline.js";
 import {
@@ -234,6 +237,7 @@ import {
   pollCashOut,
   startCashOut,
   submitCashOut,
+  submitCashOutIdentity,
   type CashOutDeps,
 } from "./services/cashOut.js";
 import {
@@ -243,6 +247,7 @@ import {
   openLocalDeposit,
   readLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
   type LocalDepositDeps,
@@ -2082,6 +2087,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the local-currency rail just now." }, 503);
     }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this deposit can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
+    }
     if (error instanceof SandboxOnlyError) {
       return c.json({ code: "NOT_FOUND", message: error.message }, 404);
     }
@@ -2188,6 +2200,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         ...localDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2206,6 +2221,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       await ensureCustodialReady(c.get("walletAddress"));
       const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
       const result = await retryFailedDeposit(db, booking, c.get("walletAddress"), localDepositDeps);
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2230,6 +2248,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         ...localDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2260,6 +2281,49 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       const result = await simulateLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      return c.json(result);
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for the local-currency deposit.
+  // ---------------------------------------------------------------------
+
+  app.get("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), localDepositDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: localDepositDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    try {
+      const result = await submitLocalDepositIdentity(db, bookingId, c.get("walletAddress"), fields, {
+        ...localDepositDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2397,6 +2461,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the cash-out rail just now." }, 503);
     }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this cash-out can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
+    }
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
       return c.json({ code: "QUOTE_UNAVAILABLE", message: "We couldn't check the cash-out limits just now." }, 503);
     }
@@ -2497,6 +2568,44 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       return c.json(await getCashOut(db, c.get("walletAddress"), id, cashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for provider cash-out.
+  // ---------------------------------------------------------------------
+
+  app.get("/me/provider/cash-out/identity", requirePactlyAuth, async (c) => {
+    try {
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), cashOutDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: cashOutDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/me/provider/cash-out/identity", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    if (!amount) {
+      return c.json({ code: "invalid_request", message: "amount is required." }, 400);
+    }
+    try {
+      const result = await submitCashOutIdentity(db, c.get("walletAddress"), amount, fields, {
+        ...cashOutDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
+      return c.json(result);
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;

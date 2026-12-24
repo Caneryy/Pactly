@@ -613,6 +613,9 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  needsIdentity?: true;
+  identityFields?: Sep12Field[];
+  identityExisting?: Record<string, unknown>;
   amountIn?: string;
   amountOut?: string;
   amountFee?: string;
@@ -622,6 +625,41 @@ export interface LocalDepositView {
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields. Mirrors
+// `backend/src/anchor/sep12.ts`'s `Sep12Field` and `CustomerStatus`.
+// ---------------------------------------------------------------------------
+
+export type Sep12FieldType = "text" | "date" | "choice" | "binary";
+
+export interface Sep12Field {
+  id: string;
+  type: Sep12FieldType;
+  description: string;
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options?: string[];
+}
+
+export interface CustomerStatus {
+  status: "PENDING" | "ACCEPTED" | "NEEDS_INFO" | "PROCESSING" | "REJECTED";
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface CustomerIdentityResult {
+  status: string;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface SubmitCustomerFieldsResult {
+  needsIdentity?: true;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
+}
 
 export interface AnchorChallengeResponse {
   authenticated: boolean;
@@ -663,6 +701,9 @@ export interface CashOutView {
   sentAt?: number;
   reason?: string;
   stale?: boolean;
+  needsIdentity?: true;
+  identityFields?: Sep12Field[];
+  identityExisting?: Record<string, unknown>;
 }
 
 export interface CashOutsResponse {
@@ -672,6 +713,12 @@ export interface CashOutsResponse {
 export interface StartCashOutResponse {
   cashOutId: string;
   unsignedXdr: string;
+}
+
+export interface StartCashOutIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------

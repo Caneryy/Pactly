@@ -94,6 +94,29 @@ export class AnchorKycError extends Error {
   }
 }
 
+/** Issue #258: the anchor's SEP-12 customer needs identity information
+ * before a local-currency transfer can proceed. Carries the fields the
+ * client must fill (types & descriptions) plus any values already on file,
+ * so the frontend can render a generated form. Maps to `409
+ * ANCHOR_KYC_NEEDS_INFO`. */
+export class Sep12NeedsInfoError extends Error {
+  constructor(readonly fields: Sep12Field[], readonly existing: Record<string, unknown>) {
+    super("The anchor needs identity information before this transfer can proceed.");
+    this.name = "Sep12NeedsInfoError";
+  }
+}
+
+/** A single SEP-12 customer field the frontend renders on a generated form. */
+export interface Sep12Field {
+  id: string;
+  type: "text" | "date" | "choice" | "binary";
+  description: string;
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options?: string[];
+}
+
 /** Story 2.4: the anchor's SEP-6 deposit call (open, poll, or simulate)
  * failed in a way that is the deposit itself going wrong -- a refused
  * request, an `error` status, or a body this backend cannot use. Maps to

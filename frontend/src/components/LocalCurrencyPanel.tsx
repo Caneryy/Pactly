@@ -4,6 +4,7 @@ import { ApiError } from "../api/client";
 import type { LocalDepositView } from "../api/types";
 import { TryAmount } from "./TryAmount";
 import { useTryRate } from "../api/hooks";
+import { Sep12IdentityForm } from "../lib/sep12Identity";
 
 export interface LocalCurrencyPanelProps {
   deposit: LocalDepositView;
@@ -14,6 +15,8 @@ export interface LocalCurrencyPanelProps {
   onSimulate: () => void;
   /** After a failed transfer: open a fresh one. */
   onRetry: () => void;
+  /** Submits SEP-12 identity fields and, once approved, resumes the deposit. */
+  onSubmitIdentity: (fields: Record<string, string>) => Promise<void>;
 }
 
 function CopyRow({ label, value }: { label: string; value: string }) {
@@ -41,15 +44,43 @@ function CopyRow({ label, value }: { label: string; value: string }) {
 }
 
 /**
- * Story 2.4: bank details, waiting copy, and the sandbox-only confirm
- * action. The bank transfer is the only way to pay the deposit (2026-09
- * pivot), so this panel never offers another rail. SEP vocabulary never
- * appears (NFR9); neither does the escrow asset.
+ * Story 2.4 + Issue #258: bank details, waiting copy, and the sandbox-only
+ * confirm action. The bank transfer is the only way to pay the deposit
+ * (2026-09 pivot), so this panel never offers another rail. SEP vocabulary
+ * never appears (NFR9); neither does the escrow asset. When the anchor
+ * needs identity information first, shows a generated form instead.
  */
-export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry }: LocalCurrencyPanelProps) {
-  const { bankDetails } = deposit;
+export function LocalCurrencyPanel({
+  deposit,
+  amount,
+  busy,
+  onSimulate,
+  onRetry,
+  onSubmitIdentity,
+}: LocalCurrencyPanelProps) {
+  const { bankDetails, needsIdentity, identityFields, identityExisting } = deposit;
   const { currency, isFallback } = useTryRate();
   const currencyLabel = isFallback ? "local currency" : currency;
+
+  // When the anchor needs identity information, show the generated form
+  // instead of bank details. Once the fields are approved, the deposit
+  // opens automatically and the panel switches back to bank details.
+  if (needsIdentity && identityFields) {
+    return (
+      <div className="local-deposit">
+        <p className="local-deposit__status" aria-live="polite">
+          {deposit.statusLabel}
+        </p>
+        <Sep12IdentityForm
+          fields={identityFields}
+          existing={identityExisting ?? {}}
+          disabled={busy}
+          onSave={onSubmitIdentity}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="local-deposit">
       <p className="local-deposit__status" aria-live="polite">
