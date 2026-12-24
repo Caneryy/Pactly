@@ -22,19 +22,25 @@ const server = serve({ fetch: booted.app.fetch, port: config.backendPort }, (inf
   logger.info("[backend] listening", { port: info.port });
 });
 
-// Issue #263: stop taking requests, then checkpoint the write-ahead log
-// and release the database lock before exiting.
+// Issue #331: refuse new requests, stop the jobs, close the listener, then
+// checkpoint and close the database and release its lock (`shutdown.ts`).
+// A second signal exits at once.
 let stopping = false;
-function stop(signal: NodeJS.Signals): void {
-  if (stopping) return;
+function onSignal(signal: NodeJS.Signals): void {
+  if (stopping) {
+    console.error(`[shutdown] ${signal} received again; exiting now`);
+    process.exit(1);
+  }
   stopping = true;
-  console.log(`[backend] ${signal} received, shutting down`);
-  const exit = () => {
-    void booted.shutdown().finally(() => process.exit(0));
-  };
-  server.close(exit);
-  // Open keep-alive connections must not hold the shutdown up forever.
-  setTimeout(exit, 5_000).unref();
+  console.log(`[shutdown] ${signal} received`);
+  booted.shutdown({ server }).then(
+    ({ timedOut }) => process.exit(timedOut ? 1 : 0),
+    (error: unknown) => {
+      console.error("[shutdown] failed", error);
+      process.exit(1);
+    },
+  );
 }
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
+
+process.on("SIGTERM", onSignal);
+process.on("SIGINT", onSignal);
