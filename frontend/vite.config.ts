@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+import { cspGuard } from "./csp";
+
 /**
  * The backend's own port, read from the repository-root `.env` the same
  * file `backend/src/config.ts` reads (`BACKEND_PORT`) -- so the dev proxy
@@ -23,7 +25,7 @@ function backendPort(): number {
 }
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), cspGuard()],
   resolve: {
     // passkey-kit (sdk 16 peer) and its generated contract clients must
     // share ONE @stellar/stellar-sdk copy -- two copies make every

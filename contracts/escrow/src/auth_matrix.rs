@@ -29,7 +29,7 @@ use soroban_sdk::xdr::{Limits, ReadXdr, ScSpecEntry};
 use soroban_sdk::{Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Val, Vec};
 
 use crate::storage;
-use crate::types::{Booking, BookingId};
+use crate::types::{Booking, BookingId, BookingState};
 use crate::{Error, EscrowContract, EscrowContractClient};
 
 const NOW: u64 = 1_767_225_600;
@@ -48,8 +48,20 @@ enum Signer {
     Client,
     /// The professional address recorded on the booking.
     Professional,
-    /// A read-only entry point: no authorization.
+    /// Either booking party may authorize (`open_dispute`).
+    ClientOrProfessional,
+    /// Both booking parties must authorize together (`reschedule`).
+    BothParties,
+    /// No authorization is required, but the call still writes (`extend_*_ttl`).
+    Permissionless,
+    /// A read-only entry point: no authorization and no writes.
     None,
+}
+
+impl Signer {
+    fn requires_auth(self) -> bool {
+        !matches!(self, Signer::Permissionless | Signer::None)
+    }
 }
 
 struct MatrixRow {
@@ -98,6 +110,30 @@ fn spec_cancel_by_client() -> StdVec<u8> {
 }
 fn spec_claim_no_show() -> StdVec<u8> {
     EscrowContract::spec_xdr_claim_no_show().to_vec()
+}
+fn spec_get_booking() -> StdVec<u8> {
+    EscrowContract::spec_xdr_get_booking().to_vec()
+}
+fn spec_get_bookings() -> StdVec<u8> {
+    EscrowContract::spec_xdr_get_bookings().to_vec()
+}
+fn spec_open_dispute() -> StdVec<u8> {
+    EscrowContract::spec_xdr_open_dispute().to_vec()
+}
+fn spec_withdraw_dispute() -> StdVec<u8> {
+    EscrowContract::spec_xdr_withdraw_dispute().to_vec()
+}
+fn spec_resolve_dispute() -> StdVec<u8> {
+    EscrowContract::spec_xdr_resolve_dispute().to_vec()
+}
+fn spec_reschedule() -> StdVec<u8> {
+    EscrowContract::spec_xdr_reschedule().to_vec()
+}
+fn spec_extend_booking_ttl() -> StdVec<u8> {
+    EscrowContract::spec_xdr_extend_booking_ttl().to_vec()
+}
+fn spec_extend_instance_ttl() -> StdVec<u8> {
+    EscrowContract::spec_xdr_extend_instance_ttl().to_vec()
 }
 
 /// The single permission table. Every public entry appears exactly once.
@@ -180,7 +216,60 @@ const MATRIX: &[MatrixRow] = &[
         state_changing: true,
         spec_xdr: spec_claim_no_show,
     },
+    MatrixRow {
+        name: "get_booking",
+        signer: Signer::None,
+        state_changing: false,
+        spec_xdr: spec_get_booking,
+    },
+    MatrixRow {
+        name: "get_bookings",
+        signer: Signer::None,
+        state_changing: false,
+        spec_xdr: spec_get_bookings,
+    },
+    MatrixRow {
+        name: "open_dispute",
+        signer: Signer::ClientOrProfessional,
+        state_changing: true,
+        spec_xdr: spec_open_dispute,
+    },
+    MatrixRow {
+        name: "withdraw_dispute",
+        signer: Signer::Client,
+        state_changing: true,
+        spec_xdr: spec_withdraw_dispute,
+    },
+    MatrixRow {
+        name: "resolve_dispute",
+        signer: Signer::Admin,
+        state_changing: true,
+        spec_xdr: spec_resolve_dispute,
+    },
+    MatrixRow {
+        name: "reschedule",
+        signer: Signer::BothParties,
+        state_changing: true,
+        spec_xdr: spec_reschedule,
+    },
+    MatrixRow {
+        name: "extend_booking_ttl",
+        signer: Signer::Permissionless,
+        state_changing: true,
+        spec_xdr: spec_extend_booking_ttl,
+    },
+    MatrixRow {
+        name: "extend_instance_ttl",
+        signer: Signer::Permissionless,
+        state_changing: true,
+        spec_xdr: spec_extend_instance_ttl,
+    },
 ];
+
+const TO_CLIENT: i128 = 100_000_000;
+const TO_PROFESSIONAL: i128 = AMOUNT - TO_CLIENT;
+const NEW_DEADLINE: u64 = DEADLINE + 3_600;
+const NEW_APPOINTMENT: u64 = DEADLINE + 7_200;
 
 struct Harness {
     env: Env,
@@ -284,13 +373,24 @@ impl Harness {
             .filter_by_contract(&self.contract_id)
     }
 
-    fn required_address(&self, signer: Signer) -> &Address {
+    /// Every set of addresses whose exact mock authorizations make the entry
+    /// succeed. Most entries have one single-address set; `open_dispute`
+    /// accepts either party alone, and `reschedule` requires both together.
+    fn authorized_sets(&self, signer: Signer) -> StdVec<StdVec<Address>> {
         match signer {
-            Signer::Admin => &self.admin,
-            Signer::PendingAdmin => &self.pending,
-            Signer::Client => &self.client_addr,
-            Signer::Professional => &self.professional,
-            Signer::None => panic!("no signer for a read-only entry"),
+            Signer::Admin => std::vec![std::vec![self.admin.clone()]],
+            Signer::PendingAdmin => std::vec![std::vec![self.pending.clone()]],
+            Signer::Client => std::vec![std::vec![self.client_addr.clone()]],
+            Signer::Professional => std::vec![std::vec![self.professional.clone()]],
+            Signer::ClientOrProfessional => std::vec![
+                std::vec![self.client_addr.clone()],
+                std::vec![self.professional.clone()],
+            ],
+            Signer::BothParties => std::vec![std::vec![
+                self.client_addr.clone(),
+                self.professional.clone(),
+            ]],
+            Signer::Permissionless | Signer::None => StdVec::new(),
         }
     }
 
@@ -304,7 +404,10 @@ impl Harness {
         ]
     }
 
-    fn args_for(&self, name: &str) -> Vec<Val> {
+    /// `actor` is the address named inside the call arguments. Only
+    /// `open_dispute` names one; every other entry point reads its parties from
+    /// the stored booking or fixed roles.
+    fn args_for(&self, name: &str, actor: &Address) -> Vec<Val> {
         match name {
             "initialize" => (self.admin.clone(),).into_val(&self.env),
             "propose_admin" => (self.pending.clone(),).into_val(&self.env),
@@ -317,20 +420,33 @@ impl Harness {
                 DEADLINE,
             )
                 .into_val(&self.env),
-            "release" | "cancel_by_professional" | "cancel_by_client" | "claim_no_show" => {
-                (self.booking_id.clone(),).into_val(&self.env)
+            "release"
+            | "cancel_by_professional"
+            | "cancel_by_client"
+            | "claim_no_show"
+            | "withdraw_dispute"
+            | "extend_booking_ttl" => (self.booking_id.clone(),).into_val(&self.env),
+            "open_dispute" => (self.booking_id.clone(), actor.clone()).into_val(&self.env),
+            "resolve_dispute" => {
+                (self.booking_id.clone(), TO_CLIENT, TO_PROFESSIONAL).into_val(&self.env)
+            }
+            "reschedule" => {
+                (self.booking_id.clone(), NEW_DEADLINE, NEW_APPOINTMENT).into_val(&self.env)
             }
             "set_paused" => (true,).into_val(&self.env),
             "accept_admin"
             | "cancel_admin_proposal"
+            | "extend_instance_ttl"
             | "get_admin"
+            | "get_booking"
+            | "get_bookings"
             | "get_pending_admin"
             | "is_paused" => ().into_val(&self.env),
             other => panic!("authorization matrix has no arguments for `{other}`"),
         }
     }
 
-    fn invoke(&self, name: &str) -> CallResult {
+    fn invoke(&self, name: &str, actor: &Address) -> CallResult {
         match name {
             "initialize" => self.contract.try_initialize(&self.admin),
             "propose_admin" => self.contract.try_propose_admin(&self.pending),
@@ -349,8 +465,31 @@ impl Harness {
             "cancel_by_professional" => self.contract.try_cancel_by_professional(&self.booking_id),
             "cancel_by_client" => self.contract.try_cancel_by_client(&self.booking_id),
             "claim_no_show" => self.contract.try_claim_no_show(&self.booking_id),
+            "open_dispute" => self.contract.try_open_dispute(&self.booking_id, actor),
+            "withdraw_dispute" => self.contract.try_withdraw_dispute(&self.booking_id),
+            "resolve_dispute" => {
+                self.contract
+                    .try_resolve_dispute(&self.booking_id, &TO_CLIENT, &TO_PROFESSIONAL)
+            }
+            "reschedule" => {
+                self.contract
+                    .try_reschedule(&self.booking_id, &NEW_DEADLINE, &NEW_APPOINTMENT)
+            }
+            "extend_booking_ttl" => self.contract.try_extend_booking_ttl(&self.booking_id),
             other => panic!("authorization matrix cannot invoke `{other}` here"),
         }
+    }
+
+    fn dispute_harness() -> Self {
+        let h = Harness::new(true, true);
+        h.env.as_contract(&h.contract_id, || {
+            let mut booking = storage::get_booking(&h.env, &h.booking_id).unwrap();
+            booking.state = BookingState::Disputed;
+            booking.dispute_opener = Some(h.client_addr.clone());
+            booking.disputed_at = Some(NOW);
+            storage::set_booking(&h.env, &h.booking_id, &booking);
+        });
+        h
     }
 }
 
@@ -379,7 +518,16 @@ fn harness_for(row: &MatrixRow) -> Harness {
         | "propose_admin"
         | "set_paused" => Harness::new(true, false),
         "create_booking" => Harness::new(true, false),
-        "release" | "cancel_by_professional" | "cancel_by_client" | "claim_no_show" => {
+        "extend_instance_ttl" => Harness::new(true, false),
+        "release"
+        | "cancel_by_professional"
+        | "cancel_by_client"
+        | "claim_no_show"
+        | "get_booking"
+        | "get_bookings"
+        | "open_dispute"
+        | "reschedule"
+        | "extend_booking_ttl" => {
             let h = Harness::new(true, true);
             if row.name == "claim_no_show" {
                 // Past the cancellation deadline so the only thing a wrong
@@ -388,6 +536,7 @@ fn harness_for(row: &MatrixRow) -> Harness {
             }
             h
         }
+        "withdraw_dispute" | "resolve_dispute" => Harness::dispute_harness(),
         other => panic!("no scenario for `{other}`"),
     }
 }
@@ -416,15 +565,27 @@ fn auth_invoke<'a>(
 
 #[test]
 fn every_state_changing_entry_rejects_every_other_signer_and_changes_nothing() {
-    for row in MATRIX.iter().filter(|row| row.state_changing) {
+    for row in MATRIX
+        .iter()
+        .filter(|row| row.state_changing && row.signer.requires_auth())
+    {
         let h = harness_for(row);
-        let required = h.required_address(row.signer);
         let before = h.snapshot();
-        let args = h.args_for(row.name);
+        // `open_dispute` names its opener in the arguments. Keep a real party
+        // there and let a different address try to sign for them.
+        let actor = h.client_addr.clone();
+        let args = h.args_for(row.name, &actor);
+        let accepted_singles: StdVec<StdVec<Address>> = h
+            .authorized_sets(row.signer)
+            .into_iter()
+            .filter(|set| set.len() == 1)
+            .collect();
 
-        // Every other address in the scenario, one at a time.
+        // Any address that cannot authorize this entry alone, one at a time.
+        // For `reschedule` that includes each party alone: both must sign.
         for signer in h.scenario_addresses() {
-            if signer == *required {
+            let single = std::vec![signer.clone()];
+            if accepted_singles.contains(&single) {
                 continue;
             }
             let token_transfer = MockAuthInvoke {
@@ -439,11 +600,11 @@ fn every_state_changing_entry_rejects_every_other_signer_and_changes_nothing() {
                 invoke: &invoke,
             }]);
 
-            let result = h.invoke(row.name);
+            let result = h.invoke(row.name, &actor);
             assert_eq!(
                 result,
                 Err(Err(InvokeError::Abort)),
-                "`{}` accepted a signature from a wrong address, expected only {:?}",
+                "`{}` accepted a signature from a wrong address ({signer:?}), expected {:?}",
                 row.name,
                 row.signer
             );
@@ -464,35 +625,96 @@ fn every_state_changing_entry_rejects_every_other_signer_and_changes_nothing() {
 
 #[test]
 fn every_state_changing_entry_succeeds_with_exactly_the_required_signer() {
-    for row in MATRIX.iter().filter(|row| row.state_changing) {
-        let h = harness_for(row);
-        let required = h.required_address(row.signer).clone();
-        let args = h.args_for(row.name);
-        let token_transfer = MockAuthInvoke {
-            contract: &h.token,
-            fn_name: "transfer",
-            args: (h.client_addr.clone(), h.contract_id.clone(), AMOUNT).into_val(&h.env),
-            sub_invokes: &[],
-        };
-        let invoke = auth_invoke(&h, row, &required, args, &token_transfer);
-        h.env.mock_auths(&[MockAuth {
-            address: &required,
-            invoke: &invoke,
-        }]);
+    for row in MATRIX
+        .iter()
+        .filter(|row| row.state_changing && row.signer.requires_auth())
+    {
+        let authorization_sets = harness_for(row).authorized_sets(row.signer);
+        assert!(
+            !authorization_sets.is_empty(),
+            "`{}` has no authorized signer set in the matrix",
+            row.name
+        );
 
+        for required in authorization_sets {
+            let h = harness_for(row);
+            let actor = if row.name == "open_dispute" {
+                required[0].clone()
+            } else {
+                h.client_addr.clone()
+            };
+            let args = h.args_for(row.name, &actor);
+            let token_transfer = MockAuthInvoke {
+                contract: &h.token,
+                fn_name: "transfer",
+                args: (h.client_addr.clone(), h.contract_id.clone(), AMOUNT).into_val(&h.env),
+                sub_invokes: &[],
+            };
+            let invokes: StdVec<MockAuthInvoke> = required
+                .iter()
+                .map(|signer| auth_invoke(&h, row, signer, args.clone(), &token_transfer))
+                .collect();
+            let auths: StdVec<MockAuth> = required
+                .iter()
+                .zip(invokes.iter())
+                .map(|(signer, invoke)| MockAuth {
+                    address: signer,
+                    invoke,
+                })
+                .collect();
+            h.env.mock_auths(&auths);
+
+            assert_eq!(
+                h.invoke(row.name, &actor),
+                Ok(Ok(())),
+                "`{}` rejected its exact required signers ({:?})",
+                row.name,
+                row.signer
+            );
+        }
+    }
+}
+
+#[test]
+fn permissionless_entries_need_no_authorization_and_keep_stored_values() {
+    for row in MATRIX
+        .iter()
+        .filter(|row| row.signer == Signer::Permissionless)
+    {
+        let h = harness_for(row);
+        h.env.set_auths(&[]);
+        let before = h.snapshot();
+
+        match row.name {
+            "extend_booking_ttl" => {
+                assert_eq!(h.contract.try_extend_booking_ttl(&h.booking_id), Ok(Ok(())))
+            }
+            "extend_instance_ttl" => h.contract.extend_instance_ttl(),
+            other => panic!("authorization matrix has no permissionless check for `{other}`"),
+        }
+
+        assert!(
+            h.env.auths().is_empty(),
+            "`{}` requested an authorization",
+            row.name
+        );
+        assert!(
+            h.own_events().events().is_empty(),
+            "`{}` emitted an event",
+            row.name
+        );
         assert_eq!(
-            h.invoke(row.name),
-            Ok(Ok(())),
-            "`{}` rejected its exact required signer ({:?})",
-            row.name,
-            row.signer
+            h.snapshot(),
+            before,
+            "`{}` changed stored values or balances",
+            row.name
         );
     }
 }
 
 #[test]
 fn read_only_entries_need_no_authorization_and_write_nothing() {
-    for row in MATRIX.iter().filter(|row| !row.state_changing) {
+    for row in MATRIX.iter().filter(|row| row.signer == Signer::None) {
         let h = harness_for(row);
         // Enforcing auth with no signatures supplied: read-only entries must
         // still succeed.
@@ -501,6 +723,18 @@ fn read_only_entries_need_no_authorization_and_write_nothing() {
 
         match row.name {
             "get_admin" => assert_eq!(h.contract.try_get_admin(), Ok(Ok(h.admin.clone()))),
+            "get_booking" => {
+                let expected = before.booking.clone().expect("booking exists");
+                assert_eq!(h.contract.try_get_booking(&h.booking_id), Ok(Ok(expected)));
+            }
+            "get_bookings" => {
+                let expected = before.booking.clone().expect("booking exists");
+                let mut ids = Vec::new(&h.env);
+                ids.push_back(h.booking_id.clone());
+                let mut bookings = Vec::new(&h.env);
+                bookings.push_back(Some(expected));
+                assert_eq!(h.contract.try_get_bookings(&ids), Ok(Ok(bookings)));
+            }
             "get_pending_admin" => assert_eq!(
                 h.contract.try_get_pending_admin(),
                 Ok(Ok(Some(h.pending.clone())))

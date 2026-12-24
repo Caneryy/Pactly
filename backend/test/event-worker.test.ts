@@ -223,10 +223,14 @@ test("a failure between the dedupe insert and the escrow-state write leaves noth
   }
 });
 
-test("escrowStateForEvent maps all five event names to the right of the three escrow states", () => {
+test("escrowStateForEvent maps money and dispute event names to escrow states", () => {
   assert.equal(escrowStateForEvent("locked"), "locked");
   assert.equal(escrowStateForEvent("released"), "released");
   assert.equal(escrowStateForEvent("forfeited"), "released");
   assert.equal(escrowStateForEvent("refunded"), "refunded");
   assert.equal(escrowStateForEvent("cancelled"), "refunded");
+  assert.equal(escrowStateForEvent("dispute_opened"), "locked");
+  assert.equal(escrowStateForEvent("dispute_withdrawn"), "locked");
+  assert.equal(escrowStateForEvent("dispute_resolved", "0"), "refunded");
+  assert.equal(escrowStateForEvent("dispute_resolved", "7"), "released");
 });

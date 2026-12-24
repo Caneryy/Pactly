@@ -1,3 +1,4 @@
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 /**
  * Admin decision audit (issue #14): approve/reject/resolve record audit rows,
  * failed decisions write nothing, and only admins can read the audit log.
@@ -14,6 +15,7 @@ import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { updateEscrowContractId, updateEscrowStateSync } from "../src/db/bookings.js";
 import { insertEscrowProcessedEventIfNew } from "../src/db/escrowProcessedEvents.js";
 import { countAdminDecisionAudit } from "../src/db/adminDecisionAudit.js";
+import { auditLog } from "../src/db/schema.js";
 import type { EscrowAdapter } from "../src/escrow/interface.js";
 import { DISPUTE_RESOLVER_ADMIN_WALLET, NON_RESOLVER_ADMIN_WALLET } from "./testConfigEnvAdmin.js";
 import { closeDatabase, openTestDatabase, seedBooking, seedCategory, USDC_READY_WALLET_DEPS } from "./helpers.js";
@@ -37,8 +39,8 @@ function validApplication(categoryId: string) {
 
 async function bearer(walletAddress: string): Promise<Record<string, string>> {
   return {
-    authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`,
-    "x-pactly-assertion": await issueMoneyAssertionToken(walletAddress),
+    authorization: `Bearer ${await sessionJwt(walletAddress)}`,
+    "x-pactly-assertion": await sessionAssertion(walletAddress),
     "content-type": "application/json",
   };
 }
@@ -89,6 +91,8 @@ test("approving an application writes one audit row and a failed reject leaves t
     });
     assert.equal(approved.status, 200);
     assert.equal(await countAdminDecisionAudit(result.db), 1);
+    const chained = result.db.select().from(auditLog).all();
+    assert.deepEqual(chained.map((entry) => [entry.action, entry.targetId]), [["admin.approve-application", application.id]]);
 
     // The application is already decided; a reject without a reason must still
     // fail the decision (invalid/missing reason path is covered separately) and
@@ -112,6 +116,7 @@ test("approving an application writes one audit row and a failed reject leaves t
     });
     assert.equal(rejectedNoReason.status, 400);
     assert.equal(await countAdminDecisionAudit(result.db), 1);
+    assert.equal(result.db.select().from(auditLog).all().length, 1);
   } finally {
     closeDatabase(result);
   }

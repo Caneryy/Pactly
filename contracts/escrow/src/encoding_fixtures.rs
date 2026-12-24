@@ -66,7 +66,11 @@ fn booking(env: &Env, amount: i128, cancel_deadline: u64, state: BookingState) -
         token: Address::from_str(env, TOKEN),
         amount,
         cancel_deadline,
+        appointment_at: 0,
+        reschedule_count: 0,
         state,
+        dispute_opener: None,
+        disputed_at: None,
     }
 }
 
@@ -80,6 +84,21 @@ fn released_booking(env: &Env) -> Booking {
 
 fn refunded_booking(env: &Env) -> Booking {
     booking(env, 999_999_999, 1_700_000_000, BookingState::Refunded)
+}
+
+fn disputed_booking(env: &Env) -> Booking {
+    Booking {
+        professional: Address::from_str(env, PROFESSIONAL),
+        client: Address::from_str(env, CLIENT),
+        token: Address::from_str(env, TOKEN),
+        amount: 123_456_789,
+        cancel_deadline: 1_767_300_000,
+        appointment_at: 1_767_400_000,
+        reschedule_count: 2,
+        state: BookingState::Disputed,
+        dispute_opener: Some(Address::from_str(env, PROFESSIONAL)),
+        disputed_at: Some(1_767_250_000),
+    }
 }
 
 fn max_amount_booking(env: &Env) -> Booking {
@@ -109,6 +128,10 @@ fn fixture_values(env: &Env) -> StdVec<(&'static str, StdVec<u8>)> {
         (
             "booking.refunded",
             bytes_to_vec(&refunded_booking(env).to_xdr(env)),
+        ),
+        (
+            "booking.disputed",
+            bytes_to_vec(&disputed_booking(env).to_xdr(env)),
         ),
         (
             "booking.amount_i128_max",
@@ -252,8 +275,12 @@ fn golden_fixtures_decode_to_the_pinned_bookings_and_keys() {
         decode_booking(&env, &fixtures, "booking.refunded"),
         refunded_booking(&env)
     );
+    assert_eq!(
+        decode_booking(&env, &fixtures, "booking.disputed"),
+        disputed_booking(&env)
+    );
 
-    // The three states decode to distinct variants, not only distinct bytes.
+    // The four states decode to distinct variants, not only distinct bytes.
     assert_eq!(
         decode_booking(&env, &fixtures, "booking.locked").state,
         BookingState::Locked
@@ -266,6 +293,10 @@ fn golden_fixtures_decode_to_the_pinned_bookings_and_keys() {
         decode_booking(&env, &fixtures, "booking.refunded").state,
         BookingState::Refunded
     );
+    assert_eq!(
+        decode_booking(&env, &fixtures, "booking.disputed").state,
+        BookingState::Disputed
+    );
 
     // Amount boundaries at both ends of i128.
     let max_amount = decode_booking(&env, &fixtures, "booking.amount_i128_max");
@@ -277,7 +308,11 @@ fn golden_fixtures_decode_to_the_pinned_bookings_and_keys() {
     assert_eq!(max_amount.client, Address::from_str(&env, CLIENT));
     assert_eq!(max_amount.token, Address::from_str(&env, TOKEN));
     assert_eq!(max_amount.cancel_deadline, 1_767_225_600);
+    assert_eq!(max_amount.appointment_at, 0);
+    assert_eq!(max_amount.reschedule_count, 0);
     assert_eq!(max_amount.state, BookingState::Locked);
+    assert_eq!(max_amount.dispute_opener, None);
+    assert_eq!(max_amount.disputed_at, None);
 
     let min_amount = decode_booking(&env, &fixtures, "booking.amount_i128_min");
     assert_eq!(min_amount.amount, i128::MIN);
@@ -288,7 +323,11 @@ fn golden_fixtures_decode_to_the_pinned_bookings_and_keys() {
     assert_eq!(min_amount.client, Address::from_str(&env, CLIENT));
     assert_eq!(min_amount.token, Address::from_str(&env, TOKEN));
     assert_eq!(min_amount.cancel_deadline, 1_767_225_600);
+    assert_eq!(min_amount.appointment_at, 0);
+    assert_eq!(min_amount.reschedule_count, 0);
     assert_eq!(min_amount.state, BookingState::Locked);
+    assert_eq!(min_amount.dispute_opener, None);
+    assert_eq!(min_amount.disputed_at, None);
 
     // Every DataKey variant.
     assert_eq!(decode_key(&env, &fixtures, "datakey.admin"), DataKey::Admin);
@@ -354,6 +393,10 @@ fn booking_state_is_pinned_as_an_integer_discriminant_not_a_symbol() {
     assert_eq!(
         bytes_to_vec(&BookingState::Refunded.to_xdr(&env)),
         bytes_to_vec(&2u32.to_xdr(&env))
+    );
+    assert_eq!(
+        bytes_to_vec(&BookingState::Disputed.to_xdr(&env)),
+        bytes_to_vec(&3u32.to_xdr(&env))
     );
 
     // And it must not equal the symbol encoding of its name.

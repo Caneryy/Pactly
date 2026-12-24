@@ -8,6 +8,9 @@
  * wallets the demo expects to be configured, so a presenter can tell before
  * rehearsing whether the resolve step will actually work.
  *
+ * Refuses (issue #263) while a running backend holds the database: that
+ * process would keep the deleted file open and never see the reset.
+ *
  * A missing database file (nothing to delete) is not an error -- deleting
  * is best-effort per candidate path. Running this twice in a row leaves the
  * same seeded rows both times: `seedDemoData` itself is idempotent, and a
@@ -23,6 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import { config } from "../config.js";
 import { openDatabase, closeDatabase } from "../db/client.js";
+import { DatabaseInUseError, findServerHoldingDatabase } from "../db/maintenance.js";
 import { DEMO_PROVIDERS, seedDemoData } from "./demoData.js";
 
 /** The frontend dev server's fixed port (`frontend/vite.config.ts`) -- the
@@ -58,6 +62,12 @@ export interface ResetDemoDatabaseResult {
 }
 
 export async function resetDemoDatabase(databasePath: string = config.databasePath): Promise<ResetDemoDatabaseResult> {
+  // Issue #263: a running backend keeps the deleted file open and goes on
+  // serving (and writing to) it, so the reset would silently not take.
+  const holder = findServerHoldingDatabase(databasePath);
+  if (holder !== null) {
+    throw new DatabaseInUseError(databasePath, holder);
+  }
   deleteDatabaseFile(databasePath);
   const { db, sqlite } = openDatabase(databasePath);
   try {
@@ -97,12 +107,6 @@ async function main(): Promise<void> {
         "TRUSTLESS_WORK_API_URL, TRUSTLESS_WORK_API_KEY and TRUSTLESS_WORK_PLATFORM_ADDRESS are all set (see .env.example).",
     );
   }
-
-  // The database file just got deleted and recreated on disk -- a backend
-  // process already running from `npm run dev` still has the *old* file
-  // open and keeps serving/writing to it, so the fresh seed never appears
-  // until that process reopens the new one.
-  console.log("[demo:reset] if `npm run dev` is already running, restart the backend so it picks up the fresh database.");
 }
 
 /** Whether this module is being run directly (`tsx src/seed/reset.ts`), as

@@ -38,7 +38,7 @@ import {
   getUserById,
   insertUserWithCredentialSync,
   insertWebauthnChallenge,
-  updatePasskeyCounter,
+  updatePasskeyCounterSync,
 } from "../db/users.js";
 import { passkeyCredentials } from "../db/schema.js";
 import { issuePactlyJwt } from "./challenge.js";
@@ -289,7 +289,7 @@ export async function finishPasskeyLogin(
     // guarded anyway rather than issuing a JWT for nobody.
     throw new PasskeyUnknownError();
   }
-  await updatePasskeyCounter(db, credential.id, verification.authenticationInfo.newCounter);
+  updatePasskeyCounterSync(db, credential.id, verification.authenticationInfo.newCounter);
 
   // Issue #134: track failed passkey attempts; clear on success
   if (credential.userId) {

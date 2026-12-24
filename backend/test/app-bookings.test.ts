@@ -12,11 +12,13 @@
  * here as the route's own `503 ESCROW_UNAVAILABLE` mapping.
  */
 import "./testConfigEnv.js";
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { StrKey } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
+import { config } from "../src/config.js";
 import { issueMoneyAssertionToken } from "../src/auth/assertion.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
@@ -50,8 +52,8 @@ const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE
  * its own in `app-money-assertion.test.ts`; the rest of this file is about
  * what happens *after* the gate. */
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
-  const assertionToken = await issueMoneyAssertionToken(walletAddress);
+  const token = await sessionJwt(walletAddress);
+  const assertionToken = await sessionAssertion(walletAddress);
   return { authorization: `Bearer ${token}`, "x-pactly-assertion": assertionToken };
 }
 
@@ -303,11 +305,13 @@ test("manual reconcile failure preserves the stale timestamp and escrow state, t
     const failedBody = (await failedRefresh.json()) as { code: string; message: string };
     assert.equal(failedBody.code, "ESCROW_UNAVAILABLE");
     assert.match(failedBody.message, /last known booking status is unchanged/i);
-    assert.equal(chainCalls, 1);
+    // Idempotent reads retry, so one failed refresh costs the first attempt plus the configured retries.
+    const failedReadAttempts = 1 + config.trustlessWorkReadRetries;
+    assert.equal(chainCalls, failedReadAttempts);
 
     const repeatedRefresh = await app.request(`/bookings/${bookingId}/reconcile`, { method: "POST", headers });
     assert.equal(repeatedRefresh.status, 429);
-    assert.equal(chainCalls, 1);
+    assert.equal(chainCalls, failedReadAttempts);
 
     const booking = await getBookingById(result.db, bookingId);
     assert.equal(booking?.escrowState, "locked");

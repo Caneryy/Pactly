@@ -3,6 +3,7 @@
  * available again. Locked, expired and other clients' holds are refused.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@stellar/stellar-sdk";
@@ -120,8 +121,8 @@ test("DELETE /bookings/:id/hold maps ok, not found and expired", async () => {
   const { result, hold } = await seedHold(owner, now);
   try {
     const app = createApp(result.db);
-    const ownerHeaders = { authorization: `Bearer ${await issuePactlyJwt(owner)}` };
-    const otherHeaders = { authorization: `Bearer ${await issuePactlyJwt(Keypair.random().publicKey())}` };
+    const ownerHeaders = { authorization: `Bearer ${await sessionJwt(owner)}` };
+    const otherHeaders = { authorization: `Bearer ${await sessionJwt(Keypair.random().publicKey())}` };
 
     const foreign = await app.request(`/bookings/${hold.bookingId}/hold`, { method: "DELETE", headers: otherHeaders });
     assert.equal(foreign.status, 404);
@@ -141,7 +142,7 @@ test("DELETE /bookings/:id/hold answers 409 HOLD_EXPIRED for an expired hold and
   const { result, hold } = await seedHold(owner, now);
   try {
     const app = createApp(result.db);
-    const headers = { authorization: `Bearer ${await issuePactlyJwt(owner)}` };
+    const headers = { authorization: `Bearer ${await sessionJwt(owner)}` };
 
     const { bookings } = await import("../src/db/schema.js");
     const { eq } = await import("drizzle-orm");
