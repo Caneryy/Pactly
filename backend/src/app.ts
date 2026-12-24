@@ -68,6 +68,7 @@ import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
+import type { AnchorCacheStore } from "./cache/store.js";
 import {
   InvalidAvailabilitySlotsError,
   InvalidProviderProfileError,
@@ -452,6 +453,11 @@ export interface CreateAppOptions {
    * so a test exercising the lock and provider-approval routes never
    * reaches a real Horizon endpoint. */
   usdcTrustlineDeps?: UsdcTrustlineDeps;
+  /** Issue #259: a DB-backed stale-while-revalidate cache store for anchor
+   * discovery and price data. When provided, `GET /rate` and related anchor
+   * lookups read through it; when omitted, the modules' in-process caches
+   * are used instead. */
+  cacheStore?: AnchorCacheStore;
   /** Overrides any part of the per-IP rate limits -- defaults come from
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
@@ -475,6 +481,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
   const rateFetchImpl = options.rateFetchImpl ?? quoteFetchImpl;
+  const cacheStore = options.cacheStore;
   const localDepositDeps: LocalDepositDeps = {
     ...options.localDepositDeps,
     fetchImpl: options.localDepositDeps?.fetchImpl ?? (quoteFetchImpl as AnchorFetchLike | undefined),
@@ -898,7 +905,10 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * -- only a cold cache plus a down anchor is a `503`. */
   app.get("/rate", async (c) => {
     try {
-      const rate = await getTryRate({ fetchImpl: rateFetchImpl });
+      const { value: rate, fetchedAtMs, stale } = await getTryRate({ fetchImpl: rateFetchImpl, store: cacheStore });
+      const now = Date.now();
+      c.header("Cache-Control", `public, max-age=60${stale ? ", must-revalidate" : ""}`);
+      c.header("Age", String(Math.max(0, Math.floor((now - fetchedAtMs) / 1000))));
       return c.json(rate);
     } catch (error) {
       if (error instanceof RateUnavailableError) {
@@ -1045,7 +1055,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       // confirms is genuinely the anchor's current one. It is still a plain
       // read -- no hold, no booking, no escrow state is touched.
       const refresh = c.req.query("refresh") === "1";
-      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh });
+      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh, store: cacheStore });
       return c.json(quote);
     } catch (error) {
       if (error instanceof AnchorQuoteUnsupportedError) {

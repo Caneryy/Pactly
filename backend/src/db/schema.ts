@@ -1219,3 +1219,17 @@ export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
 }, (table) => [
   index("idx_sponsor_submissions_day").on(table.day),
 ]);
+
+/** Issue #259: keyed cache entries for anchor discovery and price data
+ * (rate, SEP-38 config, SEP-6 limits, stellar.toml, USDC asset). Each row
+ * holds a JSON-serialised value plus its fetch timestamp, freshness period
+ * and max-stale window. Written and read through `backend/src/cache/store.ts`
+ * rather than directly through Drizzle -- declared here so the schema stays
+ * in sync with `migrations.ts`. */
+export const cacheEntries = sqliteTable("cache_entries", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  fetchedAtMs: integer("fetched_at_ms").notNull(),
+  freshForMs: integer("fresh_for_ms").notNull(),
+  maxStaleMs: integer("max_stale_ms").notNull(),
+});

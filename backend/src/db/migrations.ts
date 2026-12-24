@@ -357,6 +357,14 @@ const STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
   )`,
+  // Issue #259: keyed cache entries for anchor discovery and price data.
+  `CREATE TABLE IF NOT EXISTS cache_entries (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    fetched_at_ms INTEGER NOT NULL,
+    fresh_for_ms INTEGER NOT NULL,
+    max_stale_ms INTEGER NOT NULL
+  )`,
 ];
 
 /**
