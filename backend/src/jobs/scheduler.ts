@@ -17,8 +17,8 @@ import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 
 import type { Db } from "../db/client.js";
-import { finishJob, getJob, holdsJobLease, renewJobLease, tryAcquireJobLease } from "../db/jobs.js";
-import { LeaseLostError, type JobContext, type JobDefinition } from "./registry.js";
+import { finishJob, getJob, holdsJobLease, releaseJobLease, renewJobLease, tryAcquireJobLease } from "../db/jobs.js";
+import { LeaseLostError, RunnerStoppingError, type JobContext, type JobDefinition } from "./registry.js";
 
 export interface SchedulerOptions {
   /** Unique per runner instance (default: host, pid and a random suffix). */
@@ -32,6 +32,8 @@ export interface SchedulerOptions {
   /** How long past expiry another instance waits before taking a lease
    * over, to absorb clock differences between instances (default 5 s). */
   skewToleranceMs?: number;
+  /** `true` once the runner is stopping; jobs see it between batches. */
+  isStopping?: () => boolean;
 }
 
 export function newOwnerId(): string {
@@ -55,7 +57,7 @@ export function nextRunDelay(job: JobDefinition, failures: number, random: () =>
 export type JobRunOutcome =
   /** The lease was held elsewhere, or the job was not due. */
   | { ran: false }
-  | { ran: true; status: "succeeded" | "failed" | "timed-out" | "lost"; error?: string };
+  | { ran: true; status: "succeeded" | "failed" | "timed-out" | "lost" | "stopped"; error?: string };
 
 function describe(error: unknown): string {
   return error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -104,6 +106,9 @@ export async function runJobUnderLease(
   const context: JobContext = {
     signal: controller.signal,
     startedAt,
+    assertNotStopping() {
+      if (options.isStopping?.()) throw new RunnerStoppingError(job.name);
+    },
     assertLease() {
       if (!lost) {
         try {
@@ -157,6 +162,14 @@ export async function runJobUnderLease(
   if (lost) {
     options.log(`[runner] ${job.name} lost its lease during the run; its remaining work was abandoned`);
     return { ran: true, status: "lost" };
+  }
+
+  if (outcome.error instanceof RunnerStoppingError) {
+    // Neither a success nor a failure: leave the schedule as it was, so
+    // whichever instance runs next picks the job up straight away.
+    options.log(`[runner] ${job.name} stopped early: the runner is shutting down`);
+    releaseJobLease(db, job.name, options.owner);
+    return { ran: true, status: "stopped" };
   }
 
   const error = outcome.error === null ? null : describe(outcome.error);

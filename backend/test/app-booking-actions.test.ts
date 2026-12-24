@@ -1,3 +1,4 @@
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 /**
  * Story 3.6's own routes (`POST /bookings/:id/{complete,approve,release,
  * dispute}`, `POST /admin/bookings/:id/resolve`, `GET /admin/disputes`),
@@ -45,8 +46,8 @@ function buildFakeTransactionXdr(): { xdr: string; hash: string } {
  * `app-money-assertion.test.ts`'s own job; complete/approve simply ignore
  * the extra header. */
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
-  const assertionToken = await issueMoneyAssertionToken(walletAddress);
+  const token = await sessionJwt(walletAddress);
+  const assertionToken = await sessionAssertion(walletAddress);
   return { authorization: `Bearer ${token}`, "x-pactly-assertion": assertionToken, "content-type": "application/json" };
 }
 
@@ -911,6 +912,67 @@ test("POST /bookings/:id/decline: 200 for the shop, 404 for another shop, 409 on
     });
     assert.equal(lockedResponse.status, 409);
     assert.equal(((await lockedResponse.json()) as { code: string }).code, "BOOKING_STATE");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/reconcile reaches the native reconciler for a native-contract booking", async () => {
+  const result = openTestDatabase();
+  try {
+    const clientWalletAddress = "GCLIENTNATIVERECONCILE";
+    const providerWalletAddress = "GPROVIDERNATIVERECONCILE";
+    const tokenAddress = "CTOKENNATIVERECONCILE";
+    const providerProfileId = await seedProviderProfile(result, { walletAddress: providerWalletAddress });
+    const bookingId = await seedBooking(result, {
+      providerProfileId,
+      clientWalletAddress,
+      tokenAddress,
+      depositAmount: "1000000",
+      cancelDeadline: 1_800_000_000,
+    });
+    const nativeContractId = "CNATIVECONTRACTRECONCILE";
+    await updateEscrowContractId(result.db, bookingId, nativeContractId);
+    const booking = await getBookingById(result.db, bookingId);
+
+    let nativeReads = 0;
+    let trustlessReads = 0;
+    const app = createApp(result.db, {
+      escrowAdapter: fakeEscrowAdapter(),
+      nativeContractId,
+      nativeReconcilerRead: async (ids) => {
+        nativeReads += 1;
+        return new Map(
+          ids.map((id) => [
+            id,
+            {
+              status: "found" as const,
+              booking: {
+                client: clientWalletAddress,
+                professional: providerWalletAddress,
+                token: tokenAddress,
+                amount: "1000000",
+                cancelDeadline: booking?.cancelDeadline ?? 1_800_000_000,
+                state: "Locked" as const,
+              },
+            },
+          ]),
+        );
+      },
+      reconcilerListEscrows: async () => {
+        trustlessReads += 1;
+        return { data: [], hasMore: false, nextCursor: null };
+      },
+    });
+
+    const response = await app.request(`/bookings/${bookingId}/reconcile`, {
+      method: "POST",
+      headers: await authHeader(clientWalletAddress),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(nativeReads, 1);
+    assert.equal(trustlessReads, 0);
+    assert.equal((await getBookingById(result.db, bookingId))?.escrowState, "locked");
   } finally {
     closeDatabase(result);
   }

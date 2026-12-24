@@ -7,6 +7,7 @@
  * shop's status. Same client can report a shop once per day.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@stellar/stellar-sdk";
@@ -55,14 +56,14 @@ test("Submit report successfully, and an admin can list it", async () => {
     const app = createApp(result.db);
     const providerId = await seedApprovedProvider(result, { displayName: "Test Shop", title: "Test Service" });
     const clientWallet = Keypair.random().publicKey();
-    const clientToken = await issuePactlyJwt(clientWallet);
+    const clientToken = await sessionJwt(clientWallet);
 
     const reportRes = await report(app, providerId, clientToken, "This shop listing looks incorrect");
     assert.equal(reportRes.status, 201);
     const reportData = (await reportRes.json()) as { reportId: string };
     assert.equal(typeof reportData.reportId, "string");
 
-    const adminToken = await issuePactlyJwt(TEST_ADMIN_WALLET);
+    const adminToken = await sessionJwt(TEST_ADMIN_WALLET);
     const listRes = await app.request("/admin/shop-reports", {
       headers: { authorization: `Bearer ${adminToken}` },
     });
@@ -91,7 +92,7 @@ test("Empty or whitespace-only reason is rejected", async () => {
   try {
     const app = createApp(result.db);
     const providerId = await seedApprovedProvider(result);
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     for (const reason of ["", "   "]) {
       const res = await report(app, providerId, clientToken, reason);
@@ -109,7 +110,7 @@ test("Reason over 500 chars is rejected", async () => {
   try {
     const app = createApp(result.db);
     const providerId = await seedApprovedProvider(result);
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     const res = await report(app, providerId, clientToken, "a".repeat(501));
     assert.equal(res.status, 400);
@@ -124,7 +125,7 @@ test("Report against missing shop returns 404", async () => {
   const result = openTestDatabase();
   try {
     const app = createApp(result.db);
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     const res = await report(app, "nonexistent-shop-id", clientToken, "This shop looks suspicious");
     assert.equal(res.status, 404);
@@ -145,7 +146,7 @@ test("Report against unapproved shop returns 404", async () => {
       displayName: "Unapproved Shop",
       isApproved: false,
     });
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     const res = await report(app, providerId, clientToken, "This shop looks suspicious");
     assert.equal(res.status, 404);
@@ -161,7 +162,7 @@ test("Same client cannot report same shop within 24 hours (rate limit)", async (
   try {
     const app = createApp(result.db);
     const providerId = await seedApprovedProvider(result);
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     const firstRes = await report(app, providerId, clientToken, "First report");
     assert.equal(firstRes.status, 201);
@@ -190,7 +191,7 @@ test("Admin can list reports, newest first", async () => {
       displayName: "Shop Two",
       isApproved: true,
     });
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
 
     const firstRes = await report(app, provider1Id, clientToken, "First report");
     assert.equal(firstRes.status, 201);
@@ -204,7 +205,7 @@ test("Admin can list reports, newest first", async () => {
     const secondRes = await report(app, provider2Id, clientToken, "Second report");
     assert.equal(secondRes.status, 201);
 
-    const adminToken = await issuePactlyJwt(TEST_ADMIN_WALLET);
+    const adminToken = await sessionJwt(TEST_ADMIN_WALLET);
     const listRes = await app.request("/admin/shop-reports", {
       headers: { authorization: `Bearer ${adminToken}` },
     });
@@ -237,7 +238,7 @@ test("Shop status unchanged after report", async () => {
     };
     assert.equal(beforeData.isApproved, true);
 
-    const clientToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const clientToken = await sessionJwt(Keypair.random().publicKey());
     const reportRes = await report(app, providerId, clientToken, "Suspicious listing");
     assert.equal(reportRes.status, 201);
 
@@ -260,7 +261,7 @@ test("Non-admin cannot access admin endpoint", async () => {
   const result = openTestDatabase();
   try {
     const app = createApp(result.db);
-    const userToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const userToken = await sessionJwt(Keypair.random().publicKey());
 
     const res = await app.request("/admin/shop-reports", {
       headers: { authorization: `Bearer ${userToken}` },

@@ -15,6 +15,7 @@ import { closeDatabase, openTestDatabase, seedBooking, seedCategory, seedProvide
 function downgradeToBeforeStaff(sqlite: ReturnType<typeof openTestDatabase>["sqlite"]): void {
   sqlite.pragma("foreign_keys = OFF");
   sqlite.exec(`DROP INDEX IF EXISTS availability_slots_member_start`);
+  sqlite.exec(`DROP INDEX IF EXISTS idx_bookings_staff_id`);
   sqlite.exec(`ALTER TABLE bookings DROP COLUMN staff_id`);
   sqlite.exec(`CREATE TABLE availability_slots_copy AS SELECT id, provider_profile_id, starts_at, withdrawn_at, created_at FROM availability_slots`);
   sqlite.exec(`DROP TABLE availability_slots`);

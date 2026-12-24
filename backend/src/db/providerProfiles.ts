@@ -294,18 +294,19 @@ export interface ProviderProfileSuspension {
   reason: string;
 }
 
-export async function setProviderProfileSuspension(
-  db: Db,
+export function setProviderProfileSuspensionSync(
+  db: DbOrTx,
   id: string,
   suspension: ProviderProfileSuspension | null,
-): Promise<void> {
-  const result = await db
+): void {
+  const result = db
     .update(providerProfiles)
     .set({
       suspendedAt: suspension?.suspendedAt ?? null,
       suspensionReason: suspension?.reason ?? null,
     })
-    .where(eq(providerProfiles.id, id));
+    .where(eq(providerProfiles.id, id))
+    .run();
   if (result.changes === 0) {
     throw new TypeError(`No provider profile exists with id "${id}"`);
   }

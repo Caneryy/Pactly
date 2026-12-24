@@ -262,6 +262,7 @@ export function BookingPage() {
   const intakeEditable =
     Boolean(hold) && !isLocked && booking.data?.escrowState == null && !booking.data?.deploySubmitted;
   const lockBlockedReason = intakeEditable ? describeLockBlock(intakeAnswers) : undefined;
+  const [lockShortfall, setLockShortfall] = useState<string | undefined>();
 
   async function saveIntakeAnswers(answers: Record<string, string>): Promise<void> {
     if (!hold || !session) return;
@@ -632,16 +633,25 @@ export function BookingPage() {
         return { fatal: true, message: "This hold has expired. The slot may already be taken again." };
       }
       if (error.code === "SHORT_DEPOSIT") {
-        const details = error.details as { receivedAmount?: string; requiredAmount?: string; asset?: string } | undefined;
+        const details = error.details as {
+          receivedAmount?: string;
+          requiredAmount?: string;
+          asset?: string;
+          fiatAmount?: string;
+          fiatAsset?: string;
+        } | undefined;
         if (details?.receivedAmount && details?.requiredAmount && details?.asset) {
           const received = formatMoney(details.receivedAmount, details.asset);
           const required = formatMoney(details.requiredAmount, details.asset);
+          const fiat = details.fiatAmount
+            ? ` The bank transfer was ${details.fiatAmount}${details.fiatAsset ? ` ${details.fiatAsset}` : ""}.`
+            : "";
           return {
-            fatal: true,
-            message: `The anchor transfer credited ${received} but this booking requires ${required}. The hold remains — you can retry once you've topped up.`,
+            fatal: false,
+            message: `This wallet holds ${received} and this booking requires ${required}.${fiat} The hold remains — you can retry once you've topped up.`,
           };
         }
-        return { fatal: true, message: error.message || "The anchor transfer did not credit enough." };
+        return { fatal: false, message: error.message || "The wallet does not hold enough USDC for this deposit." };
       }
       return { fatal: true, message: error.message || "Connection dropped. Your deposit is untouched." };
     }
@@ -676,6 +686,13 @@ export function BookingPage() {
     if (error instanceof ApiError && error.code === "DEPOSIT_LANDED") {
       setPendingSignature(undefined);
       setPhase("reconciling");
+      return;
+    }
+    if (error instanceof ApiError && error.code === "SHORT_DEPOSIT") {
+      const described = describeError(error);
+      setLockShortfall(described.message);
+      setFlowNotice(described.message);
+      setPhase("idle");
       return;
     }
     const described = describeError(error);
@@ -731,6 +748,7 @@ export function BookingPage() {
     inFlightRef.current = true;
     setFlowNotice(undefined);
     setFlowFatalError(undefined);
+    setLockShortfall(undefined);
     setEscrowUnavailable(false);
     try {
       if (!engineRef.current.deploySubmittedAtMs) {
@@ -846,7 +864,7 @@ export function BookingPage() {
     setPhase("awaiting-fund-signature");
     let signedFundXdr: string;
     try {
-      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress);
+      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress, assertionToken);
     } catch {
       setPendingSignature(undefined);
       setPhase("deployed");
@@ -1115,8 +1133,8 @@ export function BookingPage() {
   }
 
   const localReceived = localDeposit?.status === "received";
-  // "Lock with Pactly" only ever appears once the bank transfer is in.
-  const showLock = Boolean(hold) && localReceived;
+  // A client who already holds the USDC can lock without a bank transfer.
+  const showLock = Boolean(hold);
   // Once the bank transfer is moving or in, the hold is no longer the
   // client's to give back from this screen.
   const canCancelHold = phase === "idle" && !localReceived && localDeposit?.status !== "paying";
@@ -1364,6 +1382,7 @@ export function BookingPage() {
                         depositAmount={hold?.deposit.amount}
                         disabled={lockInFlight}
                         blockedReason={lockBlockedReason}
+                        shortfallReason={lockShortfall}
                         onClick={() => void runLockFlow()}
                         onOpenWalletAgain={() => void retryPendingSignature()}
                       />
@@ -1443,6 +1462,7 @@ export function BookingPage() {
                   depositAmount={hold?.deposit.amount}
                   disabled={lockInFlight}
                   blockedReason={lockBlockedReason}
+                  shortfallReason={lockShortfall}
                   onClick={() => void runLockFlow()}
                   onOpenWalletAgain={() => void retryPendingSignature()}
                 />

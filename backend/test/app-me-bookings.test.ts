@@ -10,6 +10,7 @@
  * from returning `cancelDeadline` itself, so it gets no separate test.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -26,7 +27,7 @@ import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile } fro
 const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE00000000000000000000000000000000000000000" }) };
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}` };
 }
 

@@ -68,7 +68,7 @@ test("chain of custody: challenge issued -> signed by the named wallet -> verifi
     const verified = await verifyPactlyChallenge(result.db, signedXdr);
     assert.equal(verified.walletAddress, wallet.publicKey());
 
-    const token = await issuePactlyJwt(verified.walletAddress);
+    const token = await issuePactlyJwt(verified.walletAddress, { sessionId: "unit-session" });
     const session = await verifyPactlyJwt(token);
     assert.equal(session.walletAddress, wallet.publicKey());
   } finally {
@@ -183,7 +183,7 @@ test("two different wallets' challenges do not collide in the replay guard", asy
 
 test("issuePactlyJwt + verifyPactlyJwt round-trips the wallet address", async () => {
   const wallet = Keypair.random();
-  const token = await issuePactlyJwt(wallet.publicKey());
+  const token = await issuePactlyJwt(wallet.publicKey(), { sessionId: "unit-session" });
   const session = await verifyPactlyJwt(token);
   assert.equal(session.walletAddress, wallet.publicKey());
 });
@@ -191,16 +191,16 @@ test("issuePactlyJwt + verifyPactlyJwt round-trips the wallet address", async ()
 test("verifyPactlyJwt rejects an expired JWT", async () => {
   const wallet = Keypair.random();
   const issuedAt = new Date("2026-01-01T00:00:00Z");
-  const token = await issuePactlyJwt(wallet.publicKey(), { now: () => issuedAt });
+  const token = await issuePactlyJwt(wallet.publicKey(), { now: () => issuedAt, sessionId: "unit-session" });
 
   const wellPastExpiry = () => new Date(issuedAt.getTime() + 2 * 3600 * 1000); // 2h later; TTL is 1h.
   await assert.rejects(() => verifyPactlyJwt(token, { now: wellPastExpiry }), PactlyJwtError);
 });
 
-test("verifyPactlyJwt rejects a tampered JWT (payload altered after signing) with the same shape as an expired one", async () => {
+test("verifyPactlyJwt rejects tampered and expired JWTs", async () => {
   const wallet = Keypair.random();
   const issuedAt = new Date("2026-01-01T00:00:00Z");
-  const token = await issuePactlyJwt(wallet.publicKey(), { now: () => issuedAt });
+  const token = await issuePactlyJwt(wallet.publicKey(), { now: () => issuedAt, sessionId: "unit-session" });
 
   const [header, payload, signature] = token.split(".");
   const decodedPayload = JSON.parse(Buffer.from(payload ?? "", "base64url").toString("utf8")) as Record<string, unknown>;
@@ -224,11 +224,19 @@ test("verifyPactlyJwt rejects a tampered JWT (payload altered after signing) wit
   assert.ok(tamperedError instanceof PactlyJwtError);
   assert.ok(expiredError instanceof PactlyJwtError);
   assert.equal((tamperedError as Error).name, (expiredError as Error).name);
-  assert.equal((tamperedError as Error).message, (expiredError as Error).message);
+  // Same message either way; only an expired token carries the jose cause
+  // that `requirePactlyAuth` turns into `session_expired`.
+  assert.ok((expiredError as Error).cause);
+  assert.equal((tamperedError as Error).cause, undefined);
 });
 
 test("verifyPactlyJwt rejects a missing token", async () => {
   await assert.rejects(() => verifyPactlyJwt(""), PactlyJwtError);
+});
+
+test("verifyPactlyJwt rejects a signed pre-change token without a session id", async () => {
+  const token = await issuePactlyJwt(Keypair.random().publicKey());
+  await assert.rejects(() => verifyPactlyJwt(token), PactlyJwtError);
 });
 
 test("verifyPactlyJwt rejects a token signed with the wrong secret", async () => {

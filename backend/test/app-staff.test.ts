@@ -8,7 +8,6 @@ import { eq } from "drizzle-orm";
 import { Keypair } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
-import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { getBookingById, updateEscrowState } from "../src/db/bookings.js";
 import { shopStaff } from "../src/db/schema.js";
@@ -19,7 +18,7 @@ import {
   holdSlot,
   type HoldSlotResult,
 } from "../src/services/booking.js";
-import { closeDatabase, openTestDatabase, seedCategory, seedProviderProfile } from "./helpers.js";
+import { closeDatabase, openTestDatabase, seedCategory, seedProviderProfile, sessionJwt } from "./helpers.js";
 
 const USDC_DEPS = { resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE" }) as never };
 const HOUR = 3600;
@@ -33,7 +32,7 @@ async function world(shop: { bufferMinutes?: number } = {}) {
   const categoryId = await seedCategory(result);
   const shopWallet = Keypair.random().publicKey();
   const providerId = await seedProviderProfile(result, { categoryId, isApproved: true, walletAddress: shopWallet, displayName: "Salon", ...shop });
-  const shopToken = await issuePactlyJwt(shopWallet);
+  const shopToken = await sessionJwt(shopWallet);
   const call = (method: string, path: string, token: string | null, body?: unknown) =>
     app.request(path, {
       method,
@@ -199,14 +198,14 @@ test("a staff wallet reads only its own member's bookings, read-only and without
     for (const member of [a, b]) await replaceFutureSlots(w.result.db, w.providerId, [at()], undefined, member);
     const mine = await w.hold(a, at());
     await w.hold(b, at());
-    const token = await issuePactlyJwt(wallet);
+    const token = await sessionJwt(wallet);
     const res = await w.call("GET", "/me/staff/bookings", token);
     const list = ((await res.json()) as { bookings: Array<Record<string, unknown>> }).bookings;
     assert.equal(list.length, 1);
     assert.equal(list[0]!.id, mine.bookingId);
     assert.equal(list[0]!.staffName, "Ayse");
     assert.ok(!("clientWalletAddress" in list[0]!) && !("clientEmail" in list[0]!));
-    const stranger = await issuePactlyJwt(Keypair.random().publicKey());
+    const stranger = await sessionJwt(Keypair.random().publicKey());
     assert.deepEqual(((await (await w.call("GET", "/me/staff/bookings", stranger)).json()) as { bookings: unknown[] }).bookings, []);
     assert.equal((await w.call("GET", "/me/staff/bookings", null)).status, 401);
     for (const [method, path] of [["PATCH", `/me/provider/staff/${a}`], ["POST", "/me/provider/staff"], ["GET", "/me/provider/bookings"]] as const) {

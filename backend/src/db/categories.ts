@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 
-import type { Db } from "./client.js";
+import type { Db, DbOrTx } from "./client.js";
 import { categories } from "./schema.js";
 
 export type CategoryRow = typeof categories.$inferSelect;
@@ -29,16 +29,16 @@ export async function listVisibleCategories(db: Db): Promise<CategoryRow[]> {
 }
 
 /** Story 5.8: creates a new category with the given name and slug. */
-export async function insertCategory(db: Db, values: { id: string; name: string; slug: string }): Promise<void> {
-  await db.insert(categories).values({
+export function insertCategorySync(db: DbOrTx, values: { id: string; name: string; slug: string }): void {
+  db.insert(categories).values({
     id: values.id,
     name: values.name,
     slug: values.slug,
     visible: true,
-  });
+  }).run();
 }
 
 /** Story 5.8: toggles a category's visibility. */
-export async function updateCategoryVisibility(db: Db, id: string, visible: boolean): Promise<void> {
-  await db.update(categories).set({ visible }).where(eq(categories.id, id));
+export function updateCategoryVisibilitySync(db: DbOrTx, id: string, visible: boolean): void {
+  db.update(categories).set({ visible }).where(eq(categories.id, id)).run();
 }

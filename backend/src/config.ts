@@ -86,6 +86,29 @@ function optionalList(name: string, fallback: string): string[] {
     .filter((item) => item.length > 0);
 }
 
+/** Vite's dev server, under both names a browser may use for it. */
+const LOCAL_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+function isLocalOrigin(origin: string): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname);
+}
+
+/** Origins of other sites that may call the API: the variable's own list, or
+ * the passkey origins when it is not set. Local origins count only while the
+ * passkey relying party is `localhost`. */
+function allowedOrigins(name: string, passkeyRpId: string, passkeyRpOrigins: string[]): string[] {
+  const origins = optionalList(name, passkeyRpOrigins.join(",")).map((value) => {
+    const url = URL.canParse(value) ? new URL(value) : undefined;
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.href !== `${url.origin}/`) {
+      throw new ConfigError(`Environment variable ${name} must list origins such as https://app.example, got "${value}"`);
+    }
+    return url.origin;
+  });
+  return passkeyRpId === "localhost"
+    ? [...new Set([...origins, ...LOCAL_ORIGINS])]
+    : [...new Set(origins)].filter((origin) => !isLocalOrigin(origin));
+}
+
 /** An optional positive integer, falling back to `fallback` when absent or
  * empty -- for the rate-limit knobs, so an existing `.env` keeps booting. */
 function optionalPositiveInt(name: string, fallback: number): number {
@@ -103,6 +126,13 @@ function optionalBoolean(name: string, fallback: boolean): boolean {
   if (raw === "true" || raw === "1") return true;
   if (raw === "false" || raw === "0") return false;
   throw new ConfigError(`Environment variable ${name} must be true or false, got "${raw}"`);
+}
+
+/** An optional path, resolved against backend/ when relative; `""` when unset. */
+function optionalPath(name: string): string {
+  const value = optional(name, "");
+  if (value === "") return "";
+  return isAbsolute(value) ? value : resolve(backendDir, value);
 }
 
 function databasePath(name: string): string {
@@ -177,23 +207,70 @@ export interface Config {
   /** Every origin a passkey ceremony may be completed from (scheme + host
    * + port) -- `http://localhost:5173` in dev; a comma list is allowed. */
   passkeyRpOrigins: string[];
-  /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
-  passkeyRelayerBaseUrl: string;
+  /** Other sites that may call the API from a browser (`http/cors.ts`).
+   * The app's own origin does not need to be listed. */
+  allowedOrigins: string[];
   passkeyWalletWasmHash: string;
-  passkeyRelayerApiKey: string;
+  passkeyDeployFactory: string;
+  passkeySponsoredCalls: string[];
+  passkeySponsorSecret: string;
+  passkeySponsorMaxFee: number;
+  passkeySponsorDailyBudget: number;
+  rateLimitSponsorDeployMax: number;
+  rateLimitSponsorWalletMax: number;
   /** Per-IP request limits (`http/rateLimit.ts`). Discovery covers the
    * public browse/search/profile reads; booking covers `/bookings/...` and
    * `/me/bookings`, with a higher default because a booking page polls. */
   rateLimitWindowSeconds: number;
+  idempotencyRetentionSeconds: number;
   rateLimitDiscoveryMax: number;
   rateLimitBookingMax: number;
   /** Take the client IP from `X-Forwarded-For`. Defaults on under Vercel
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** `native` selects the Pactly contract adapter. Anything else leaves the
+   * TTL keeper idle, which is the current Trustless Work deployment. */
+  escrowProvider: string;
+  /** Secret of the operations account that pays TTL extensions. Empty
+   * disables the keeper. Never a user's key. */
+  escrowOpsSecret: string;
+  /** Extend an entry once its live-until is within this many ledgers. */
+  ttlMarginLedgers: number;
+  /** Ledger-entry reads per keeper batch. */
+  ttlBatchSize: number;
+  /** Maximum bookings one keeper tick will touch. */
+  ttlTickCeiling: number;
+  /** Per-call Trustless Work timeout. */
+  trustlessWorkTimeoutMs: number;
+  /** Extra attempts after the first for an idempotent Trustless Work read. */
+  trustlessWorkReadRetries: number;
+  /** Consecutive availability failures that open the breaker. */
+  trustlessWorkBreakerThreshold: number;
+  /** How long the breaker stays open before a single probe. */
+  trustlessWorkBreakerOpenMs: number;
+  /** Serverless reconcile is skipped when one completed within this window. */
+  trustlessWorkReconcileMinIntervalMs: number;
+  /** Maximum `listEscrows` pages followed in one reconcile pass. */
+  trustlessWorkListMaxPages: number;
+  /** Issue #263: where the runner writes rotating online backups. Empty
+   * (the default) turns scheduled backups off; a relative path is resolved
+   * against backend/. */
+  backupDir: string;
+  backupIntervalMinutes: number;
+  /** How many rotating backups to keep; older ones are pruned. */
+  backupKeep: number;
+  /** How often the runner re-checks the database's integrity (it is also
+   * checked once at startup). */
+  integrityCheckIntervalMinutes: number;
+  /** How long a write waits for another connection's lock (ms). */
+  sqliteBusyTimeoutMs: number;
+  pactlySessionIdleSeconds: number;
 }
 
 function loadConfig(): Config {
+  const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
+  const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
   return {
     backendPort: port("BACKEND_PORT"),
     stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
@@ -210,15 +287,39 @@ function loadConfig(): Config {
     databasePath: databasePath("DATABASE_PATH"),
     custodialEncryptionKey: optional("PACTLY_CUSTODIAL_ENCRYPTION_KEY", ""),
     friendbotUrl: optional("FRIENDBOT_URL", "https://friendbot.stellar.org"),
-    passkeyRpId: optional("PACTLY_RP_ID", "localhost"),
-    passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
-    passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
+    passkeyRpId,
+    passkeyRpOrigins,
+    allowedOrigins: allowedOrigins("PACTLY_ALLOWED_ORIGINS", passkeyRpId, passkeyRpOrigins),
     passkeyWalletWasmHash: optional("PASSKEY_WALLET_WASM_HASH", "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e").toLowerCase(),
-    passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
+    passkeyDeployFactory: optional("PASSKEY_DEPLOY_FACTORY", "GC2C7AWLS2FMFTQAHW3IBUB4ZXVP4E37XNLEF2IK7IVXBB6CMEPCSXFO"),
+    passkeySponsoredCalls: optionalList("PASSKEY_SPONSORED_CALLS", ""),
+    passkeySponsorSecret: optional("PASSKEY_SPONSOR_SECRET", ""),
+    passkeySponsorMaxFee: optionalPositiveInt("PASSKEY_SPONSOR_MAX_FEE", 5_000_000),
+    passkeySponsorDailyBudget: optionalPositiveInt("PASSKEY_SPONSOR_DAILY_BUDGET", 100_000_000),
+    rateLimitSponsorDeployMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_IP_MAX", 6),
+    rateLimitSponsorWalletMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_WALLET_MAX", 12),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),
+    idempotencyRetentionSeconds: optionalPositiveInt("PACTLY_IDEMPOTENCY_RETENTION_SECONDS", 86400),
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
+    escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
+    ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
+    ttlBatchSize: optionalPositiveInt("ESCROW_TTL_BATCH_SIZE", 50),
+    ttlTickCeiling: optionalPositiveInt("ESCROW_TTL_TICK_CEILING", 400),
+    trustlessWorkTimeoutMs: optionalPositiveInt("TRUSTLESS_WORK_TIMEOUT_MS", 10_000),
+    trustlessWorkReadRetries: optionalPositiveInt("TRUSTLESS_WORK_READ_RETRIES", 2),
+    trustlessWorkBreakerThreshold: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_THRESHOLD", 5),
+    trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
+    trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
+    trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
+    backupDir: optionalPath("PACTLY_BACKUP_DIR"),
+    backupIntervalMinutes: optionalPositiveInt("PACTLY_BACKUP_INTERVAL_MINUTES", 60),
+    backupKeep: optionalPositiveInt("PACTLY_BACKUP_KEEP", 24),
+    integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
+    sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
+    pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
   };
 }
 

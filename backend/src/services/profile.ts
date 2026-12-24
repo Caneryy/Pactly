@@ -23,7 +23,7 @@ import {
   listApprovedProviderProfiles,
   listApprovedProviderProfilesForDiscover,
   setProviderProfileBookingsPaused,
-  setProviderProfileSuspension,
+  setProviderProfileSuspensionSync,
   updateProviderProfileRules,
   updateProviderProfileText as persistProviderProfileText,
   updateProviderProfileTimezone,
@@ -37,6 +37,7 @@ import {
 } from "../db/availabilitySlots.js";
 import { listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
 import { getCategoryById, getCategoryBySlug, listCategories, listVisibleCategories, type CategoryRow } from "../db/categories.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
 import { providerProfiles } from "../db/schema.js";
 import {
@@ -1005,6 +1006,7 @@ export async function suspendProviderProfile(
   db: Db,
   id: string,
   reason: string,
+  adminWallet: string,
   now: number = Date.now(),
 ): Promise<ProviderProfileView> {
   const profile = await loadProfileOrThrow(db, id);
@@ -1014,16 +1016,32 @@ export async function suspendProviderProfile(
       reason: `Give a reason between 1 and ${MAX_SUSPENSION_REASON} characters.`,
     });
   }
-  await setProviderProfileSuspension(db, profile.id, { suspendedAt: now, reason: cleanReason });
+  auditedTransaction(db, (tx) => {
+    setProviderProfileSuspensionSync(tx, profile.id, { suspendedAt: now, reason: cleanReason });
+    appendAuditEntrySync(tx, {
+      actorWallet: adminWallet,
+      role: "admin",
+      action: "admin.suspend-provider",
+      target: { type: "provider", id: profile.id },
+    });
+  });
   return getOwnProviderProfile(db, profile.walletAddress);
 }
 
 /** `POST /admin/providers/:id/unsuspend`: clears the suspension (and its
  * reason), putting the shop back into discovery unchanged. Idempotent --
  * unsuspending a shop that is not suspended is a no-op. */
-export async function unsuspendProviderProfile(db: Db, id: string): Promise<ProviderProfileView> {
+export async function unsuspendProviderProfile(db: Db, id: string, adminWallet: string): Promise<ProviderProfileView> {
   const profile = await loadProfileOrThrow(db, id);
-  await setProviderProfileSuspension(db, profile.id, null);
+  auditedTransaction(db, (tx) => {
+    setProviderProfileSuspensionSync(tx, profile.id, null);
+    appendAuditEntrySync(tx, {
+      actorWallet: adminWallet,
+      role: "admin",
+      action: "admin.unsuspend-provider",
+      target: { type: "provider", id: profile.id },
+    });
+  });
   return getOwnProviderProfile(db, profile.walletAddress);
 }
 

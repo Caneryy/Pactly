@@ -4,6 +4,7 @@
  * here -- update the description and assert the price is unchanged.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -28,7 +29,7 @@ const EDIT = {
 };
 
 async function headers(wallet: string): Promise<Record<string, string>> {
-  return { authorization: `Bearer ${await issuePactlyJwt(wallet)}`, "content-type": "application/json" };
+  return { authorization: `Bearer ${await sessionJwt(wallet)}`, "content-type": "application/json" };
 }
 
 test("an approved provider edits description/title/languages/session length; the price is unchanged", async () => {
