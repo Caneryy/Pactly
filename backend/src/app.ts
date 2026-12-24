@@ -16,7 +16,6 @@ import { resolve as resolvePath } from "node:path";
 import { Hono } from "hono";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
-import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { bodyLimit } from "hono/body-limit";
@@ -194,6 +193,7 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
+import { corsAllowlist } from "./http/cors.js";
 import { applyRateLimits, discoveryRateLimit, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
 import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
 import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
@@ -425,6 +425,11 @@ export interface CreateAppOptions {
   reconcilerListEscrows?: ReconcilerDeps["listEscrows"];
   /** Overrides the platform-role check for manual reconcile tests. */
   reconcilerPlatformAddress?: string;
+  /** Native contract id used to dispatch the manual reconcile route.
+   * Defaults to `ESCROW_CONTRACT_ID`. */
+  nativeContractId?: string;
+  /** Overrides the native reconciler's batch getter for route tests. */
+  nativeReconcilerRead?: import("./chain/reconciler.js").ReadNativeBookings;
   /** Story 3.7: overrides `POST /bookings/:id/balance/pay`'s own network
    * seams (how the client's account is loaded, how the USDC asset is
    * resolved) -- same "inject the network access" discipline as
@@ -472,13 +477,32 @@ export interface CreateAppOptions {
   /** Issue #360: the embeddable widget. `loadEmbedHtml` returns the built
    * `embed.html` (defaults to fetching it from the first `PACTLY_RP_ORIGIN`). */
   embed?: { loadEmbedHtml?: () => Promise<string> };
+  /** Issue #331: once this returns `true`, every request -- `/health`
+   * included -- is answered 503 with `Retry-After`. */
+  isShuttingDown?: () => boolean;
   idempotency?: IdempotencyOptions;
   /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
   passkeySponsorAvailable?: boolean;
   submitSponsoredWallet?: typeof submitPasskeyKitXdr;
   walletLoginDeps?: WalletLoginDeps;
   walletLoginAvailable?: boolean;
+  /** Overrides `config.allowedOrigins` and `config.trustProxy` (tests). */
+  allowedOrigins?: string[];
+  trustProxy?: boolean;
 }
+
+/** TLS usually ends at a proxy, whose word counts only when it is trusted. */
+function servedOverHttps(c: Context, trustProxy: boolean): boolean {
+  if (trustProxy) {
+    const forwarded = c.req.header("X-Forwarded-Proto")?.split(",")[0]?.trim();
+    if (forwarded) return forwarded === "https";
+  }
+  return new URL(c.req.url).protocol === "https:";
+}
+
+/** Seconds a client should wait before retrying a request refused during
+ * shutdown: about how long a restart takes. */
+const SHUTDOWN_RETRY_AFTER_SECONDS = 10;
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
   bindTrustlessWorkCircuit(db);
@@ -559,30 +583,21 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     return c.html(html);
   });
 
-  // Security headers middleware -- sets three API headers (AC1) and ensures
-  // no wildcard CORS origin (AC3). Runs before every route.
+  // Security headers on every response. The API only ever answers with data,
+  // so its own policy lets a browser load nothing from it.
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
+    c.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    if (servedOverHttps(c, options.trustProxy ?? config.trustProxy)) {
+      c.header("Strict-Transport-Security", "max-age=31536000");
+    }
   });
 
-  // CORS middleware -- allows same-origin requests and never sets a wildcard
-  // origin (AC3). In development, allows localhost; in production, only the
-  // request's own origin if it matches the deployed app pattern (Vercel).
-  app.use("*", cors({
-    origin: (origin) => {
-      // Allow localhost for development, or any origin that looks like a
-      // Vercel deployment. Never return "*" (AC3).
-      if (!origin) return "http://localhost:5173";
-      if (origin.includes("localhost") || origin.includes("127.0.0.1")) return origin;
-      if (origin.includes("vercel.app") || origin.match(/https?:\/\/[^/]+\.vercel\.app$/)) return origin;
-      // For any other origin, echo it back (same-origin) -- never "*"
-      return origin;
-    },
-    credentials: true,
-  }));
+  // Runs inside the header middleware above, so preflights get those too.
+  app.use("*", corsAllowlist(options.allowedOrigins ?? config.allowedOrigins));
 
   // Every route above handles its own typed failures and returns the
   // `{code, message}` envelope itself; this is only the backstop for a
@@ -591,6 +606,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   app.onError((error, c) => {
     console.error("[app] unhandled error", error);
     return c.json({ code: "internal_error", message: "Something went wrong. Please try again." }, 500);
+  });
+
+  // Refuses work the process may not live long enough to finish. Requests
+  // already past this point are waited for before the database closes.
+  app.use("*", async (c, next) => {
+    if (!options.isShuttingDown?.()) return next();
+    c.header("Retry-After", String(SHUTDOWN_RETRY_AFTER_SECONDS));
+    if (c.req.path === "/health") return c.json({ status: "shutting_down" }, 503);
+    return c.json({ code: "SHUTTING_DOWN", message: "Pactly is restarting. Please try again in a moment." }, 503);
   });
 
   applyRateLimits(app, rateLimit);
@@ -1977,15 +2001,28 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         );
       }
 
-      await runReconcilerOnce({
-        db,
-        bookingId,
-        now,
-        listEscrows: options.reconcilerListEscrows ?? realListEscrows(),
-        ...(options.reconcilerPlatformAddress !== undefined
-          ? { platformAddress: options.reconcilerPlatformAddress }
-          : {}),
-      });
+      const nativeContractId = options.nativeContractId ?? config.escrowContractId;
+      if (nativeContractId && booking.escrowContractId === nativeContractId) {
+        const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
+        const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
+        await runNativeReconcilerOnce({
+          db,
+          bookingId,
+          now,
+          nativeContractId,
+          readBookings: options.nativeReconcilerRead ?? liveReadNativeBookings(nativeContractId),
+        });
+      } else {
+        await runReconcilerOnce({
+          db,
+          bookingId,
+          now,
+          listEscrows: options.reconcilerListEscrows ?? realListEscrows(),
+          ...(options.reconcilerPlatformAddress !== undefined
+            ? { platformAddress: options.reconcilerPlatformAddress }
+            : {}),
+        });
+      }
       return c.json(await getBookingView(db, bookingId, c.get("walletAddress"), now));
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
