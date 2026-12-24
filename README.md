@@ -110,6 +110,12 @@ npm run dev                 # backend + frontend together
 - Backend: <http://localhost:3001/health> returns `{"status":"ok"}`.
 - Frontend: <http://localhost:5173> shows the landing page; <http://localhost:5173/discover> shows the Discover page with the seeded providers.
 
+#### Browser access and content security policy
+
+`PACTLY_ALLOWED_ORIGINS` lists the other sites that may call the API from a browser, as exact origins separated by commas (`https://app.example`). It defaults to `PACTLY_RP_ORIGIN`. An origin that is not listed gets no CORS headers. The app itself, preview deployments included, calls `/api` on its own origin and needs no entry. The local dev origins are allowed only while `PACTLY_RP_ID` is `localhost`.
+
+The page's policy is in `vercel.json`, and its hosts come from `frontend/src/wallet/endpoints.ts`. `npm run -w frontend build` fails if the two differ, or if the built page has an inline script the policy does not list, and prints the policy to use. If the build environment sets another `ANCHOR_HOME_DOMAIN`, the policy must name that host.
+
 The backend reads every variable once in `backend/src/config.ts` and exits, naming the variable, if one is missing from `.env`.
 
 #### Audit log
