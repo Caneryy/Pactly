@@ -10,6 +10,7 @@ import type {
   AdminDisputesResponse,
   BalancePaymentBuildResponse,
   BalancePaymentSubmitResponse,
+  BalanceSwapBuildResponse,
   BookingView,
   CategoriesResponse,
   CloseProviderDateResponse,
@@ -602,6 +603,18 @@ export function buildBalancePayment(bookingId: string, session: Session): Promis
 
 export function submitBalancePayment(bookingId: string, signedXdr: string, session: Session): Promise<BalancePaymentSubmitResponse> {
   return apiPost<BalancePaymentSubmitResponse>(`/bookings/${bookingId}/balance/submit`, { signedXdr }, session.token);
+}
+
+/** Issue #257: quotes a strict-receive path payment that converts an asset
+ * the client holds into USDC equal to the booking's missing balance. The
+ * caller drives this build -> sign -> submit pair, just like
+ * `buildBalancePayment`/`submitBalancePayment`. */
+export function buildBalanceSwap(
+  bookingId: string,
+  sourceAssets: Array<{ code: string; issuer: string }>,
+  session: Session,
+): Promise<BalanceSwapBuildResponse> {
+  return apiPost<BalanceSwapBuildResponse>(`/bookings/${bookingId}/balance/swap`, { sourceAssets }, session.token);
 }
 
 /** The shop declines an unlocked hold on its own slot. */

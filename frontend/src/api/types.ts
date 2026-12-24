@@ -545,6 +545,26 @@ export interface BalancePaymentBuildResponse {
   unsignedXdr: string;
 }
 
+/** `POST /bookings/:id/balance/swap`'s response -- the quoted strict-receive
+ * path that converts an asset the client holds into USDC equal to the
+ * booking's missing balance, plus the unsigned XDR the client signs before
+ * submitting. Mirrors `backend/src/payments/swap.ts`'s `SwapQuote` exactly. */
+export interface BalanceSwapBuildResponse {
+  /** The quoted path: the asset the client sends, the USDC they receive, the
+   * exact USDC amount, the slippage-padded max send amount, the intermediate
+   * conversion assets, and when the quote expires. */
+  quote: {
+    sourceAsset: { code: string; issuer: string };
+    destinationAsset: { code: string; issuer: string };
+    destinationAmount: string;
+    maxSendAmount: string;
+    path: Array<{ code: string; issuer: string }>;
+    expiresAt: number;
+  };
+  /** The unsigned strict-receive path payment XDR the client signs. */
+  unsignedXdr: string;
+}
+
 /** `POST /bookings/:id/balance/submit`'s response -- the confirmed,
  * on-chain transaction hash. */
 export interface BalancePaymentSubmitResponse {

@@ -810,6 +810,16 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_needs_reauth")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_needs_reauth INTEGER NOT NULL DEFAULT 0`);
   }
+  // Issue #257: the quoted strict-receive swap path for a booking's balance.
+  if (!hasColumn(sqlite, "bookings", "swap_quote_path")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN swap_quote_path TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "swap_max_send_amount")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN swap_max_send_amount TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "swap_expires_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN swap_expires_at INTEGER`);
+  }
   if (!hasColumn(sqlite, "cash_outs", "needs_reauth")) {
     sqlite.exec(`ALTER TABLE cash_outs ADD COLUMN needs_reauth INTEGER NOT NULL DEFAULT 0`);
   }

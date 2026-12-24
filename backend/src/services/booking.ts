@@ -40,7 +40,7 @@
  * function's own doc comment below.
  */
 import { randomBytes } from "node:crypto";
-import { TransactionBuilder } from "@stellar/stellar-sdk";
+import { Account, Asset, TransactionBuilder } from "@stellar/stellar-sdk";
 import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
 
 import { config } from "../config.js";
@@ -84,6 +84,7 @@ import {
   recordProviderCancellationCountedSync,
   setEscrowActionSubmittedAtSync,
   setBalancePaymentBuiltHashSync,
+  setSwapQuoteSync,
   setEscrowActionTxHashSync,
   setEscrowFundTxHashSync,
   setPendingDisputeSync,
@@ -136,6 +137,13 @@ import {
   type SubmitPaymentDeps,
 } from "../payments/stellar.js";
 import { PaymentUnavailableError } from "../payments/errors.js";
+import {
+  buildSwapTransaction,
+  defaultPathFinder,
+  quoteSwap,
+  type SwapPathFinder,
+  type SwapQuote,
+} from "../payments/swap.js";
 import { appendAuditEntrySync, auditedTransaction, type AuditAction, type AuditDetail } from "../db/auditLog.js";
 import type { Db, DbOrTx } from "../db/client.js";
 import { BALANCE_STATES, type BalanceState, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "../db/schema.js";
@@ -2070,6 +2078,137 @@ export async function buildBalancePayment(
     });
   });
   return { unsignedXdr: built.unsignedXdr };
+}
+
+/** Issue #257: the assets a client's account may use to fund a swap --
+ * native XLM plus every trustline it holds. */
+export interface BuildSwapPaymentDeps {
+  now?: number;
+  /** Overrides how the USDC asset is resolved -- defaults to the real,
+   * cached anchor lookup (`anchor/usdc.ts`). */
+  resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
+  /** Overrides how the source account (and its sequence number) is loaded
+   * -- defaults to the real Soroban RPC call. */
+  getAccount?: (publicKey: string) => Promise<Account>;
+  /** The assets the client's account may send (native XLM plus its
+   * trustlines). Required so the strict-receive path search knows what to
+   * convert. */
+  sourceAssets?: Asset[];
+  /** Discovers strict-receive paths -- defaults to a real Horizon lookup
+   * (`payments/swap.ts`'s `defaultPathFinder`). Injected so tests never
+   * reach the network. */
+  findSwapPath?: SwapPathFinder;
+}
+
+export interface BuildSwapPaymentResult {
+  /** The quoted swap -- the path, slippage-padded max send amount, and
+   * expiry -- stored on the booking before signing. */
+  quote: SwapQuote;
+  /** The unsigned strict-receive path payment XDR the client signs. */
+  unsignedXdr: string;
+}
+
+/**
+ * `POST /bookings/:id/balance/swap`: quotes and builds a self-directed
+ * strict-receive path payment that converts an asset the client holds into
+ * USDC equal to the booking's missing balance. The quoted path, max send
+ * amount, and expiry are stored on the booking (`swap_quote_path`,
+ * `swap_max_send_amount`, `swap_expires_at`) so the client can review them
+ * before signing. Refused (typed {@link BookingEscrowStateError}) via
+ * {@link requireBalancePayable} unless the booking is locked with an unpaid
+ * balance and a not-yet-started appointment; refused (typed
+ * {@link NothingToPayError}) when the balance is `"0"`; refused (typed
+ * {@link PaymentUnavailableError}) when Horizon offers no path for the
+ * pair. Amounts stay integer strings in smallest units end to end.
+ */
+export async function buildSwapPayment(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  deps: BuildSwapPaymentDeps = {},
+): Promise<BuildSwapPaymentResult> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
+  const findSwapPath = deps.findSwapPath ?? defaultPathFinder();
+  const sourceAssets = deps.sourceAssets;
+  if (!sourceAssets || sourceAssets.length === 0) {
+    throw new PaymentUnavailableError(
+      "A swap payment needs the assets the client's account may send (sourceAssets).",
+    );
+  }
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  await requireBalancePayable(db, booking, now, "pay it");
+  if (booking.balanceAmount === "0") {
+    throw new NothingToPayError();
+  }
+  const providerAddress = await requireProviderAddress(db, booking);
+
+  let usdc: UsdcAsset;
+  try {
+    usdc = await resolveUsdc();
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not resolve the anchor's USDC asset to build the swap payment: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let quote: SwapQuote | undefined;
+  try {
+    quote = await quoteSwap(findSwapPath, {
+      sourceAssets,
+      destinationAsset: new Asset(usdc.code, usdc.issuer),
+      destinationAmount: booking.balanceAmount,
+    });
+  } catch (error) {
+    if (error instanceof PaymentUnavailableError) {
+      throw error;
+    }
+    throw new PaymentUnavailableError(
+      `Could not reach Horizon to quote a swap path for the booking's balance: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!quote) {
+    throw new PaymentUnavailableError(
+      `No swap path converts the client's held assets into USDC for the booking's balance of ${booking.balanceAmount}.`,
+    );
+  }
+
+  let built: { unsignedXdr: string; txHash: string; maxSendAmount: string };
+  try {
+    built = await buildSwapTransaction(
+      {
+        sourceAddress: booking.clientWalletAddress,
+        sendAsset: quote.sourceAsset,
+        destAsset: quote.destinationAsset,
+        destAmount: quote.destinationAmount,
+        quote,
+      },
+      { getAccount: deps.getAccount },
+    );
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw error;
+    }
+    throw new PaymentUnavailableError(
+      `Could not reach the Stellar network to build the swap payment: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  auditedTransaction(db, (tx) => {
+    setSwapQuoteSync(tx, bookingId, {
+      path: JSON.stringify(quote.path.map((asset) => ({ code: asset.code, issuer: asset.issuer }))),
+      maxSendAmount: quote.maxSendAmount,
+      expiresAt: quote.expiresAt,
+    });
+    auditBookingStep(
+      tx,
+      bookingId,
+      { wallet: clientWalletAddress, role: "client" },
+      "build.balance",
+      { detail: { amount: booking.balanceAmount, asset: usdc.code } },
+    );
+  });
+  return { quote, unsignedXdr: built.unsignedXdr };
 }
 
 export interface SubmitBalancePaymentResult {

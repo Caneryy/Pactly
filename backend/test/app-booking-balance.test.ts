@@ -11,7 +11,8 @@ import "./testConfigEnv.js";
 import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
+import { Account, Asset, Keypair, rpc } from "@stellar/stellar-sdk";
+import type { SwapPathFinder } from "../src/payments/swap.js";
 
 import { createApp } from "../src/app.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
@@ -23,6 +24,14 @@ import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.
 const FAKE_USDC = { code: "USDC", issuer: Keypair.random().publicKey(), contractId: "CUSDCFAKE00000000000000000000000000000000000000000" };
 const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => FAKE_USDC };
 const getAccountStub = async (publicKey: string) => new Account(publicKey, "0");
+
+/** A strict-receive path finder that always returns one path converting the
+ * client's held asset into exactly the requested USDC amount. */
+function makeSwapFinder(sourceAmount: string): SwapPathFinder {
+  return async (request) => ({
+    records: [{ sourceAmount, destinationAmount: request.destinationAmount, path: [] }],
+  });
+}
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
   const token = await sessionJwt(walletAddress);
@@ -442,6 +451,103 @@ test("POST /bookings/:id/balance/mark-cash gives 409 once the balance is already
     const headers = await authHeader(providerWalletAddress);
     await app.request(`/bookings/${bookingId}/balance/mark-cash`, { method: "POST", headers });
     const response = await app.request(`/bookings/${bookingId}/balance/mark-cash`, { method: "POST", headers });
+    assert.equal(response.status, 409);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "BOOKING_STATE");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap returns 200 with the quoted path and an unsigned self-directed XDR", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      quote: { maxSendAmount: string; destinationAmount: string; expiresAt: number };
+      unsignedXdr: string;
+    };
+    assert.ok(body.unsignedXdr.length > 0);
+    assert.match(body.quote.destinationAmount, /^\d+$/, "quoted destination amount is a positive integer string");
+    assert.ok(BigInt(body.quote.destinationAmount) > 0n, "quoted destination amount is positive");
+    assert.ok(body.quote.maxSendAmount.length > 0);
+    assert.ok(typeof body.quote.expiresAt === "number");
+
+    // The stored quote survives on the booking for the client to review.
+    const row = await getBookingById(result.db, bookingId);
+    assert.ok(row?.swapMaxSendAmount);
+    assert.ok(row?.swapExpiresAt);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap gives 503 PAYMENT_UNAVAILABLE when no path exists", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: { findSwapPath: async () => ({ records: [] }), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "PAYMENT_UNAVAILABLE");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap gives 404 for a wallet that is not this booking's client", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers: { ...await authHeader(Keypair.random().publicKey()), "content-type": "application/json" },
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(response.status, 404);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "BOOKING_NOT_FOUND");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap gives 409 BOOKING_STATE when the booking is not locked", async () => {
+  const result = openTestDatabase();
+  try {
+    const clientWalletAddress = Keypair.random().publicKey();
+    const providerProfileId = await seedProviderProfile(result, { isApproved: true });
+    const slotStartsAt = Math.floor(Date.now() / 1000) + 3600;
+    await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
+    const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+    // Never locked -- escrowState stays null.
+    const app = createApp(result.db, {
+      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
+    });
+    const response = await app.request(`/bookings/${hold.bookingId}/balance/swap`, {
+      method: "POST",
+      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
     assert.equal(response.status, 409);
     const body = (await response.json()) as { code: string };
     assert.equal(body.code, "BOOKING_STATE");

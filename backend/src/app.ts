@@ -12,6 +12,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
+import { Account, Asset } from "@stellar/stellar-sdk";
+import type { SwapPathFinder } from "./payments/swap.js";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
 import type { Context, Next } from "hono";
@@ -150,9 +152,12 @@ import {
   submitBalancePayment,
   submitSignedTransaction,
   getProviderDepositWeekTotals,
+  buildSwapPayment,
   type BuildBalancePaymentDeps,
+  type BuildSwapPaymentDeps,
 } from "./services/booking.js";
 import { getProviderTrustlineStatus } from "./services/providerTrustline.js";
+import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "./anchor/usdc.js";
 import {
   BookingOutsideCancellationWindowError,
   InvalidCloseDateError,
@@ -427,6 +432,18 @@ export interface CreateAppOptions {
    * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
    * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
   submitBalancePaymentDeps?: SubmitPaymentDeps;
+  /** Issue #257: overrides the strict-receive path finder for the balance
+   * swap route -- defaults to a real Horizon lookup. A test injects a fake
+   * finder so it never reaches the anchor. */
+  swapDeps?: {
+    findSwapPath?: SwapPathFinder;
+    /** Overrides how the USDC asset is resolved -- defaults to the real
+     * anchor lookup (`anchor/usdc.ts`). */
+    resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
+    /** Overrides how the source account (and its sequence number) is loaded
+     * -- defaults to the real Soroban RPC call. */
+    getAccount?: (publicKey: string) => Promise<Account>;
+  };
   /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
    * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
    * exercise the quote route's success/unavailable/unsupported paths
@@ -495,6 +512,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const swapDeps = options.swapDeps ?? {};
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
@@ -3006,6 +3024,55 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       if (error instanceof BalanceAlreadySettledError) {
         return c.json({ code: "BALANCE_ALREADY_SETTLED", message: error.message }, 409);
+      }
+      if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
+        const response = paymentErrorResponse(error);
+        return c.json({ code: response.code, message: response.message }, response.status);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #257: quotes and builds a self-directed strict-receive path
+   * payment that converts an asset the client holds into USDC equal to the
+   * booking's missing balance. Body: `{ sourceAssets: [{ code, issuer }] }`
+   * naming the assets the client's account may send (native XLM is always
+   * included). Returns the quoted path, slippage-padded max send amount,
+   * expiry, and the unsigned XDR the client signs before submitting.
+   */
+  app.post("/bookings/:id/balance/swap", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      const rawSourceAssets = Array.isArray(body?.sourceAssets) ? body.sourceAssets : [];
+      const sourceAssets: Asset[] = [Asset.native()];
+      for (const entry of rawSourceAssets) {
+        if (typeof entry?.code === "string" && typeof entry.issuer === "string") {
+          sourceAssets.push(new Asset(entry.code, entry.issuer));
+        }
+      }
+      const result = await buildSwapPayment(db, bookingId, c.get("walletAddress"), {
+        sourceAssets,
+        findSwapPath: swapDeps.findSwapPath,
+        resolveUsdcAsset: swapDeps.resolveUsdcAsset ?? resolveUsdcAsset,
+        getAccount: swapDeps.getAccount,
+      });
+      return c.json({
+        quote: result.quote,
+        unsignedXdr: result.unsignedXdr,
+      });
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof NothingToPayError) {
+        return c.json({ code: "NOTHING_TO_PAY", message: error.message }, 409);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
       if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
         const response = paymentErrorResponse(error);

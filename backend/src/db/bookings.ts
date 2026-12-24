@@ -877,6 +877,23 @@ export function setBalancePaymentBuiltHashSync(db: DbOrTx, id: string, hash: str
   db.update(bookings).set({ balancePaymentBuiltHash: hash }).where(eq(bookings.id, id)).run();
 }
 
+/** Issue #257: stores the quoted strict-receive swap path for a booking's
+ * balance so the client can review it before signing. */
+export function setSwapQuoteSync(
+  db: DbOrTx,
+  id: string,
+  quote: { path: string; maxSendAmount: string; expiresAt: number },
+): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: quote.path,
+      swapMaxSendAmount: quote.maxSendAmount,
+      swapExpiresAt: quote.expiresAt,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
 /**
  * Story 3.7's own write path for "paid through Pactly": moves
  * `balanceState` to `"paid_platform"`, stores the on-chain `txHash`, and
