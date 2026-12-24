@@ -19,72 +19,11 @@ import {
   useUpdateProviderTimezone,
 } from "../../api/hooks";
 import type { ProviderBreak } from "../../api/types";
-import { formatSlotTime } from "../../lib/time";
+import { AvailabilityGrid } from "../../components/AvailabilityGrid";
+import { buildGridDays } from "../../lib/availabilityGrid";
 import { TryAmount } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
 import { getSession, signOut, type Session } from "../../wallet";
-
-const GRID_DAYS = 14;
-const GRID_START_HOUR = 8;
-const GRID_END_HOUR = 20;
-const GRID_STEP_MINUTES = 15;
-
-interface GridDay {
-  dayLabel: string;
-  cells: number[];
-  /** The appointment buffer at the end of the day; shown, not selectable. */
-  gapCells: number[];
-}
-
-/**
- * Candidate start times for the grid: every 15-minute mark from 08:00 to
- * 20:00 local time, for the next 14 days -- the backend's own boundary
- * rule (`startsAt % 900 seconds === 0`, checked against the epoch) holds
- * for these as long as the viewer's UTC offset is itself a multiple of 15
- * minutes, true for the large majority of real time zones (including the
- * demo's Istanbul, UTC+3) and an accepted simplification for this story's
- * grid (no frontend test runner; manual verification only).
- */
-function buildGridDays(now: number, timeZone?: string, bufferMinutes = 0): GridDay[] {
-  const days: GridDay[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  for (let day = 0; day < GRID_DAYS; day += 1) {
-    const dayDate = new Date(today);
-    dayDate.setDate(dayDate.getDate() + day);
-    const cells: number[] = [];
-    for (let minutes = GRID_START_HOUR * 60; minutes < GRID_END_HOUR * 60; minutes += GRID_STEP_MINUTES) {
-      const cellDate = new Date(dayDate);
-      cellDate.setMinutes(minutes);
-      const startsAt = Math.floor(cellDate.getTime() / 1000);
-      if (startsAt > now) {
-        cells.push(startsAt);
-      }
-    }
-    // Add buffer gap cells at the end of the day's available slots.
-    // When bufferMinutes is 0, no gap cells are added.
-    const gapCells: number[] = [];
-    if (bufferMinutes > 0) {
-      const gapCount = Math.ceil(bufferMinutes / GRID_STEP_MINUTES);
-      // Gap cells are the last `gapCount` cells before 20:00.
-      const startIndex = Math.max(0, cells.length - gapCount);
-      gapCells.push(...cells.slice(startIndex));
-    }
-    if (cells.length > 0 || gapCells.length > 0) {
-      days.push({
-                        dayLabel: dayDate.toLocaleDateString(undefined, {
-                  weekday: "short",
-                  month: "short",
-                  day: "numeric",
-                  ...(timeZone ? { timeZone } : {}),
-                }),
-        cells,
-        gapCells,
-      });
-    }
-  }
-  return days;
-}
 
 /** A voice-guide banner for a save failure that carries no field-level
  * `details` to show instead -- a network failure, or a session that
@@ -136,18 +75,6 @@ function dayEndEpochSeconds(dateText: string): number {
   return Math.floor(new Date(`${dateText}T23:59:59`).getTime() / 1000);
 }
 
-function isBlocked(cell: number, selected: ReadonlySet<number>, sessionSeconds: number): boolean {
-  if (selected.has(cell)) {
-    return false;
-  }
-  for (const startsAt of selected) {
-    if (Math.abs(cell - startsAt) < sessionSeconds) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** A local, preview-only mirror of `services/profile.ts`'s
  * `computeDepositAmount` -- shown as the rules form fills in, but never
  * treated as the saved truth. The server recomputes and returns the
@@ -169,6 +96,7 @@ function previewDeposit(priceSmallestUnit: string | undefined, depositRateBps: n
  * context; the grid still respects the 44px touch target floor. */
 export function AvailabilityPage() {
   const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const pageRef = useRef<HTMLDivElement | null>(null);
 
   const profileQuery = useOwnProviderProfile(session);
   const updateRules = useUpdateProviderRules(session);
@@ -327,17 +255,6 @@ export function AvailabilityPage() {
     }
   }
 
-  function toggleCell(cell: number): void {
-    setSelectedSlots((current) => {
-      const next = new Set(current);
-      if (next.has(cell)) {
-        next.delete(cell);
-      } else if (!isBlocked(cell, current, sessionSeconds)) {
-        next.add(cell);
-      }
-      return next;
-    });
-  }
 
   const availabilityErrorDetails =
     updateAvailability.error instanceof ApiError
@@ -499,6 +416,20 @@ export function AvailabilityPage() {
     }
   }
 
+  // Move focus to the first alert banner when a save fails so screen
+  // reader and keyboard users hear it and are taken to it (issue #362).
+  useEffect(() => {
+    const hasError = Boolean(
+      updateRules.error || updateAvailability.error || updateTimezone.error || updateBreaks.error || updateProfile.error || closeError || exportError,
+    );
+    if (!hasError) return;
+    const banner = pageRef.current?.querySelector<HTMLElement>('[role="alert"]');
+    if (banner) {
+      banner.tabIndex = -1;
+      banner.focus();
+    }
+  }, [updateRules.error, updateAvailability.error, updateTimezone.error, updateBreaks.error, updateProfile.error, closeError, exportError]);
+
   if (!session) {
     return (
       <div className="page">
@@ -546,7 +477,7 @@ export function AvailabilityPage() {
   }
 
   return (
-    <div className="page">
+    <div className="page" ref={pageRef}>
       <PageMasthead
         eyebrow="Provider panel"
         icon={<CalendarBlankIcon size={14} weight="bold" aria-hidden="true" />}
@@ -875,44 +806,13 @@ export function AvailabilityPage() {
             {availabilityGenericError}
           </div>
         )}
-        <div className="availability-grid">
-          {visibleGridDays.map((day) => (
-            <div className="availability-grid__day" key={day.dayLabel}>
-              <span className="availability-grid__day-label">{day.dayLabel}</span>
-              <div className="availability-grid__cells">
-                {day.cells.map((cell) => {
-                  const selected = selectedSlots.has(cell);
-                  const blocked = !selected && isBlocked(cell, selectedSlots, sessionSeconds);
-                  return (
-                    <button
-                      key={cell}
-                      type="button"
-                      className={`availability-cell tabular-nums${selected ? " availability-cell--selected" : ""}${
-                        blocked ? " availability-cell--disabled" : ""
-                      }`}
-                      aria-pressed={selected}
-                      aria-disabled={blocked}
-                      onClick={() => toggleCell(cell)}
-                    >
-                      {formatSlotTime(cell, profile.timezone)}
-                    </button>
-                  );
-                })}
-                {day.gapCells.map((cell) => {
-                  // Gap cells are non-selectable display elements only.
-                  return (
-                    <span
-                      key={cell}
-                      className="availability-cell tabular-nums availability-cell--gap"
-                    >
-                      {formatSlotTime(cell, profile.timezone)}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
+        <AvailabilityGrid
+          days={visibleGridDays}
+          selectedSlots={selectedSlots}
+          sessionSeconds={sessionSeconds}
+          timeZone={profile.timezone}
+          onSelectionChange={setSelectedSlots}
+        />
         <div style={{ display: "flex", gap: "var(--space-3)", marginBottom: "var(--space-4)" }}>
           <div className="field" style={{ minWidth: "120px" }}>
             <label htmlFor="edit-weekday">Edit weekday</label>

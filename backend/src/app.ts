@@ -61,6 +61,20 @@ import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountR
 import { signXdrForWallet } from "./custodial/keys.js";
 import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
+import { createEmailTransport, type EmailTransport } from "./services/emailTransport.js";
+import {
+  acknowledgeEmailNotice,
+  confirmEmailAddress,
+  EmailRateLimitError,
+  EmailTokenError,
+  EmailWebhookPayloadError,
+  handleEmailWebhook,
+  InvalidEmailAddressError,
+  listEmailNotices,
+  notifyBooking,
+  requestEmailVerification,
+  unsubscribeEmail,
+} from "./services/emailNotifications.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
 import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
@@ -457,6 +471,8 @@ export interface CreateAppOptions {
    * so a test exercising the lock and provider-approval routes never
    * reaches a real Horizon endpoint. */
   usdcTrustlineDeps?: UsdcTrustlineDeps;
+  /** Issue #364: overrides the email transport (tests inject LogEmailTransport). */
+  emailTransport?: EmailTransport;
   /** Overrides any part of the per-IP rate limits -- defaults come from
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
@@ -508,6 +524,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+  const emailTransport: EmailTransport = options.emailTransport ?? createEmailTransport();
   const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...options.idempotency });
 
   // Security headers on every response. The API only ever answers with data,
@@ -1644,6 +1661,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const view = await rescheduleLockedBooking(db, bookingId, c.get("walletAddress"), slotStartsAt);
+      await notifyBooking(db, emailTransport, "booking-rescheduled", bookingId);
       return c.json(view);
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -2549,6 +2567,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       await declineHold(db, bookingId, c.get("walletAddress"));
+      await notifyBooking(db, emailTransport, "booking-cancelled", bookingId);
       return c.json({ ok: true });
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -3381,6 +3400,120 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       throw error;
     }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #364: verified email addresses, unsubscribe links and the
+  // bounce/complaint webhook.
+  // ---------------------------------------------------------------------
+  app.post("/me/email/verification", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const email = typeof body?.email === "string" ? body.email : "";
+    const locale = typeof body?.locale === "string" ? body.locale : undefined;
+    try {
+      const result = await requestEmailVerification(db, emailTransport, {
+        walletAddress: c.get("walletAddress"),
+        email,
+        locale,
+      });
+      return c.json({ ok: true, expiresAt: result.expiresAt }, 202);
+    } catch (error) {
+      if (error instanceof InvalidEmailAddressError) {
+        return c.json({ code: "INVALID_EMAIL", message: error.message }, 400);
+      }
+      if (error instanceof EmailRateLimitError) {
+        return c.json({ code: "EMAIL_RATE_LIMITED", message: error.message }, 429);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/verify", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    try {
+      const result = await confirmEmailAddress(db, token);
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/verify", async (c) => {
+    try {
+      const result = await confirmEmailAddress(db, c.req.query("token") ?? "");
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/unsubscribe", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    const kind = typeof body?.kind === "string" ? body.kind : c.req.query("kind") ?? undefined;
+    try {
+      const result = await unsubscribeEmail(db, token, kind);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/unsubscribe", async (c) => {
+    try {
+      const result = await unsubscribeEmail(db, c.req.query("token") ?? "", c.req.query("kind") ?? undefined);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  const emailWebhookHandler = async (c: Context<{ Variables: Variables }>) => {
+    if (config.emailWebhookSecret) {
+      const supplied = c.req.header("x-pactly-webhook-secret") ?? "";
+      if (supplied !== config.emailWebhookSecret) {
+        return c.json({ code: "UNAUTHORIZED_WEBHOOK", message: "Invalid webhook secret." }, 401);
+      }
+    }
+    const payload = await c.req.json().catch(() => undefined);
+    try {
+      const result = await handleEmailWebhook(db, payload);
+      return c.json({ ok: true, affected: result.affected });
+    } catch (error) {
+      if (error instanceof EmailWebhookPayloadError) {
+        return c.json({ code: "INVALID_WEBHOOK", message: error.message }, 400);
+      }
+      throw error;
+    }
+  };
+  app.post("/webhooks/email", emailWebhookHandler);
+  app.post("/webhooks/email/bounce", emailWebhookHandler);
+  app.post("/webhooks/email/complaint", emailWebhookHandler);
+
+  app.get("/me/email/notices", requirePactlyAuth, async (c) => {
+    const notices = await listEmailNotices(db, c.get("walletAddress"));
+    return c.json({ notices });
+  });
+
+  app.post("/me/email/notices/:id/ack", requirePactlyAuth, async (c) => {
+    const id = c.req.param("id");
+    if (!id) return c.json({ code: "invalid_request", message: "notice id is required." }, 400);
+    const ok = await acknowledgeEmailNotice(db, c.get("walletAddress"), id);
+    if (!ok) return c.json({ code: "NOTICE_NOT_FOUND", message: "No such notice." }, 404);
+    return c.json({ ok: true });
   });
 
   return app;

@@ -357,6 +357,52 @@ const STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
   )`,
+  // Issue #364: verified notification email addresses and related tables.
+  `CREATE TABLE IF NOT EXISTS email_addresses (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    email TEXT NOT NULL,
+    normalized_email TEXT NOT NULL,
+    locale TEXT NOT NULL DEFAULT 'en',
+    confirmation_token TEXT,
+    token_expires_at INTEGER,
+    verified_at INTEGER,
+    created_at INTEGER NOT NULL,
+    last_sent_at INTEGER,
+    disabled_at INTEGER,
+    disabled_reason TEXT,
+    unsubscribe_token TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS email_preferences (
+    wallet_address TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unsubscribed_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS email_notices (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    email TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    acknowledged_at INTEGER
+  )`,
+  // Issue #363: Turkish-normalised FTS5 index for discovery search.
+  `CREATE VIRTUAL TABLE IF NOT EXISTS provider_search USING fts5(
+    profile_id UNINDEXED,
+    display_name,
+    title,
+    bio,
+    location,
+    category_name,
+    tokenize = 'unicode61 remove_diacritics 2'
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS provider_search_after_delete
+   AFTER DELETE ON provider_profiles
+   BEGIN
+     DELETE FROM provider_search WHERE profile_id = OLD.id;
+   END`,
 ];
 
 /**
@@ -420,6 +466,11 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
   // Issue #286: the daily sponsorship budget sum.
   { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
+  // Issue #364: email address lookup and notices by wallet.
+  { name: "idx_email_addresses_wallet", sql: "ON email_addresses(wallet_address)" },
+  { name: "idx_email_addresses_token", sql: "ON email_addresses(confirmation_token)" },
+  { name: "idx_email_addresses_unsubscribe", sql: "ON email_addresses(unsubscribe_token)" },
+  { name: "idx_email_notices_wallet", sql: "ON email_notices(wallet_address)" },
 ];
 
 /**

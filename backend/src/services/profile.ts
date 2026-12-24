@@ -53,6 +53,7 @@ import { isWithinBookingWindow } from "./bookingWindow.js";
 import { type PublicDayHours, buildPublicHours } from "./publicHours.js";
 import { isValidTimeZone, zonedClock } from "./timezone.js";
 import { listProviderBreaks, replaceProviderBreaks } from "../db/providerBreaks.js";
+import { matchesSearchPrefix, normalizeSearchText } from "../lib/searchText.js";
 
 /** Pactly's only supported asset for now (matches `services/booking.ts`'s
  * own `DEPOSIT_ASSET_SYMBOL`). Every amount this module returns is shaped
@@ -1246,28 +1247,33 @@ export async function listDiscoverProviders(
     );
   });
 
-  if (filters.sort === "default") {
-    cards.sort((a, b) => a.displayName.localeCompare(b.displayName));
-  } else {
-    // Default and "soonest" / "next-slot": sort by soonest future open slot ascending,
-    // slotless providers last, ties broken by displayName.
-    cards.sort((a, b) => {
-      const aSlot = a.earliestSlots[0];
-      const bSlot = b.earliestSlots[0];
-      if (aSlot === undefined && bSlot === undefined) {
+  // A text search keeps the database's relevance order (exact name first,
+  // then prefix names/titles, then FTS bm25 order) rather than resorting by
+  // soonest slot. Non-search discovery keeps soonest-open-slot ordering.
+  if (!filters.query) {
+    if (filters.sort === "default") {
+      cards.sort((a, b) => a.displayName.localeCompare(b.displayName));
+    } else {
+      // Default and "soonest" / "next-slot": sort by soonest future open slot ascending,
+      // slotless providers last, ties broken by displayName.
+      cards.sort((a, b) => {
+        const aSlot = a.earliestSlots[0];
+        const bSlot = b.earliestSlots[0];
+        if (aSlot === undefined && bSlot === undefined) {
+          return a.displayName.localeCompare(b.displayName);
+        }
+        if (aSlot === undefined) {
+          return 1;
+        }
+        if (bSlot === undefined) {
+          return -1;
+        }
+        if (aSlot !== bSlot) {
+          return aSlot - bSlot;
+        }
         return a.displayName.localeCompare(b.displayName);
-      }
-      if (aSlot === undefined) {
-        return 1;
-      }
-      if (bSlot === undefined) {
-        return -1;
-      }
-      if (aSlot !== bSlot) {
-        return aSlot - bSlot;
-      }
-      return a.displayName.localeCompare(b.displayName);
-    });
+      });
+    }
   }
 
   return cards;
@@ -1300,10 +1306,10 @@ export async function suggestProvidersForEmptySearch(
     return undefined;
   }
 
-  const query = filters.query?.trim().toLowerCase();
+  const query = filters.query ? normalizeSearchText(filters.query) : undefined;
   const selected = categorySlug ? categories.find((category) => category.slug === categorySlug) : undefined;
   const named = query
-    ? populated.find((category) => category.name.toLowerCase().includes(query))
+    ? populated.find((category) => matchesSearchPrefix(category.name, query))
     : undefined;
   // "Nearest" is the category the search or the selected tab names when it
   // has shops, otherwise the category with the most approved shops.
@@ -1390,7 +1396,6 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   if (query.length < MIN_SUGGESTION_QUERY_LENGTH) {
     return [];
   }
-  const needle = query.toLowerCase();
 
   const [visibleCategories, categoryCounts, approvedProfiles] = await Promise.all([
     listVisibleCategories(db),
@@ -1399,7 +1404,7 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   ]);
 
   const categorySuggestions: DiscoverSuggestion[] = visibleCategories
-    .filter((category) => category.name.toLowerCase().includes(needle))
+    .filter((category) => matchesSearchPrefix(category.name, query))
     .map((category) => ({
       kind: "category",
       label: category.name,
@@ -1412,10 +1417,10 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   const titles = new Set<string>();
   const names = new Set<string>();
   for (const profile of approvedProfiles) {
-    if (profile.title.toLowerCase().includes(needle)) {
+    if (matchesSearchPrefix(profile.title, query)) {
       titles.add(profile.title);
     }
-    if (profile.displayName.toLowerCase().includes(needle)) {
+    if (matchesSearchPrefix(profile.displayName, query)) {
       names.add(profile.displayName);
     }
   }

@@ -266,6 +266,13 @@ export interface Config {
   /** How long a write waits for another connection's lock (ms). */
   sqliteBusyTimeoutMs: number;
   pactlySessionIdleSeconds: number;
+  /** Issue #364: email delivery transport ("log" default, "http" forwards to
+   * EMAIL_WEBHOOK_URL). */
+  emailTransport: string;
+  emailFrom: string;
+  emailPublicBaseUrl: string;
+  emailWebhookUrl: string;
+  emailWebhookSecret: string;
 }
 
 function loadConfig(): Config {
@@ -320,6 +327,11 @@ function loadConfig(): Config {
     integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
     sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
     pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
+    emailTransport: optional("EMAIL_TRANSPORT", "log"),
+    emailFrom: optional("EMAIL_FROM", "notifications@pactly.test"),
+    emailPublicBaseUrl: optional("EMAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+    emailWebhookUrl: optional("EMAIL_WEBHOOK_URL", ""),
+    emailWebhookSecret: optional("EMAIL_WEBHOOK_SECRET", ""),
   };
 }
 

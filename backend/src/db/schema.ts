@@ -1219,3 +1219,52 @@ export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
 }, (table) => [
   index("idx_sponsor_submissions_day").on(table.day),
 ]);
+
+// ---------------------------------------------------------------------------
+// Issue #364: verified notification email addresses, per-kind unsubscribe
+// preferences and bounce/complaint in-app notices.
+// ---------------------------------------------------------------------------
+
+export const emailAddresses = sqliteTable("email_addresses", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  normalizedEmail: text("normalized_email").notNull(),
+  locale: text("locale").notNull().default("en"),
+  confirmationToken: text("confirmation_token"),
+  tokenExpiresAt: integer("token_expires_at"),
+  verifiedAt: integer("verified_at"),
+  createdAt: integer("created_at").notNull(),
+  lastSentAt: integer("last_sent_at"),
+  disabledAt: integer("disabled_at"),
+  disabledReason: text("disabled_reason"),
+  unsubscribeToken: text("unsubscribe_token").notNull(),
+}, (table) => [
+  index("idx_email_addresses_wallet").on(table.walletAddress),
+  index("idx_email_addresses_token").on(table.confirmationToken),
+  index("idx_email_addresses_unsubscribe").on(table.unsubscribeToken),
+]);
+export type EmailAddressRow = typeof emailAddresses.$inferSelect;
+
+export const emailPreferences = sqliteTable(
+  "email_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    unsubscribedAt: integer("unsubscribed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+export const emailNotices = sqliteTable("email_notices", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  kind: text("kind").notNull(),
+  message: text("message").notNull(),
+  createdAt: integer("created_at").notNull(),
+  acknowledgedAt: integer("acknowledged_at"),
+}, (table) => [
+  index("idx_email_notices_wallet").on(table.walletAddress),
+]);
+export type EmailNoticeRow = typeof emailNotices.$inferSelect;
