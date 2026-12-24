@@ -8,12 +8,14 @@ import {
   requestCashOutAnchorChallenge,
   startCashOut,
   submitCashOut,
+  submitCashOutIdentity,
   useCashOutBalance,
   useCashOuts,
   verifyCashOutAnchorChallenge,
 } from "../../api/hooks";
-import type { CashOutView } from "../../api/types";
+import type { CashOutView, Sep12Field } from "../../api/types";
 import { PageMasthead } from "../../components/PageMasthead";
+import { Sep12IdentityForm } from "../../lib/sep12Identity";
 import { SignInPanel } from "../../components/SignInPanel";
 import { formatMoney, parseDecimalToSmallestUnit } from "../../lib/money";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
@@ -56,6 +58,12 @@ export function CashOutPage() {
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; alert?: boolean } | undefined>();
+  const [identity, setIdentity] = useState<{
+    fields: Sep12Field[];
+    existing: Record<string, unknown>;
+    amount: string;
+  } | undefined>();
+  const [identityBusy, setIdentityBusy] = useState(false);
 
   const balanceQuery = useCashOutBalance(session);
   const cashOutsQuery = useCashOuts(session);
@@ -120,6 +128,12 @@ export function CashOutPage() {
       const authenticated = await ensureAnchorAuth(session);
       if (!authenticated) return;
       const started = await startCashOut(smallest, session);
+      if ("needsIdentity" in started) {
+        if (started.needsIdentity) {
+          setIdentity({ fields: started.fields, existing: started.existing, amount: smallest });
+          return;
+        }
+      }
       let signed: string;
       try {
         signed = await signXdr(started.unsignedXdr, session.walletAddress);
@@ -142,6 +156,44 @@ export function CashOutPage() {
       setNotice({ text: cashOutErrorMessage(error), alert: true });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleSubmitIdentity(fields: Record<string, string>): Promise<void> {
+    if (!session || identityBusy || !identity) return;
+    setIdentityBusy(true);
+    setNotice(undefined);
+    try {
+      const started = await submitCashOutIdentity(identity.amount, fields, session);
+      if ("needsIdentity" in started) {
+        if (started.needsIdentity) {
+          setIdentity({ fields: started.fields, existing: started.existing, amount: identity.amount });
+          return;
+        }
+      }
+      setIdentity(undefined);
+      let signed: string;
+      try {
+        signed = await signXdr(started.unsignedXdr, session.walletAddress);
+      } catch {
+        setNotice({
+          text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
+          alert: true,
+        });
+        await cashOutsQuery.refetch();
+        return;
+      }
+      const view = await submitCashOut(started.cashOutId, signed, session);
+      setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
+      setAmount("");
+      await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
+      if (view.status === "paid_out") {
+        setNotice({ text: "Paid out.", alert: false });
+      }
+    } catch (error) {
+      setNotice({ text: cashOutErrorMessage(error), alert: true });
+    } finally {
+      setIdentityBusy(false);
     }
   }
 
@@ -217,20 +269,31 @@ export function CashOutPage() {
                   {limits.max ? ` up to ${limits.max}` : ""} {limits.currency ?? "TRY"} at a time.
                 </p>
               )}
-              <label className="field">
-                <span>Amount in USDC</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={amount}
-                  placeholder="e.g. 25"
-                  onChange={(event) => setAmount(event.target.value)}
-                  disabled={busy}
+              {identity ? (
+                <Sep12IdentityForm
+                  fields={identity.fields}
+                  existing={identity.existing ?? {}}
+                  disabled={identityBusy}
+                  onSave={handleSubmitIdentity}
                 />
-              </label>
-              <button type="button" className="button-primary" onClick={() => void handleStart()} disabled={busy}>
-                {busy ? "Sending…" : "Cash out to your bank"}
-              </button>
+              ) : (
+                <>
+                  <label className="field">
+                    <span>Amount in USDC</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={amount}
+                      placeholder="e.g. 25"
+                      onChange={(event) => setAmount(event.target.value)}
+                      disabled={busy}
+                    />
+                  </label>
+                  <button type="button" className="button-primary" onClick={() => void handleStart()} disabled={busy}>
+                    {busy ? "Sending…" : "Cash out to your bank"}
+                  </button>
+                </>
+              )}
             </>
           )}
 

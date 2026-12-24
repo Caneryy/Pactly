@@ -779,8 +779,8 @@ export function verifyCashOutAnchorChallenge(signedXdr: string, session: Session
   return apiPost<{ ok: true }>("/me/provider/anchor/verify", { signedXdr }, session.token);
 }
 
-export function startCashOut(amount: string, session: Session): Promise<StartCashOutResponse> {
-  return apiPost<StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
+export function startCashOut(amount: string, session: Session): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
+  return apiPost<StartCashOutIdentityResult | StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
 }
 
 export function submitCashOut(cashOutId: string, signedXdr: string, session: Session): Promise<CashOutView> {
