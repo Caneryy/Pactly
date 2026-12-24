@@ -94,7 +94,7 @@ export async function removeShopEmbedOrigin(db: Db, providerProfileId: string, i
 /** Everything in the site's own policy except the framing rule (kept equal to
  * `vercel.json` by a test). */
 export const EMBED_CSP_BASE =
-  "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://*.stellar.org https://*.testanchor.stellar.org; object-src 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://soroban-testnet.stellar.org https://tr-mock-anchor.fly.dev https://testnet.mercurydata.app; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 /** The `frame-ancestors` source list for a shop: Pactly itself plus the shop's
  * origins; `'none'` for a shop that is unknown, unapproved, suspended or has
