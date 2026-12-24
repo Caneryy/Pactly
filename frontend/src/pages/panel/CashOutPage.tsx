@@ -13,7 +13,7 @@ import {
   useCashOuts,
   verifyCashOutAnchorChallenge,
 } from "../../api/hooks";
-import type { CashOutView, Sep12Field } from "../../api/types";
+import type { CashOutView, Sep12Field, StartCashOutResponse } from "../../api/types";
 import { PageMasthead } from "../../components/PageMasthead";
 import { Sep12IdentityForm } from "../../lib/sep12Identity";
 import { SignInPanel } from "../../components/SignInPanel";
