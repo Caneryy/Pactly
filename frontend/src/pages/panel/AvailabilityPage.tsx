@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { CalendarBlankIcon } from "@phosphor-icons/react";
 
@@ -23,7 +24,7 @@ import { AvailabilityGrid } from "../../components/AvailabilityGrid";
 import { buildGridDays } from "../../lib/availabilityGrid";
 import { TryAmount } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 /** A voice-guide banner for a save failure that carries no field-level
  * `details` to show instead -- a network failure, or a session that

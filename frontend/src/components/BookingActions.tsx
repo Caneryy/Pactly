@@ -16,8 +16,9 @@ import {
 import { isDisputeWindowOpen } from "../lib/serverDispute";
 import { isFreeCancelOpen } from "../lib/serverCancel";
 import { LOCAL_CURRENCY_UNAVAILABLE_NOTE } from "../lib/money";
-import { assertMoneyAction, getSession, signXdr, type Session } from "../wallet";
+import { assertMoneyAction, signXdr, type Session } from "../wallet";
 import { signingAddressMismatch } from "../lib/walletConfirmation";
+import { runTxPipeline } from "../lib/txPipeline";
 import { WalletAddressConfirm } from "./WalletAddressConfirm";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { useFormatTry } from "./TryAmount";
@@ -253,7 +254,7 @@ export function BookingActions({
 
   function walletAddressIsCurrent(shownAddress: string): boolean {
     return !signingAddressMismatch(shownAddress, session?.walletAddress)
-      && !signingAddressMismatch(shownAddress, getSession()?.walletAddress);
+      && !signingAddressMismatch(shownAddress, session?.walletAddress);
   }
 
   async function confirmWalletAction(): Promise<void> {
@@ -298,32 +299,24 @@ export function BookingActions({
     setBusyAction(kind);
     setNotice(undefined);
     try {
-      let assertionToken: string | undefined;
-      if (freshPasskey) {
-        try {
-          assertionToken = await assertMoneyAction(session);
-        } catch {
-          setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
-          return;
-        }
-      }
-      const built = await build(assertionToken);
-      let signedXdr: string;
-      try {
-        signedXdr = await signXdr(built.unsignedXdr, session.walletAddress, assertionToken);
-      } catch {
-        setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
-        return;
-      }
-      await submitSignedTransaction(id, signedXdr, session);
-      setNotice({ text: successNotice });
-      onActionSubmitted?.();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
+      const result = await runTxPipeline({
+        action: kind,
+        assertionScope: freshPasskey ? () => assertMoneyAction(session) : undefined,
+        build: async (assertionToken) => {
+          const built = await build(assertionToken);
+          return { unsignedXdr: built.unsignedXdr };
+        },
+        sign: (unsignedXdr, assertionToken) => signXdr(unsignedXdr, session.walletAddress, assertionToken),
+        submit: (signedXdr) => submitSignedTransaction(id, signedXdr, session),
+      });
+      if (result.status === "done") {
+        setNotice({ text: successNotice });
+        onActionSubmitted?.();
+      } else if (result.failure.failureClass === "session-expired") {
         onUnauthorized?.();
-        return;
+      } else {
+        setNotice({ text: result.failure.message, alert: true });
       }
-      setNotice({ text: describeFailure(error), alert: true });
     } finally {
       setBusyAction(undefined);
     }
@@ -331,31 +324,24 @@ export function BookingActions({
 
   async function confirmDispute(): Promise<void> {
     if (disputeStep.kind !== "confirming" || !session) return;
-    if (signingAddressMismatch(session.walletAddress, getSession()?.walletAddress)) {
-      setNotice({ text: "The signing wallet changed. Refresh and try again.", alert: true });
-      setDisputeStep({ kind: "idle" });
-      return;
-    }
     setBusyAction("dispute");
     setNotice(undefined);
     try {
-      let signedXdr: string;
-      try {
-        signedXdr = await signXdr(disputeStep.unsignedXdr, session.walletAddress);
-      } catch {
-        setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
-        return;
-      }
-      await submitSignedTransaction(id, signedXdr, session);
-      setDisputeStep({ kind: "idle" });
-      setNotice({ text: 'This needs resolution now. It reads "In resolution" until Pactly resolves it.' });
-      onActionSubmitted?.();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
+      const result = await runTxPipeline({
+        action: "open dispute",
+        build: async () => ({ unsignedXdr: disputeStep.unsignedXdr }),
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitSignedTransaction(id, signedXdr, session),
+      });
+      if (result.status === "done") {
+        setDisputeStep({ kind: "idle" });
+        setNotice({ text: 'This needs resolution now. It reads "In resolution" until Pactly resolves it.' });
+        onActionSubmitted?.();
+      } else if (result.failure.failureClass === "session-expired") {
         onUnauthorized?.();
-        return;
+      } else {
+        setNotice({ text: result.failure.message, alert: true });
       }
-      setNotice({ text: describeFailure(error), alert: true });
     } finally {
       setBusyAction(undefined);
     }
@@ -403,58 +389,43 @@ export function BookingActions({
     if (!session || busyAction) return;
     setBusyAction("pay-balance");
     setNotice(undefined);
-
-    let unsignedXdr: string;
     try {
-      ({ unsignedXdr } = await buildBalancePayment(id, session));
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
+      const result = await runTxPipeline({
+        action: "pay balance",
+        build: async () => {
+          const built = await buildBalancePayment(id, session);
+          return { unsignedXdr: built.unsignedXdr };
+        },
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitBalancePayment(id, signedXdr, session),
+        // Unknown outcome: check status via the caller's refetch, never
+        // blindly resubmit. Still-unpaid is reported by the refreshed UI.
+        confirm: async () => {
+          setVerifyingBalance(true);
+          try {
+            await onActionSubmitted?.();
+          } finally {
+            setVerifyingBalance(false);
+          }
+          return "unknown" as const;
+        },
+        onStage: (stage) => {
+          if (stage === "submitting") setBusyAction("confirming-balance");
+        },
+      });
+      if (result.status === "done") {
+        setNotice({ text: "Paid through Pactly." });
+        onActionSubmitted?.();
+      } else if (result.failure.failureClass === "session-expired") {
         onUnauthorized?.();
-      } else {
-        setNotice({ text: describeFailure(error), alert: true });
-      }
-      setBusyAction(undefined);
-      return;
-    }
-
-    let signedXdr: string;
-    try {
-      signedXdr = await signXdr(unsignedXdr, session.walletAddress);
-    } catch {
-      setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
-      setBusyAction(undefined);
-      return;
-    }
-
-    // The signature is spent from here on -- "Confirm with your passkey…"
-    // no longer applies; the wait is now for the ledger, not the wallet.
-    setBusyAction("confirming-balance");
-    try {
-      await submitBalancePayment(id, signedXdr, session);
-      setNotice({ text: "Paid through Pactly." });
-      onActionSubmitted?.();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
-        onUnauthorized?.();
-        return;
-      }
-      if (error instanceof ApiError && error.code === "PAYMENT_UNAVAILABLE") {
-        // Review follow-up (item 8): Pactly itself could not confirm
-        // whether this landed -- never claim it failed (it might still
-        // land) and never silently let the client try again on stale data.
+      } else if (result.failure.failureClass === "connection-lost-unknown-outcome") {
         setNotice({
           text: "We couldn't confirm whether this payment went through. Checking your balance before you can try again…",
           alert: true,
         });
-        setVerifyingBalance(true);
-        try {
-          await onActionSubmitted?.();
-        } finally {
-          setVerifyingBalance(false);
-        }
-        return;
+      } else {
+        setNotice({ text: result.failure.message, alert: true });
       }
-      setNotice({ text: describeFailure(error), alert: true });
     } finally {
       setBusyAction(undefined);
     }
