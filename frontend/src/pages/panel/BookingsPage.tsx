@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { StorefrontIcon } from "@phosphor-icons/react";
 
@@ -17,7 +18,7 @@ import { shortenStellarId, stellarExplorerContractUrl, stellarExplorerTransactio
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
 import { shouldShowTrustlineWarning } from "../../lib/trustlineWarning";
 import { SignInPanel } from "../../components/SignInPanel";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 import type { ProviderBookingListItem } from "../../api/types";
 
 function ReleaseMailtoLink({
@@ -76,7 +77,7 @@ function canDeclineHold(booking: ProviderBookingListItem): boolean {
  * so there is exactly one source of truth for the list itself.
  */
 export function BookingsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
 
   const bookingsQuery = useProviderBookings(session);
   const ownProfileQuery = useOwnProviderProfile(session);
