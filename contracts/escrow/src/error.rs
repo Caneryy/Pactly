@@ -1,8 +1,10 @@
 //! Foreseeable failures of the escrow contract.
 //!
-//! Discriminants are explicit and stable: clients off chain map these numbers to
-//! messages, so new variants use unused numbers and never renumber an existing
-//! one.
+//! Discriminants are explicit and stable. Pactly owns 1–9, 16–19 and 100–103;
+//! 10–15 are reserved for Stellar Asset Contract failures and must never be
+//! reused here. The next new escrow code must be outside both these ranges and
+//! the reserved token range. `backend/src/chain/errors.ts` mirrors this enum
+//! and `backend/test/chain-errors.test.ts` verifies parity.
 
 use soroban_sdk::contracterror;
 
@@ -56,8 +58,7 @@ pub enum Error {
     /// Discriminant 103, clear of the Stellar asset contract's own codes
     /// (10 and up), which `try_create_booking` would otherwise decode as ours.
     BatchTooLarge = 103,
-    // Keep new codes clear of the Stellar Asset Contract's BalanceError (10):
-    // the generated client otherwise decodes an underfunded transfer as ours.
+    // Codes 10-15 remain reserved for Stellar Asset Contract errors.
     /// No administrator proposal exists to accept or cancel.
     NoPendingAdmin = 100,
     /// A proposal cannot name the current admin or this contract.

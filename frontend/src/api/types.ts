@@ -294,6 +294,18 @@ export type EscrowLifecycleAction = "funded" | "completed" | "approved" | "dispu
  * redundant transaction. */
 export type PendingActionKind = "complete" | "approve" | "release" | "dispute" | "resolve" | null;
 
+export type ResumeStep =
+  | "hold" | "awaiting-payment" | "deploy-built" | "deploy-submitted"
+  | "fund-built" | "confirming" | "locked" | "terminal" | "declined" | "expired";
+
+export interface ResumeDescriptor {
+  step: ResumeStep;
+  envelopeXdr?: string;
+  envelopeKind?: "deploy" | "fund";
+  deadlines: { holdExpiresAt?: number; envelopeExpiresAt?: number };
+  nextStepLabel: string;
+}
+
 export interface BookingView {
   id: string;
   /** `null` until the reconciler confirms it -- the UI only ever shows
@@ -356,6 +368,8 @@ export interface BookingView {
   /** Issue #158: the address stored for this booking's shop -- the escrow's
    * receiver, shown (and copyable) for both sides. */
   receivingAddress: string | null;
+  /** Issue #269: where this booking resumes after a reload. */
+  resume: ResumeDescriptor;
 }
 
 // ---------------------------------------------------------------------------

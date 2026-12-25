@@ -16,16 +16,17 @@ import { closeDatabase, openDatabase, type Db, type OpenDatabaseResult } from ".
 import { listCategories } from "./db/categories.js";
 import { acquireServerLock, checkIntegrity, IntegrityCheckError } from "./db/maintenance.js";
 import { seedDemoData } from "./seed/demoData.js";
-import { startRunner } from "./runner.js";
+import { startRunner, type RunnerHandle } from "./runner.js";
+import { createShutdown, type Shutdown } from "./shutdown.js";
 
 export interface BootedServer {
   db: Db;
   app: App;
-  /** Stops the runner, checkpoints and closes the database, releases the
-   * lock. Safe to call more than once. */
-  /** Stops the jobs (waiting for one that is running), then closes the
-   * database and releases the lock. */
-  shutdown: () => Promise<void>;
+  runner: RunnerHandle;
+  /** Issue #331: refuses new requests, stops the jobs (waiting for one that
+   * is running), closes the listener, then closes the database and releases
+   * the lock. Runs once; later calls share the first call's result. */
+  shutdown: Shutdown;
 }
 
 /** Startup refused because the database file is damaged. */
@@ -72,21 +73,22 @@ export function boot(): Promise<BootedServer> {
             integrityIntervalMs: config.integrityCheckIntervalMinutes * 60_000,
           },
         });
-        let stopped = false;
-        return {
-          db,
-          app: createApp(db),
-          shutdown: async () => {
-            if (stopped) return;
-            stopped = true;
+        let shuttingDown = false;
+        const app = createApp(db, { isShuttingDown: () => shuttingDown });
+        const shutdown = createShutdown({
+          runner,
+          refuseRequests: () => {
+            shuttingDown = true;
+          },
+          closeDatabase: () => {
             try {
-              await runner.stop();
-            } finally {
               closeDatabase({ sqlite });
+            } finally {
               lock.release();
             }
           },
-        };
+        });
+        return { db, app, runner, shutdown };
       } catch (error) {
         if (database?.sqlite.open) closeDatabase(database);
         lock.release();

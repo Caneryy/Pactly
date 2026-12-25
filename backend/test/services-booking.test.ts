@@ -15,9 +15,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
-import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { Account, Keypair, Networks, Operation, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 
-import { BookingDeployInFlightError, BookingEscrowStateError, BookingNotFoundError, DepositAlreadyLandedError, SlotInPastError, fundDeposit, getBookingView, lockDeposit, resolveBookingDispute, setBalanceState } from "../src/services/booking.js";
+import { BookingDeployInFlightError, BookingEscrowStateError, BookingNotFoundError, DepositAlreadyLandedError, SlotInPastError, deriveResumeDescriptor, fundDeposit, getBookingView, lockDeposit, resolveBookingDispute, setBalanceState, type ResumeDescriptorInput } from "../src/services/booking.js";
 import { getEscrowDisputeResolution } from "../src/db/escrowDisputeResolutions.js";
 import {
   getBookingById,
@@ -872,6 +872,217 @@ test("setBalanceState throws for an unknown booking id instead of silently writi
   const result = openTestDatabase();
   try {
     await assert.rejects(() => setBalanceState(result.db, randomBookingId(), "paid_cash"), TypeError);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #269: deriveResumeDescriptor -- pure, one case per stage a client
+// can leave and come back to, plus the precedence between them.
+// ---------------------------------------------------------------------------
+
+const RESUME_NOW = 1_800_000_000;
+
+function resumeInput(overrides: Partial<ResumeDescriptorInput> = {}): ResumeDescriptorInput {
+  return {
+    escrowState: null,
+    declinedAt: null,
+    holdReleasedAt: null,
+    holdReleaseReason: null,
+    holdExpiresAt: RESUME_NOW + 600,
+    escrowContractId: null,
+    escrowDeployXdr: null,
+    deploySubmittedAt: null,
+    escrowFundTxHash: null,
+    anchorDepositId: null,
+    anchorDepositStatus: null,
+    anchorDepositAmountIn: null,
+    depositAmount: "1000000",
+    ...overrides,
+  };
+}
+
+test("Issue #269 resume: a fresh hold asks for payment, a paid one for the lock, a failed transfer for a retry", () => {
+  assert.deepEqual(deriveResumeDescriptor(resumeInput(), RESUME_NOW), {
+    step: "hold",
+    deadlines: { holdExpiresAt: RESUME_NOW + 600 },
+    nextStepLabel: "Pay your deposit",
+  });
+  assert.deepEqual(
+    deriveResumeDescriptor(
+      resumeInput({ anchorDepositId: "anchor-1", anchorDepositStatus: "completed", anchorDepositAmountIn: "1000000" }),
+      RESUME_NOW,
+    ),
+    { step: "hold", deadlines: { holdExpiresAt: RESUME_NOW + 600 }, nextStepLabel: "Lock your deposit" },
+  );
+  assert.equal(
+    deriveResumeDescriptor(
+      resumeInput({ anchorDepositId: "anchor-1", anchorDepositStatus: "error", anchorDepositAmountIn: null }),
+      RESUME_NOW,
+    ).nextStepLabel,
+    "Try paying your deposit again",
+  );
+});
+
+test("Issue #269 resume: a transfer in flight or credited short is awaiting-payment", () => {
+  for (const overrides of [
+    { anchorDepositId: "anchor-1", anchorDepositStatus: "pending_user_transfer_start", anchorDepositAmountIn: null },
+    { anchorDepositId: "anchor-1", anchorDepositStatus: "pending_anchor", anchorDepositAmountIn: "500000" },
+    // Completed at the anchor but short of the deposit: lockDeposit would
+    // refuse this as a short deposit, so resume is a top-up, not a lock.
+    { anchorDepositId: "anchor-1", anchorDepositStatus: "completed", anchorDepositAmountIn: "999999" },
+  ]) {
+    assert.deepEqual(deriveResumeDescriptor(resumeInput(overrides), RESUME_NOW), {
+      step: "awaiting-payment",
+      deadlines: { holdExpiresAt: RESUME_NOW + 600 },
+      nextStepLabel: "Finish paying your deposit",
+    });
+  }
+});
+
+test("Issue #269 resume: deploy-built carries the stored envelope, its kind, and its own expiry when it decodes", () => {
+  const envelopeExpiresAt = RESUME_NOW + 300;
+  const unsignedXdr = new TransactionBuilder(new Account(Keypair.random().publicKey(), "1"), {
+    fee: "100",
+    networkPassphrase: Networks.TESTNET,
+    timebounds: { minTime: 0, maxTime: envelopeExpiresAt },
+  })
+    .addOperation(Operation.bumpSequence({ bumpTo: "2" }))
+    .build()
+    .toXDR();
+
+  assert.deepEqual(
+    deriveResumeDescriptor(resumeInput({ escrowContractId: "CESCROW", escrowDeployXdr: unsignedXdr }), RESUME_NOW),
+    {
+      step: "deploy-built",
+      envelopeXdr: unsignedXdr,
+      envelopeKind: "deploy",
+      deadlines: { holdExpiresAt: RESUME_NOW + 600, envelopeExpiresAt },
+      nextStepLabel: "Sign to create your escrow",
+    },
+  );
+
+  // An envelope that does not decode still resumes -- just with no expiry
+  // to count down to -- and a contract with no stored XDR offers no
+  // envelope at all (the rebuild path), never an invented one.
+  const undecodable = deriveResumeDescriptor(
+    resumeInput({ escrowContractId: "CESCROW", escrowDeployXdr: "not-an-envelope" }),
+    RESUME_NOW,
+  );
+  assert.equal(undecodable.step, "deploy-built");
+  assert.equal(undecodable.envelopeXdr, "not-an-envelope");
+  assert.deepEqual(undecodable.deadlines, { holdExpiresAt: RESUME_NOW + 600 });
+
+  assert.deepEqual(deriveResumeDescriptor(resumeInput({ escrowContractId: "CESCROW" }), RESUME_NOW), {
+    step: "deploy-built",
+    deadlines: { holdExpiresAt: RESUME_NOW + 600 },
+    nextStepLabel: "Rebuild the escrow setup",
+  });
+});
+
+test("Issue #269 resume: deploy-submitted, then fund-built with no envelope (only the fund hash is stored)", () => {
+  const deployed = { escrowContractId: "CESCROW", escrowDeployXdr: "deploy-xdr", deploySubmittedAt: RESUME_NOW - 60 };
+  assert.deepEqual(deriveResumeDescriptor(resumeInput(deployed), RESUME_NOW), {
+    step: "deploy-submitted",
+    deadlines: { holdExpiresAt: RESUME_NOW + 600 },
+    nextStepLabel: "Sign to fund your escrow",
+  });
+  assert.deepEqual(deriveResumeDescriptor(resumeInput({ ...deployed, escrowFundTxHash: "fund-hash" }), RESUME_NOW), {
+    step: "fund-built",
+    deadlines: { holdExpiresAt: RESUME_NOW + 600 },
+    nextStepLabel: "Finish funding your escrow",
+  });
+});
+
+test("Issue #269 resume: chain-funded but not yet reconciled is confirming, even past the hold clock", () => {
+  assert.deepEqual(
+    deriveResumeDescriptor(
+      resumeInput({
+        escrowContractId: "CESCROW",
+        deploySubmittedAt: RESUME_NOW - 900,
+        escrowFundTxHash: "fund-hash",
+        holdExpiresAt: RESUME_NOW - 1,
+        lifecycleAction: "funded",
+      }),
+      RESUME_NOW,
+    ),
+    { step: "confirming", deadlines: {}, nextStepLabel: "Waiting for the network to confirm" },
+  );
+});
+
+test("Issue #269 resume: locked and disputed read locked; released and refunded read terminal", () => {
+  assert.deepEqual(deriveResumeDescriptor(resumeInput({ escrowState: "locked", holdExpiresAt: RESUME_NOW - 1 }), RESUME_NOW), {
+    step: "locked",
+    deadlines: {},
+    nextStepLabel: "Deposit locked",
+  });
+  assert.equal(deriveResumeDescriptor(resumeInput({ escrowState: "disputed" }), RESUME_NOW).step, "locked");
+  assert.deepEqual(deriveResumeDescriptor(resumeInput({ escrowState: "released" }), RESUME_NOW), {
+    step: "terminal",
+    deadlines: {},
+    nextStepLabel: "Deposit released",
+  });
+  assert.deepEqual(deriveResumeDescriptor(resumeInput({ escrowState: "refunded" }), RESUME_NOW), {
+    step: "terminal",
+    deadlines: {},
+    nextStepLabel: "Deposit refunded",
+  });
+});
+
+test("Issue #269 resume: declined and expired win over the signing steps; the hold boundary itself is still active", () => {
+  const signing = { escrowContractId: "CESCROW", escrowDeployXdr: "deploy-xdr" };
+  assert.deepEqual(
+    deriveResumeDescriptor(resumeInput({ ...signing, declinedAt: RESUME_NOW - 10, holdExpiresAt: RESUME_NOW - 10 }), RESUME_NOW),
+    { step: "declined", deadlines: {}, nextStepLabel: "The shop declined this hold" },
+  );
+  assert.deepEqual(
+    deriveResumeDescriptor(resumeInput({ ...signing, holdExpiresAt: RESUME_NOW - 1 }), RESUME_NOW),
+    { step: "expired", deadlines: { holdExpiresAt: RESUME_NOW - 1 }, nextStepLabel: "This hold has expired" },
+  );
+  assert.deepEqual(
+    deriveResumeDescriptor(
+      resumeInput({ holdReleasedAt: RESUME_NOW - 10, holdReleaseReason: "shop-closed-date", holdExpiresAt: RESUME_NOW - 10 }),
+      RESUME_NOW,
+    ),
+    {
+      step: "expired",
+      deadlines: { holdExpiresAt: RESUME_NOW - 10 },
+      nextStepLabel: "The shop closed this date — pick another slot",
+    },
+  );
+  // Exactly at holdExpiresAt the hold is still active (requireHoldNotExpired
+  // is strictly-past), so a deploy built for it is still signable.
+  assert.equal(
+    deriveResumeDescriptor(resumeInput({ ...signing, holdExpiresAt: RESUME_NOW }), RESUME_NOW).step,
+    "deploy-built",
+  );
+});
+
+test("Issue #269 resume: getBookingView carries the descriptor for the booking's own client only", async () => {
+  const result = openTestDatabase();
+  try {
+    const clientAddress = Keypair.random().publicKey();
+    // seedBooking credits a sufficient anchor deposit by default, so this
+    // hold resumes at the lock; it sets no hold expiry, so no deadline.
+    const bookingId = await seedBooking(result, { clientWalletAddress: clientAddress });
+    assert.deepEqual((await getBookingView(result.db, bookingId, clientAddress, RESUME_NOW)).resume, {
+      step: "hold",
+      deadlines: {},
+      nextStepLabel: "Lock your deposit",
+    });
+
+    await updateEscrowContractId(result.db, bookingId, fakeContractId(), "stored-deploy-xdr", "deploy-tx-hash");
+    const view = await getBookingView(result.db, bookingId, clientAddress, RESUME_NOW);
+    assert.equal(view.resume.step, "deploy-built");
+    assert.equal(view.resume.envelopeXdr, "stored-deploy-xdr");
+    assert.equal(view.resume.envelopeKind, "deploy");
+
+    // The stored envelope reaches no other wallet: the view itself 404s.
+    await assert.rejects(
+      () => getBookingView(result.db, bookingId, Keypair.random().publicKey(), RESUME_NOW),
+      BookingNotFoundError,
+    );
   } finally {
     closeDatabase(result);
   }

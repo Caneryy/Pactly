@@ -4,13 +4,13 @@ import { getReviewReportsForAdmin, hideReviewAsAdmin, unhideReviewAsAdmin } from
 import type { ReviewReportItem } from "../../api/types";
 import { PageMasthead } from "../../components/PageMasthead";
 import { starsFor } from "../../lib/reviews";
-import { getSession } from "../../wallet";
+import { useSession } from "../../session/SessionProvider";
 
 /** `/admin/review-reports`: reported reviews, newest first. An admin hides one
  * with a recorded reason (it then drops out of the shop page and its average)
  * or puts it back. */
 export function ReviewReportsPage() {
-  const session = getSession();
+  const { session } = useSession();
   const [reports, setReports] = useState<ReviewReportItem[] | undefined>();
   const [error, setError] = useState<string | undefined>();
   const [reason, setReason] = useState<Record<string, string>>({});

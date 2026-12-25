@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import {
@@ -22,7 +23,7 @@ import { TryAmount } from "../../components/TryAmount";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { formatSlotDay, groupSlotsByDay } from "../../lib/time";
-import { getSession, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 /** `/providers/:id` -- a public profile, no sign-in required
  * (EXPERIENCE.md: "Discovery, search, profile viewing ... need no
@@ -31,7 +32,7 @@ import { getSession, type Session } from "../../wallet";
 export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [session] = useState<Session | undefined>(() => getSession());
+  const { session } = useSession();
   // The list behind the verified-session count is the shop owner's alone.
   const { data: ownProfile } = useOwnProviderProfile(session);
   const isOwner = ownProfile !== undefined && ownProfile.id === id;

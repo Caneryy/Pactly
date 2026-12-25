@@ -16,6 +16,7 @@ import { ResolutionsPage } from "./pages/admin/ResolutionsPage";
 import { ApplicationsPage } from "./pages/admin/ApplicationsPage";
 import { ApplyPage } from "./pages/apply/ApplyPage";
 import { ReviewReportsPage } from "./pages/admin/ReviewReportsPage";
+import { RequireAdmin, RequireSession } from "./session/SessionProvider";
 
 /** The minimal top bar every screen shares (Task list): brand, and the
  * escrow-provenance note DESIGN.md/EXPERIENCE.md require to be visible
@@ -51,17 +52,18 @@ export function App() {
         <Route path="/providers/apply" element={<ApplyPage />} />
         <Route path="/providers/:id" element={<ProviderProfilePage />} />
         <Route path="/book/:providerId" element={<BookingPage />} />
+        <Route path="/bookings/:bookingId/resume" element={<RequireSession><BookingPage /></RequireSession>} />
         <Route path="/proof/:id" element={<ProofPage />} />
-        <Route path="/me/bookings" element={<MyBookingsPage />} />
-        <Route path="/me/events" element={<EventsPage />} />
-        <Route path="/me/sessions" element={<SessionsPage />} />
-        <Route path="/panel/profile" element={<ProfileEditorPage />} />
-        <Route path="/panel/availability" element={<AvailabilityPage />} />
-        <Route path="/panel/bookings" element={<BookingsPage />} />
-        <Route path="/panel/cash-out" element={<CashOutPage />} />
-        <Route path="/admin/resolutions" element={<ResolutionsPage />} />
-        <Route path="/admin/applications" element={<ApplicationsPage />} />
-        <Route path="/admin/review-reports" element={<ReviewReportsPage />} />
+        <Route path="/me/bookings" element={<RequireSession><MyBookingsPage /></RequireSession>} />
+        <Route path="/me/events" element={<RequireSession><EventsPage /></RequireSession>} />
+        <Route path="/me/sessions" element={<RequireSession><SessionsPage /></RequireSession>} />
+        <Route path="/panel/profile" element={<RequireSession><ProfileEditorPage /></RequireSession>} />
+        <Route path="/panel/availability" element={<RequireSession><AvailabilityPage /></RequireSession>} />
+        <Route path="/panel/bookings" element={<RequireSession><BookingsPage /></RequireSession>} />
+        <Route path="/panel/cash-out" element={<RequireSession><CashOutPage /></RequireSession>} />
+        <Route path="/admin/resolutions" element={<RequireAdmin><ResolutionsPage /></RequireAdmin>} />
+        <Route path="/admin/applications" element={<RequireAdmin><ApplicationsPage /></RequireAdmin>} />
+        <Route path="/admin/review-reports" element={<RequireAdmin><ReviewReportsPage /></RequireAdmin>} />
       </Routes>
     </>
   );
