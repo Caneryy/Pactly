@@ -115,3 +115,35 @@ test("starts and serves /health when declared-but-empty variables are empty", as
     await exited;
   }
 });
+
+/** Loads `config.ts` in its own process and prints the origins it allows. */
+async function allowedOrigins(overrides: NodeJS.ProcessEnv): Promise<{ code: number | null; origins: string[]; stderr: string }> {
+  const module = new URL("../src/config.ts", import.meta.url).href;
+  const script = `const { config } = await import(${JSON.stringify(module)}); console.log(JSON.stringify(config.allowedOrigins));`;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    env: { ...baseEnv(3001), ...overrides },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => (stdout += chunk));
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise<number | null>((done) => child.on("close", done));
+  return { code, origins: code === 0 ? (JSON.parse(stdout) as string[]) : [], stderr };
+}
+
+test("allowed origins: local ones only with a localhost passkey host, exact origins only", async () => {
+  const local = ["http://localhost:5173", "http://127.0.0.1:5173"];
+  const [defaults, deployed, listed, path] = await Promise.all([
+    allowedOrigins({}),
+    allowedOrigins({ PACTLY_RP_ID: "app.example", PACTLY_RP_ORIGIN: "https://app.example,http://localhost:5173" }),
+    allowedOrigins({ PACTLY_RP_ID: "app.example", PACTLY_ALLOWED_ORIGINS: "https://Partner.example/, http://127.0.0.1:5173" }),
+    allowedOrigins({ PACTLY_ALLOWED_ORIGINS: "https://app.example/path" }),
+  ]);
+  assert.deepEqual(defaults.origins, local);
+  assert.deepEqual(deployed.origins, ["https://app.example"]);
+  assert.deepEqual(listed.origins, ["https://partner.example"]);
+  assert.equal(path.code, 1);
+  assert.match(path.stderr, /PACTLY_ALLOWED_ORIGINS/);
+});

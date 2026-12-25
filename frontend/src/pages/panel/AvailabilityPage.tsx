@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { CalendarBlankIcon } from "@phosphor-icons/react";
 
@@ -22,7 +23,7 @@ import type { ProviderBreak } from "../../api/types";
 import { formatSlotTime } from "../../lib/time";
 import { TryAmount } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 const GRID_DAYS = 14;
 const GRID_START_HOUR = 8;
@@ -168,7 +169,7 @@ function previewDeposit(priceSmallestUnit: string | undefined, depositRateBps: n
  * panel (EXPERIENCE.md "Availability & rules"). Desktop-first per Epic 3
  * context; the grid still respects the 44px touch target floor. */
 export function AvailabilityPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
 
   const profileQuery = useOwnProviderProfile(session);
   const updateRules = useUpdateProviderRules(session);
