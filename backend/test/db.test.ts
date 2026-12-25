@@ -16,6 +16,8 @@ import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { eq } from "drizzle-orm";
+import { is } from "drizzle-orm";
+import { SQLiteTable, getTableConfig } from "drizzle-orm/sqlite-core";
 
 import { getBookingById, updateBalanceState, updateEscrowContractId, updateEscrowState } from "../src/db/bookings.js";
 import { getProviderProfileById, updateProviderProfileRules } from "../src/db/providerProfiles.js";
@@ -25,7 +27,15 @@ import { getCursor, setCursor } from "../src/db/cursor.js";
 import { getProcessedEvent, insertProcessedEventIfNew } from "../src/db/processedEvents.js";
 import * as schema from "../src/db/schema.js";
 import { providerApplications, reviews } from "../src/db/schema.js";
-import { runMigrations } from "../src/db/migrations.js";
+import {
+  runMigrations,
+  getVersion,
+  LATEST,
+  NewerDatabaseError,
+  runMigration,
+  hasColumn,
+  type Migration,
+} from "../src/db/migrations.js";
 import { processEvent } from "../src/chain/event-worker.js";
 import { openDatabase } from "../src/db/client.js";
 import {
@@ -1016,5 +1026,256 @@ test("restore refuses a corrupt backup, a newer-schema backup, and a database a 
     assert.ok(readFileSync(live).equals(before));
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #260: versioned, ordered migrations
+// ---------------------------------------------------------------------------
+
+function tableNames(sqlite: Database.Database): Set<string> {
+  return new Set(
+    (sqlite
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+      .all() as Array<{ name: string }>).map((row) => row.name),
+  );
+}
+
+function columnInfo(sqlite: Database.Database, table: string): Map<string, { notnull: number; dflt_value: unknown; pk: number }> {
+  const info = new Map<string, { notnull: number; dflt_value: unknown; pk: number }>();
+  for (const row of sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+    notnull: number;
+    dflt_value: unknown;
+    pk: number;
+  }>) {
+    info.set(row.name, { notnull: row.notnull, dflt_value: row.dflt_value, pk: row.pk });
+  }
+  return info;
+}
+
+function drizzleTables() {
+  const tables: Array<{ name: string; columns: Array<{ name: string; notNull: boolean; hasDefault: boolean }> }> = [];
+  for (const value of Object.values(schema)) {
+    if (!is(value, SQLiteTable)) continue;
+    const config = getTableConfig(value);
+    tables.push({
+      name: config.name,
+      columns: config.columns.map((column) => ({
+        name: column.name,
+        notNull: Boolean(column.notNull),
+        hasDefault: Boolean(column.hasDefault),
+      })),
+    });
+  }
+  return tables;
+}
+
+test("a fresh database is migrated to the latest version and carries every table", () => {
+  const result = openTestDatabase();
+  try {
+    assert.equal(getVersion(result.sqlite), LATEST, "fresh database is stamped at the latest version");
+    const tables = tableNames(result.sqlite);
+    for (const drizzleTable of drizzleTables()) {
+      assert.ok(tables.has(drizzleTable.name), `missing table ${drizzleTable.name}`);
+    }
+    // The baseline migration creates every table from schema.ts.
+    assert.ok(tables.has("bookings"));
+    assert.ok(tables.has("audit_log"));
+    assert.ok(tables.has("schema_version"), "the schema_version bookkeeping table exists");
+    // Indexes from the baseline are present.
+    const indexes = new Set(
+      (result.sqlite
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`)
+        .all() as Array<{ name: string }>).map((row) => row.name),
+    );
+    assert.ok(indexes.has("idx_bookings_open_escrow"));
+    assert.ok(indexes.has("idx_provider_profiles_discoverable"));
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("an old-fixture database with no version table is stamped and upgraded without losing objects", async () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.pragma("foreign_keys = ON");
+    // A pre-versioning database: an old bookings shape (pre-Story 2.6) with
+    // none of the later columns and no schema_version table at all.
+    sqlite.exec(`CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE)`);
+    sqlite.exec(`CREATE TABLE provider_profiles (
+      id TEXT PRIMARY KEY, wallet_address TEXT NOT NULL UNIQUE, category_id TEXT NOT NULL REFERENCES categories(id),
+      bio TEXT NOT NULL DEFAULT '', session_format TEXT NOT NULL, session_length_minutes INTEGER NOT NULL,
+      price_amount TEXT NOT NULL, deposit_rate_bps INTEGER NOT NULL, cancellation_window_hours INTEGER NOT NULL,
+      is_approved INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+    )`);
+    sqlite.exec(`CREATE TABLE bookings (
+      id TEXT PRIMARY KEY, provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+      client_wallet_address TEXT NOT NULL, token_address TEXT NOT NULL, deposit_amount TEXT NOT NULL,
+      balance_amount TEXT NOT NULL DEFAULT '0', cancel_deadline INTEGER NOT NULL, escrow_state TEXT,
+      balance_state TEXT NOT NULL DEFAULT 'unpaid', created_at INTEGER NOT NULL
+    )`);
+
+    const categoryId = randomUUID();
+    sqlite.prepare(`INSERT INTO categories (id, name, slug) VALUES (?, 'Consulting', ?)`).run(categoryId, `c-${categoryId}`);
+    const providerProfileId = randomUUID();
+    sqlite
+      .prepare(
+        `INSERT INTO provider_profiles
+          (id, wallet_address, category_id, session_format, session_length_minutes, price_amount, deposit_rate_bps, cancellation_window_hours, created_at)
+         VALUES (?, ?, ?, 'video', 50, '10000000', 2000, 24, ?)`,
+      )
+      .run(providerProfileId, `GPROVIDER${providerProfileId.replace(/-/g, "").toUpperCase()}`, categoryId, Date.now());
+    const bookingId = randomBookingId();
+    sqlite
+      .prepare(
+        `INSERT INTO bookings (id, provider_profile_id, client_wallet_address, token_address, deposit_amount, cancel_deadline, created_at)
+         VALUES (?, ?, 'GCLIENTOLD', 'CTOKENOLD', '1000000', ?, ?)`,
+      )
+      .run(bookingId, providerProfileId, Math.floor(Date.now() / 1000) + 3600, Date.now());
+
+    runMigrations(sqlite);
+
+    // Stamped at the latest version, and every baseline column is present.
+    assert.equal(getVersion(sqlite), LATEST);
+    for (const column of [
+      "escrow_contract_id",
+      "client_reminder_silenced",
+      "escrow_entry_archived",
+      "intake_answers",
+    ]) {
+      assert.ok(hasColumn(sqlite, "bookings", column), `expected ${column} to be added by the baseline migration`);
+    }
+    // The pre-existing row survives unchanged.
+    const db = drizzle(sqlite, { schema });
+    const booking = await getBookingById(db, bookingId);
+    assert.equal(booking?.clientWalletAddress, "GCLIENTOLD", "the pre-existing row must survive the migration");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("an old-fixture database already stamped at version 1 is self-healed, not re-stamped", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.pragma("foreign_keys = ON");
+    sqlite.exec(`CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE)`);
+    // A realistic pre-versioning bookings shape (pre-3.4): every column the
+    // baseline indexes reference is present, but a later-added column is not.
+    sqlite.exec(`CREATE TABLE bookings (
+      id TEXT PRIMARY KEY, provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+      client_wallet_address TEXT NOT NULL, token_address TEXT NOT NULL, deposit_amount TEXT NOT NULL,
+      balance_amount TEXT NOT NULL DEFAULT '0', cancel_deadline INTEGER NOT NULL, escrow_state TEXT,
+      balance_state TEXT NOT NULL DEFAULT 'unpaid', escrow_contract_id TEXT,
+      slot_id TEXT REFERENCES availability_slots(id), hold_expires_at INTEGER,
+      escrow_deploy_xdr TEXT, escrow_deploy_tx_hash TEXT, deploy_submitted_at INTEGER,
+      created_at INTEGER NOT NULL
+    )`);
+    // Simulate a database that was already stamped at version 1 by an earlier release.
+    sqlite.exec(`CREATE TABLE schema_version (version INTEGER NOT NULL)`);
+    sqlite.exec(`INSERT INTO schema_version (version) VALUES (1)`);
+
+    runMigrations(sqlite);
+
+    // Pending migrations ran up to the latest version, and the missing later
+    // column was added by self-heal.
+    assert.equal(getVersion(sqlite), LATEST);
+    assert.ok(hasColumn(sqlite, "bookings", "client_reminder_silenced"));
+    assert.ok(hasColumn(sqlite, "bookings", "escrow_entry_archived"));
+    assert.ok(hasColumn(sqlite, "bookings", "swap_quote_path"), "pending swap-path migration added its column");
+    assert.ok(hasColumn(sqlite, "bookings", "swap_max_send_amount"));
+    assert.ok(hasColumn(sqlite, "bookings", "swap_expires_at"));
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("a failing migration step rolls back to the previous version", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`);
+    sqlite.exec(`INSERT INTO schema_version (version) VALUES (1)`);
+
+    const failing: Migration = {
+      version: 2,
+      up: (inner) => {
+        inner.exec(`CREATE TABLE should_not_exist (id TEXT PRIMARY KEY)`);
+        throw new Error("migration boom");
+      },
+    };
+    assert.throws(() => runMigration(sqlite, failing), /migration boom/);
+
+    // Rolled back: the table never landed and the version did not advance.
+    assert.equal(getVersion(sqlite), 1);
+    const leftover = sqlite
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_not_exist'`)
+      .all();
+    assert.equal(leftover.length, 0, "a failed migration step leaves nothing behind");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("a database newer than this code refuses to open with a clear error", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`);
+    sqlite.exec(`INSERT INTO schema_version (version) VALUES (${LATEST + 1})`);
+    assert.throws(
+      () => runMigrations(sqlite),
+      (error: unknown) => {
+        assert.ok(error instanceof NewerDatabaseError, "expected a NewerDatabaseError");
+        assert.equal((error as NewerDatabaseError).databaseVersion, LATEST + 1);
+        assert.equal((error as NewerDatabaseError).latest, LATEST);
+        assert.ok(
+          /database is at schema version/.test((error as Error).message),
+          "the error names both versions",
+        );
+        return true;
+      },
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("the migrated database matches Drizzle schema.ts: tables, columns, nullability and defaults", () => {
+  const result = openTestDatabase();
+  try {
+    const actualTables = tableNames(result.sqlite);
+    for (const drizzleTable of drizzleTables()) {
+      assert.ok(
+        actualTables.has(drizzleTable.name),
+        `table ${drizzleTable.name} declared in schema.ts is missing from the migrated database`,
+      );
+      const actualColumns = columnInfo(result.sqlite, drizzleTable.name);
+      const expectedNames = new Set(drizzleTable.columns.map((column) => column.name));
+      assert.deepEqual(
+        [...actualColumns.keys()].sort(),
+        [...expectedNames].sort(),
+        `column names for ${drizzleTable.name}`,
+      );
+      for (const column of drizzleTable.columns) {
+        const actual = actualColumns.get(column.name);
+        assert.ok(actual, `column ${drizzleTable.name}.${column.name} exists`);
+        // SQLite's `PRAGMA table_info` reports notnull=0 / dflt_value=null for
+        // PRIMARY KEY columns even though they're effectively non-nullable and
+        // auto-assigned rowids -- skip those checks for them.
+        if (actual.pk === 0) {
+          assert.equal(
+            actual.notnull,
+            column.notNull ? 1 : 0,
+            `${drizzleTable.name}.${column.name} nullability`,
+          );
+          assert.equal(
+            actual.dflt_value !== null,
+            column.hasDefault,
+            `${drizzleTable.name}.${column.name} default presence`,
+          );
+        }
+      }
+    }
+  } finally {
+    closeDatabase(result);
   }
 });

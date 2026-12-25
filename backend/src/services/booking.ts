@@ -2579,9 +2579,202 @@ function derivePendingAction(booking: BookingRow, lifecycleAction: EscrowLifecyc
   return null;
 }
 
+/** Issue #269: where a client who left mid-signing (refresh, closed tab,
+ * second visit) resumes this booking. Derived purely from the booking row
+ * (plus the reconciler's lifecycle action, when the caller has it) by
+ * {@link deriveResumeDescriptor} -- no new column records it, so it can
+ * never disagree with the state `lockDeposit`/`fundDeposit` will act on. */
+export type ResumeStep =
+  | "hold"
+  | "awaiting-payment"
+  | "deploy-built"
+  | "deploy-submitted"
+  | "fund-built"
+  | "confirming"
+  | "locked"
+  | "terminal"
+  | "declined"
+  | "expired";
+
+export interface ResumeDescriptor {
+  step: ResumeStep;
+  /** The unsigned envelope still waiting for the client's signature, when
+   * Pactly stored one. Only the deploy XDR is ever persisted
+   * (`escrowDeployXdr`); a built fund transaction keeps only its hash, so
+   * `fund-built` carries no envelope and the client re-calls the fund
+   * endpoint for a fresh one (`fundDeposit` itself refuses if the earlier
+   * fund already landed). Present only on `deploy-built` today. */
+  envelopeXdr?: string;
+  envelopeKind?: "deploy" | "fund";
+  deadlines: {
+    /** UTC epoch seconds the hold (and with it lock/fund) runs out --
+     * omitted once the hold no longer gates anything (locked, terminal,
+     * declined, confirming) or was never set. Kept on `expired` so the
+     * client can be told when it ran out. */
+    holdExpiresAt?: number;
+    /** UTC epoch seconds the stored envelope's own timebounds run out,
+     * when it decodes and carries one -- omitted otherwise. */
+    envelopeExpiresAt?: number;
+  };
+  /** Plain words for the one next thing, e.g. "Sign to fund your escrow".
+   * A label, never a state claim: `locked` here still comes only from the
+   * reconciler-written `escrowState`, exactly as everywhere else. */
+  nextStepLabel: string;
+}
+
+/** The booking-row fields {@link deriveResumeDescriptor} reads -- a
+ * structural subset of {@link BookingRow}, so a test (or any caller with a
+ * booking-ish object) needs no database row. `lifecycleAction` is the
+ * reconciler's latest recorded action for this booking, when known. */
+export type ResumeDescriptorInput = Pick<
+  BookingRow,
+  | "escrowState"
+  | "declinedAt"
+  | "holdReleasedAt"
+  | "holdReleaseReason"
+  | "holdExpiresAt"
+  | "escrowContractId"
+  | "escrowDeployXdr"
+  | "deploySubmittedAt"
+  | "escrowFundTxHash"
+  | "anchorDepositId"
+  | "anchorDepositStatus"
+  | "anchorDepositAmountIn"
+  | "depositAmount"
+> & { lifecycleAction?: EscrowLifecycleAction | null };
+
+/** SEP-6 statuses `services/localDeposit.ts` maps to its own "failed" --
+ * the transfer is over, so resuming means paying again, not waiting. */
+const FAILED_ANCHOR_DEPOSIT_STATUSES = new Set(["error", "expired", "no_market", "too_small", "too_large"]);
+
+/** The stored envelope's own expiry (its timebounds' `maxTime`, UTC epoch
+ * seconds), or `undefined` when it does not decode as a transaction on
+ * this network or carries no upper bound -- a resume read must never fail
+ * over an envelope it cannot parse. */
+function envelopeExpiresAt(xdr: string): number | undefined {
+  try {
+    const tx = TransactionBuilder.fromXDR(xdr, config.stellarNetworkPassphrase);
+    const maxTime = Number("timeBounds" in tx ? tx.timeBounds?.maxTime : undefined);
+    return Number.isFinite(maxTime) && maxTime > 0 ? maxTime : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Issue #269: the resume descriptor for one booking at `now` (UTC epoch
+ * seconds) -- pure, so every stage is unit-testable without a database.
+ *
+ * Precedence, and why:
+ * - `terminal` (released/refunded) and `locked` (locked, or disputed --
+ *   the deposit is in either way) come first: the reconciler has spoken
+ *   and no hold clock matters any more.
+ * - `declined` next, then a shop-closed hold release as `expired` (the
+ *   reason stays readable on the view's own `holdReleasedReason`).
+ * - `confirming` when chain evidence already shows the escrow funded but
+ *   `escrowState` has not caught up -- before the expiry check, because
+ *   money that landed is never "expired" however the hold clock reads.
+ *   This is the only confirming signal the row carries: there is no
+ *   fund-submitted timestamp (submitting a fund records nothing), so a
+ *   built-but-maybe-submitted fund reads `fund-built` until the
+ *   reconciler moves it to `locked`.
+ * - `expired` once the hold has passed with `escrowState` still `null`
+ *   (strictly past, matching {@link requireHoldNotExpired}: exactly at
+ *   `holdExpiresAt` is still active) -- before the signing steps, because
+ *   `lockDeposit`/`fundDeposit` both refuse from here, so offering a
+ *   signature would only bounce.
+ * - Then the signing steps in flow order: `fund-built` (a fund hash is
+ *   stored), `deploy-submitted` (deploy relayed, fund not built yet),
+ *   `deploy-built` (contract persisted, deploy not relayed -- carries the
+ *   stored envelope when there is one; a contract with no stored XDR
+ *   needs `lockDeposit`'s `rebuild` path, hence no envelope).
+ * - Finally the pre-deploy steps: `awaiting-payment` while a local-
+ *   currency transfer is in flight or credited short of the deposit
+ *   (the same id-plus-amount test `lockDeposit` applies), else `hold` --
+ *   no payment started, a failed one to retry, or a sufficient one
+ *   waiting to be locked.
+ */
+export function deriveResumeDescriptor(booking: ResumeDescriptorInput, now: number): ResumeDescriptor {
+  const holdDeadline = booking.holdExpiresAt !== null ? { holdExpiresAt: booking.holdExpiresAt } : {};
+
+  if (booking.escrowState === "released" || booking.escrowState === "refunded") {
+    return {
+      step: "terminal",
+      deadlines: {},
+      nextStepLabel: booking.escrowState === "released" ? "Deposit released" : "Deposit refunded",
+    };
+  }
+  if (booking.escrowState === "locked" || booking.escrowState === "disputed") {
+    return {
+      step: "locked",
+      deadlines: {},
+      nextStepLabel: booking.escrowState === "disputed" ? "Deposit locked — dispute open" : "Deposit locked",
+    };
+  }
+  if (booking.declinedAt !== null) {
+    return { step: "declined", deadlines: {}, nextStepLabel: "The shop declined this hold" };
+  }
+  if (booking.holdReleasedAt !== null || booking.holdReleaseReason !== null) {
+    return {
+      step: "expired",
+      deadlines: holdDeadline,
+      nextStepLabel: "The shop closed this date — pick another slot",
+    };
+  }
+  if (booking.lifecycleAction === "funded") {
+    return { step: "confirming", deadlines: {}, nextStepLabel: "Waiting for the network to confirm" };
+  }
+  if (booking.holdExpiresAt !== null && booking.holdExpiresAt < now) {
+    return { step: "expired", deadlines: holdDeadline, nextStepLabel: "This hold has expired" };
+  }
+  if (booking.deploySubmittedAt !== null && booking.escrowFundTxHash !== null) {
+    return { step: "fund-built", deadlines: holdDeadline, nextStepLabel: "Finish funding your escrow" };
+  }
+  if (booking.deploySubmittedAt !== null) {
+    return { step: "deploy-submitted", deadlines: holdDeadline, nextStepLabel: "Sign to fund your escrow" };
+  }
+  if (booking.escrowContractId !== null) {
+    if (!booking.escrowDeployXdr) {
+      return { step: "deploy-built", deadlines: holdDeadline, nextStepLabel: "Rebuild the escrow setup" };
+    }
+    const expiresAt = envelopeExpiresAt(booking.escrowDeployXdr);
+    return {
+      step: "deploy-built",
+      envelopeXdr: booking.escrowDeployXdr,
+      envelopeKind: "deploy",
+      deadlines: { ...holdDeadline, ...(expiresAt !== undefined ? { envelopeExpiresAt: expiresAt } : {}) },
+      nextStepLabel: "Sign to create your escrow",
+    };
+  }
+
+  let credited = 0n;
+  try {
+    credited = BigInt(booking.anchorDepositAmountIn ?? "0");
+  } catch {
+    credited = 0n;
+  }
+  const paymentSufficient = booking.anchorDepositId !== null && credited >= BigInt(booking.depositAmount);
+  if (booking.anchorDepositId !== null && !paymentSufficient) {
+    if (booking.anchorDepositStatus !== null && FAILED_ANCHOR_DEPOSIT_STATUSES.has(booking.anchorDepositStatus)) {
+      return { step: "hold", deadlines: holdDeadline, nextStepLabel: "Try paying your deposit again" };
+    }
+    return { step: "awaiting-payment", deadlines: holdDeadline, nextStepLabel: "Finish paying your deposit" };
+  }
+  return {
+    step: "hold",
+    deadlines: holdDeadline,
+    nextStepLabel: paymentSufficient ? "Lock your deposit" : "Pay your deposit",
+  };
+}
+
 export interface BookingView {
   id: string;
   escrowState: BookingRow["escrowState"];
+  /** Issue #269: where this booking's own client resumes signing -- see
+   * {@link deriveResumeDescriptor}. Built only inside this view, which
+   * {@link getBookingForClient} already scopes to the booking's own
+   * client wallet, so a stored envelope here reaches no other wallet. */
+  resume: ResumeDescriptor;
   /** The finer lifecycle label Epic 3's UI needs (Story 2.6's
    * `getEscrowLifecycle`) -- `undefined` fields when nothing has been
    * recorded yet. */
@@ -2804,6 +2997,7 @@ export async function getBookingView(
   return {
     id: booking.id,
     escrowState: booking.escrowState,
+    resume: deriveResumeDescriptor({ ...booking, lifecycleAction: lifecycle.action }, now),
     lifecycle: { contractId: lifecycle.contractId, action: lifecycle.action, outcome: lifecycle.outcome },
     pendingAction: derivePendingAction(booking, lifecycle.action),
     holdExpiresAt: booking.holdExpiresAt,
