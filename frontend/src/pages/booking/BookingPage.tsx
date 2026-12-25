@@ -48,6 +48,8 @@ import { signInErrorMessage } from "../../components/SignInPanel";
 import { SignInCancelledError, assertMoneyAction, signXdr, type Session } from "../../wallet";
 import { runTxPipeline } from "../../lib/txPipeline";
 import { resumeInit, resumeUrl } from "../../lib/resumeFlow";
+import { isAnchorCompletionMessage } from "../../lib/anchorPopup";
+import { ANCHOR_HOME_DOMAIN } from "../../wallet/endpoints";
 
 /** A human-readable display phase -- distinct from the ref-based "engine"
  * state below (review follow-up: the engine state -- which contractId is
@@ -359,6 +361,33 @@ export function BookingPage() {
       setPhase("locked");
     }
   }, [phase, booking.data?.escrowState]);
+
+  // Issue #254: when the SEP-24 deposit runs in the anchor's popup, listen
+  // for its completion message. Only the anchor's own https origin is
+  // trusted; any other origin is ignored. Status polling below stays active
+  // as the fallback when no message arrives or the popup is closed early.
+  useEffect(() => {
+    if (!hold || !session || localDeposit?.rail !== "sep24") return;
+    const bookingId = hold.bookingId;
+    const activeSession = session;
+    function onMessage(event: MessageEvent) {
+      if (!isAnchorCompletionMessage(event.origin, event.data, ANCHOR_HOME_DOMAIN)) return;
+      void getLocalDeposit(bookingId, activeSession)
+        .then((next) => {
+          setLocalDeposit(next);
+          if (next.holdExpiresAt) {
+            setHold((current) =>
+              current ? { ...current, holdExpiresAt: next.holdExpiresAt ?? current.holdExpiresAt } : current,
+            );
+          }
+        })
+        .catch(() => {
+          /* the status poll below retries */
+        });
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [hold, session, localDeposit?.rail]);
 
   // Story 2.4: poll the local-currency transfer while it is waiting, so
   // a completed (or simulated) bank transfer surfaces as "Money received"
@@ -1000,6 +1029,18 @@ export function BookingPage() {
     return true;
   }
 
+  /** Issue #254: opens the anchor's SEP-24 page in a popup. A browser that
+   * blocks it leaves the panel's own button as the way in; status polling
+   * continues either way. */
+  function openInteractivePopup(url: string): void {
+    const popup = window.open(url, "pactly-anchor-deposit", "width=480,height=720");
+    if (!popup) {
+      setLocalNotice("Your browser blocked the anchor's payment window. Allow pop-ups, or use the button below.");
+      return;
+    }
+    popup.focus?.();
+  }
+
   async function applyLocalDepositResponse(
     activeSession: Session,
     bookingId: string,
@@ -1029,12 +1070,18 @@ export function BookingPage() {
       // inside the pipeline closure).
       const openedDeposit = opened;
       setLocalDeposit(openedDeposit);
+      if (openedDeposit.rail === "sep24" && openedDeposit.interactiveUrl) {
+        openInteractivePopup(openedDeposit.interactiveUrl);
+      }
       if (openedDeposit.holdExpiresAt) {
         setHold((current) => (current ? { ...current, holdExpiresAt: openedDeposit.holdExpiresAt ?? current.holdExpiresAt } : current));
       }
       return;
     }
     setLocalDeposit(result);
+    if (result.rail === "sep24" && result.interactiveUrl) {
+      openInteractivePopup(result.interactiveUrl);
+    }
     if (result.holdExpiresAt) {
       setHold((current) => (current ? { ...current, holdExpiresAt: result.holdExpiresAt ?? current.holdExpiresAt } : current));
     }
@@ -1135,6 +1182,9 @@ export function BookingPage() {
       if (result?.ok) {
         const data = await result.json() as LocalDepositView;
         setLocalDeposit(data);
+        if (data.rail === "sep24" && data.interactiveUrl) {
+          openInteractivePopup(data.interactiveUrl);
+        }
         if (data.holdExpiresAt) {
           setHold((current) => (current ? { ...current, holdExpiresAt: data.holdExpiresAt ?? current.holdExpiresAt } : current));
         }
@@ -1425,6 +1475,9 @@ export function BookingPage() {
                     busy={localBusy}
                     onSimulate={() => void handleSimulate()}
                     onRetry={() => void retryFailedDeposit()}
+                    onOpenInteractive={() => {
+                      if (localDeposit.interactiveUrl) openInteractivePopup(localDeposit.interactiveUrl);
+                    }}
                   />
                 )}
                 {localReceived && (

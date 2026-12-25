@@ -1180,6 +1180,9 @@ export async function listBookingRowsForProviderInRange(
 
 export interface AnchorDepositSnapshot {
   id: string;
+  /** Issue #254: which pay-in rail opened this transfer. Omitted on poll
+   * refreshes so the stored rail is left untouched. */
+  rail?: "sep6" | "sep24";
   status: string;
   moreInfoUrl?: string | null;
   bankDetailsJson?: string | null;
@@ -1205,6 +1208,7 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
     .update(bookings)
     .set({
       anchorDepositId: snapshot.id,
+      ...(snapshot.rail ? { anchorDepositRail: snapshot.rail } : {}),
       anchorDepositStatus: snapshot.status,
       anchorDepositMoreInfoUrl: snapshot.moreInfoUrl ?? null,
       anchorDepositBankDetails: snapshot.bankDetailsJson ?? null,

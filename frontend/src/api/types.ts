@@ -616,10 +616,14 @@ export interface BankDetails {
 }
 
 export type LocalDepositStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositRail = "sep6" | "sep24";
 
 export interface LocalDepositView {
   status: LocalDepositStatus;
   statusLabel: string;
+  /** Issue #254: SEP-6 shows bank details; SEP-24 opens the anchor's page. */
+  rail: LocalDepositRail;
+  interactiveUrl?: string;
   bankDetails: BankDetails;
   moreInfoUrl?: string;
   expiresAt?: number;

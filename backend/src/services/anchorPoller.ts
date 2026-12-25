@@ -5,6 +5,7 @@
  * Overlap is prevented by the `anchor-poll` job lease in `jobs/registry.ts`.
  */
 import { fetchSep6Transaction, type Sep6Transaction } from "../anchor/sep6-deposit.js";
+import { fetchSep24Transaction } from "../anchor/sep24.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
 import {
   listOpenAnchorDeposits,
@@ -202,7 +203,10 @@ export async function pollAnchorTransfersOnce(db: Db, deps: AnchorPollDeps = {})
     }
     calls += 1;
     try {
-      const tx = await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
+      const tx =
+        booking.anchorDepositRail === "sep24"
+          ? await fetchSep24Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl })
+          : await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
       await applyDepositStatus(db, booking, tx.status, nowMs, tx);
     } catch {
       // Anchor unreachable: keep the last stored status. While the

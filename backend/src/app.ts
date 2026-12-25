@@ -240,6 +240,7 @@ import {
   SandboxOnlyError,
   beginBookingAnchorAuth,
   completeBookingAnchorAuth,
+  openInteractiveLocalDeposit,
   openLocalDeposit,
   readLocalDeposit,
   simulateLocalDeposit,
@@ -2185,6 +2186,30 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       await ensureCustodialReady(c.get("walletAddress"));
       const result = await openLocalDeposit(db, bookingId, c.get("walletAddress"), {
+        ...localDepositDeps,
+        confirmedQuote,
+      });
+      return c.json(result);
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // Issue #254: open the interactive (SEP-24) deposit rail explicitly for a
+  // held booking. Stores the anchor transaction id and rail kind on the
+  // booking; an already-open SEP-6 transfer is returned unchanged.
+  app.post("/bookings/:id/deposit/local/interactive", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const confirmedQuote = parseConfirmedQuote(body);
+    try {
+      await ensureCustodialReady(c.get("walletAddress"));
+      const result = await openInteractiveLocalDeposit(db, bookingId, c.get("walletAddress"), {
         ...localDepositDeps,
         confirmedQuote,
       });
