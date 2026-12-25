@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { CalendarCheckIcon } from "@phosphor-icons/react";
 
@@ -7,7 +8,8 @@ import type { ClientBookingListItem, ProviderReview } from "../../api/types";
 import { BookingCard } from "../../components/BookingCard";
 import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
+import { resumeUrl } from "../../lib/resumeFlow";
 
 /** `GET /me/bookings` also carries these fields for settled bookings; the
  * shared list type predates them, so widen only this page's local view. */
@@ -24,7 +26,7 @@ type ClientBookingWithDetails = ClientBookingListItem & {
  * payment, and now also at this read).
  */
 export function MyBookingsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
 
   const bookingsQuery = useMyBookings(session);
 
@@ -139,9 +141,14 @@ export function MyBookingsPage() {
               clientReminderSilenced={booking.clientReminderSilenced}
               onToggleSilence={() => void handleToggleSilence(booking.id, Boolean(booking.clientReminderSilenced))}
               continueHref={
-                booking.escrowState === null && booking.declinedAt === null && booking.slotStartsAt !== null
-                  ? `/book/${booking.provider.id}?slot=${booking.slotStartsAt}`
+                booking.escrowState === null && booking.declinedAt === null
+                  ? resumeUrl(booking.id)
                   : undefined
+              }
+              continueLabel={
+                booking.contractId
+                  ? "Continue: sign to fund your escrow"
+                  : "Continue: finish locking your deposit"
               }
             />
           ))}

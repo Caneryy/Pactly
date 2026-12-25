@@ -8,7 +8,7 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { weeklyHoursToSlots } from "../../lib/staff";
 import { formatSlotWeekdayTime } from "../../lib/time";
-import { getSession, type Session } from "../../wallet";
+import { useSession } from "../../session/SessionProvider";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -23,7 +23,7 @@ function errorText(error: unknown): string {
 /** Issue #359: the shop's staff. Each member has their own hours; money still
  * goes to the shop's wallet. */
 export function StaffPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession } = useSession();
   const staffQuery = useOwnStaff(session);
   const profileQuery = useOwnProviderProfile(session);
   const { create, update, setSlots } = useStaffMutations(session);

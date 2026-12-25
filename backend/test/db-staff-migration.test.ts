@@ -30,6 +30,8 @@ function downgradeToBeforeStaff(sqlite: ReturnType<typeof openTestDatabase>["sql
   sqlite.exec(`INSERT INTO availability_slots SELECT id, provider_profile_id, starts_at, withdrawn_at, created_at FROM availability_slots_copy`);
   sqlite.exec(`DROP TABLE availability_slots_copy`);
   sqlite.exec(`DROP TABLE shop_staff`);
+  // Such a database is stamped with the baseline version only.
+  sqlite.exec(`UPDATE schema_version SET version = 1`);
   sqlite.pragma("foreign_keys = ON");
 }
 
