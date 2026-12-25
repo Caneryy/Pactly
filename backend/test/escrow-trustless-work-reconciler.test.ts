@@ -469,6 +469,65 @@ test("the same anomaly over ten passes stores one row with a count of ten and lo
   }
 });
 
+test("an unrequested contract backs off, a new ledger sequence resets it, and recovery marks the row resolved (issue #248)", async () => {
+  const result = openTestDatabase();
+  try {
+    const seed = await seedReconcilableBooking(result);
+    const unknown = fakeEscrowRow(seed, { contractId: fakeContractId(), lastLedgerSeq: "100" });
+
+    const first = await runOnce(result.db, { listEscrows: listEscrowsReturning([unknown]) });
+    assert.equal(first.anomalies, 1);
+    assert.equal(first.skippedBackoff, 0);
+
+    const second = await runOnce(result.db, { listEscrows: listEscrowsReturning([unknown]) });
+    assert.equal(second.skippedBackoff, 1, "the same ledger sequence inside the backoff window is skipped");
+    assert.equal(second.anomalies, 0);
+
+    const third = await runOnce(result.db, { listEscrows: listEscrowsReturning([{ ...unknown, lastLedgerSeq: "200" }]) });
+    assert.equal(third.skippedBackoff, 0, "a new ledger sequence resets the backoff");
+    assert.equal(third.anomalies, 1);
+
+    let anomalies = await listEscrowAnomalies(result.db, { state: "all" });
+    assert.equal(anomalies.length, 1);
+    assert.equal(anomalies[0]?.kind, "unrequested-contract");
+    assert.equal(anomalies[0]?.occurrences, 2);
+
+    // Recovery: an anomaly on the seed's own escrow clears when a later pass is definite.
+    const bad = fakeEscrowRow(seed, { status: "active", balance: "1", lastLedgerSeq: "oops" });
+    await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, bad);
+    assert.equal((await listEscrowAnomalies(result.db, { state: "resolved" })).length, 0);
+    const good = fakeEscrowRow(seed, { status: "active", balance: "1", lastLedgerSeq: "100" });
+    await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, good);
+    const resolved = await listEscrowAnomalies(result.db, { state: "resolved" });
+    assert.equal(resolved.length, 1, "recovery marks the row resolved, not deleted");
+    assert.equal(resolved[0]?.kind, "invalid-ledger-seq");
+    assert.ok(resolved[0]?.resolvedAt);
+    anomalies = await listEscrowAnomalies(result.db, { state: "open" });
+    assert.equal(anomalies.length, 1, "the unrequested-contract anomaly on another escrow stays open");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a manual reconcile request for a backed-off booking bypasses the backoff (issue #248)", async () => {
+  const result = openTestDatabase();
+  try {
+    const seed = await seedReconcilableBooking(result);
+    // A row whose engagementId belongs to another booking is a row-mismatch
+    // anomaly on the seed's own contract.
+    const mismatch = fakeEscrowRow(seed, { engagementId: randomBookingId(), lastLedgerSeq: "100" });
+    await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, mismatch);
+
+    const skipped = await runOnce(result.db, { listEscrows: listEscrowsReturning([mismatch]) });
+    assert.equal(skipped.skippedBackoff, 1);
+    const manual = await runOnce(result.db, { listEscrows: listEscrowsReturning([mismatch]), bookingId: seed.bookingId });
+    assert.equal(manual.skippedBackoff, 0, "a manual request for one booking bypasses the backoff");
+    assert.equal(manual.anomalies, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
 test("a resolved dispute with a non-zero balance (overfunded by a third party) still applies the recorded decision, logged rather than stuck", async () => {
   const result = openTestDatabase();
   try {

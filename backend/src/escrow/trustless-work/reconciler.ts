@@ -764,6 +764,17 @@ export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconc
   const rows = await fetchOwnedEscrows(listEscrows, contractIds);
 
   for (const row of rows) {
+    // Issue #248: an escrow with an open anomaly is not re-evaluated until
+    // its exponential backoff expires -- including a row for an unrequested
+    // contract id, which would otherwise be reported every pass. A
+    // caller-requested refresh for one booking bypasses this.
+    if (!bookingId) {
+      const openAnomalies = await listOpenAnomaliesForContract(db, row.contractId);
+      if (isAnomalyBackedOff(openAnomalies, row.lastLedgerSeq, Date.now(), ANOMALY_BACKOFF_BASE_MS, ANOMALY_BACKOFF_CEILING_MS)) {
+        skippedBackoff += 1;
+        continue;
+      }
+    }
     const candidate = byContractId.get(row.contractId);
     if (!candidate) {
       // A row Pactly did not ask for -- the SDK should never return one
@@ -782,16 +793,6 @@ export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconc
       );
       anomalies += 1;
       continue;
-    }
-    // Issue #248: an escrow with an open anomaly is not re-evaluated until
-    // its exponential backoff expires. A caller-requested refresh for one
-    // booking bypasses this.
-    if (!bookingId) {
-      const openAnomalies = await listOpenAnomaliesForContract(db, row.contractId);
-      if (isAnomalyBackedOff(openAnomalies, row.lastLedgerSeq, Date.now(), ANOMALY_BACKOFF_BASE_MS, ANOMALY_BACKOFF_CEILING_MS)) {
-        skippedBackoff += 1;
-        continue;
-      }
     }
     const outcome = await processEscrowRow(db, candidate.booking, candidate.providerAddress, platformAddress, row, log);
     if (outcome === "applied") applied += 1;
