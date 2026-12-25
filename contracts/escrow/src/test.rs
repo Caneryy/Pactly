@@ -2936,3 +2936,29 @@ fn reschedule_of_a_refunded_booking_is_rejected() {
     );
     assert_nothing_changed(&f, &before);
 }
+
+#[test]
+fn error_catalogue_has_unique_discriminants_outside_the_reserved_token_range() {
+    let source = include_str!("error.rs");
+    let body = source
+        .split("pub enum Error {")
+        .nth(1)
+        .and_then(|tail| tail.split('\n').next().map(|_| tail))
+        .and_then(|tail| tail.split('}').next())
+        .expect("Error enum body");
+    let mut codes = [0_u32; 32];
+    let mut count = 0;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with("//") || line.starts_with("*") || line.is_empty() {
+            continue;
+        }
+        let Some((_, value)) = line.split_once('=') else { continue };
+        let code: u32 = value.trim().trim_end_matches(',').parse().expect("numeric error discriminant");
+        assert!(!codes[..count].contains(&code), "duplicate escrow error discriminant {code}");
+        assert!(!(10..=15).contains(&code), "error discriminant {code} is reserved for the Stellar Asset Contract");
+        codes[count] = code;
+        count += 1;
+    }
+    assert_eq!(count, 17);
+}
