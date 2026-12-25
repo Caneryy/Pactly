@@ -40,7 +40,7 @@
  * function's own doc comment below.
  */
 import { randomBytes } from "node:crypto";
-import { TransactionBuilder } from "@stellar/stellar-sdk";
+import { TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
 
 import { config } from "../config.js";
@@ -84,6 +84,8 @@ import {
   recordProviderCancellationCountedSync,
   setEscrowActionSubmittedAtSync,
   setBalancePaymentBuiltHashSync,
+  recordBalancePaymentSubmittedSync,
+  releaseBalancePaymentBuiltHashSync,
   setEscrowActionTxHashSync,
   setEscrowFundTxHashSync,
   setPendingDisputeSync,
@@ -130,12 +132,16 @@ import { FIAT_AMOUNT_DECIMALS, USDC_AMOUNT_DECIMALS, validatedDecimalAmount } fr
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
 import { UsdcTrustlineMissingError } from "../anchor/errors.js";
 import {
+  PAYMENT_TIMEOUT_SECONDS,
   buildBalancePaymentTransaction,
+  lookupPaymentTransaction,
   submitBalancePaymentTransaction,
+  verifyPaymentTransactionOperations,
   type BuildPaymentDeps,
   type SubmitPaymentDeps,
+  type TransactionLookupDeps,
 } from "../payments/stellar.js";
-import { PaymentUnavailableError } from "../payments/errors.js";
+import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "../payments/errors.js";
 import { appendAuditEntrySync, auditedTransaction, type AuditAction, type AuditDetail } from "../db/auditLog.js";
 import type { Db, DbOrTx } from "../db/client.js";
 import { BALANCE_STATES, type BalanceState, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "../db/schema.js";
@@ -2029,6 +2035,17 @@ export async function buildBalancePayment(
   if (booking.balanceAmount === "0") {
     throw new NothingToPayError();
   }
+  if (booking.balancePaymentBuiltHash) {
+    const expiresAt = booking.balancePaymentBuiltExpiresAt;
+    if (expiresAt !== null && now < expiresAt) {
+      throw new PaymentConfirmingError(
+        "An earlier balance payment could still confirm on the network. Wait a few moments, then try again.",
+      );
+    }
+    // Its time bounds have passed and it was never confirmed: release it so
+    // this booking can be rebuilt.
+    await releaseBalancePaymentBuiltHashSync(db, bookingId);
+  }
   const providerAddress = await requireProviderAddress(db, booking);
 
   let usdc: UsdcAsset;
@@ -2063,7 +2080,7 @@ export async function buildBalancePayment(
     );
   }
   auditedTransaction(db, (tx) => {
-    setBalancePaymentBuiltHashSync(tx, bookingId, built.txHash);
+    setBalancePaymentBuiltHashSync(tx, bookingId, built.txHash, now + PAYMENT_TIMEOUT_SECONDS);
     auditBookingStep(tx, bookingId, { wallet: clientWalletAddress, role: "client" }, "build.balance", {
       txHash: built.txHash,
       detail: { amount: booking.balanceAmount, asset: usdc.code },
@@ -2119,7 +2136,19 @@ export async function submitBalancePayment(
   if (booking.balancePaymentBuiltHash.toLowerCase() !== hash) {
     throw new XdrMismatchError();
   }
-  const result = await submitBalancePaymentTransaction(signedXdr, deps);
+  // Mark the attempt before the network call: if it times out or the
+  // response is lost, the row stays "confirming" and the runner (or a
+  // manual check again) looks the built hash up later.
+  recordBalancePaymentSubmittedSync(db, bookingId, now);
+  let result: Awaited<ReturnType<typeof submitBalancePaymentTransaction>>;
+  try {
+    result = await submitBalancePaymentTransaction(signedXdr, deps);
+  } catch (error) {
+    if (error instanceof PaymentFailedError) {
+      await releaseBalancePaymentBuiltHashSync(db, bookingId);
+    }
+    throw error;
+  }
   const recorded = auditedTransaction(db, (tx) => {
     const changed = markBalancePaidPlatformSync(tx, bookingId, result.txHash);
     // The payment is on the ledger either way.
@@ -2140,6 +2169,139 @@ export async function submitBalancePayment(
     throw new BalanceAlreadySettledError(bookingId, result.txHash);
   }
   return result;
+}
+
+export type PaymentReconcileOutcome =
+  | "confirmed"
+  | "failed"
+  | "pending"
+  | "released"
+  | "mismatch"
+  | "already_settled"
+  | "unavailable"
+  | "none";
+
+export interface ReconcilePaymentDeps extends TransactionLookupDeps {
+  now?: number;
+  resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
+  fetchImpl?: import("../anchor/http.js").AnchorFetchLike;
+  log?: (message: string) => void;
+}
+
+export function effectiveBalanceState(
+  booking: Pick<BookingRow, "balanceState" | "balancePaymentBuiltHash" | "balancePaymentSubmittedAt">,
+): BalanceState {
+  if (
+    booking.balanceState === "unpaid"
+    && booking.balancePaymentBuiltHash
+    && booking.balancePaymentSubmittedAt !== null
+  ) {
+    return "confirming";
+  }
+  return booking.balanceState;
+}
+
+/** Issue #249: looks one booking's built balance-payment hash up on the
+ * ledger, verifies the confirmed operations, and applies the result exactly
+ * once. Used by the runner tick and the manual "check again" route. */
+export async function reconcileBookingBalancePayment(
+  db: Db,
+  bookingId: string,
+  deps: ReconcilePaymentDeps = {},
+): Promise<PaymentReconcileOutcome> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const log = deps.log ?? ((message: string) => console.error(message));
+  const booking = await getBookingById(db, bookingId);
+  if (!booking || !booking.balancePaymentBuiltHash) return "none";
+  if (booking.balanceState === "paid_platform") return "none";
+  const builtHash = booking.balancePaymentBuiltHash;
+
+  let response;
+  try {
+    response = await lookupPaymentTransaction(builtHash, deps);
+  } catch (error) {
+    log(
+      `[balance-payment] lookup for booking ${bookingId} (tx ${builtHash}) failed: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "unavailable";
+  }
+
+  if (response.status === rpc.Api.GetTransactionStatus.FAILED) {
+    await releaseBalancePaymentBuiltHashSync(db, bookingId);
+    return "failed";
+  }
+  if (response.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+    if (booking.balancePaymentBuiltExpiresAt === null || now >= booking.balancePaymentBuiltExpiresAt) {
+      await releaseBalancePaymentBuiltHashSync(db, bookingId);
+      return "released";
+    }
+    return "pending";
+  }
+
+  let usdc: UsdcAsset;
+  try {
+    usdc = await (deps.resolveUsdcAsset ?? resolveUsdcAsset)();
+  } catch (error) {
+    log(
+      `[balance-payment] could not resolve USDC to verify booking ${bookingId} (tx ${builtHash}): ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "unavailable";
+  }
+  let providerAddress: string;
+  try {
+    providerAddress = await requireProviderAddress(db, booking);
+  } catch (error) {
+    log(
+      `[balance-payment] booking ${bookingId} has no provider address to verify tx ${builtHash}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "mismatch";
+  }
+  const matches = verifyPaymentTransactionOperations(response, {
+    sourceAddress: booking.clientWalletAddress,
+    destinationAddress: providerAddress,
+    assetCode: usdc.code,
+    assetIssuer: usdc.issuer,
+    amount: booking.balanceAmount,
+  });
+  if (!matches) {
+    log(
+      `[balance-payment] booking ${bookingId} tx ${builtHash} confirmed with operations that do not match the built payment; not marking paid`,
+    );
+    return "mismatch";
+  }
+
+  let outcome: PaymentReconcileOutcome = "pending";
+  auditedTransaction(db, (tx) => {
+    if (markBalancePaidPlatformSync(tx, bookingId, builtHash)) {
+      appendAuditEntrySync(tx, {
+        actorWallet: null,
+        role: "system",
+        action: "balance.paid-platform",
+        target: { type: "booking", id: bookingId },
+        txHash: builtHash,
+        detail: { amount: booking.balanceAmount, asset: usdc.code },
+      });
+      outcome = "confirmed";
+      return;
+    }
+    // The balance moved on while the platform payment was confirming -- a
+    // provider's cash mark won the race. Keep that state, record the late
+    // platform payment once for support, and release the hash.
+    appendAuditEntrySync(tx, {
+      actorWallet: null,
+      role: "system",
+      action: "balance.paid-unrecorded",
+      target: { type: "booking", id: bookingId },
+      txHash: builtHash,
+      detail: { amount: booking.balanceAmount, asset: usdc.code },
+    });
+    releaseBalancePaymentBuiltHashSync(tx, bookingId);
+    outcome = "already_settled";
+  });
+  return outcome;
 }
 
 /**
@@ -2687,6 +2849,9 @@ export interface BookingView {
    * database snapshot rather than a fresh chain read. */
   stale: boolean;
   provider: BookingProviderSummary;
+  /** Issue #249: `balanceState`, with `"confirming"` exposed while a
+   * submitted platform payment is awaiting its ledger result. */
+  balanceState: BalanceState;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` otherwise -- unpaid, or paid in cash, which has
    * no transaction to point at). Drives the balance row's own Stellar
@@ -2883,6 +3048,7 @@ export async function getBookingView(
     provider: profile
       ? { id: profile.id, displayName: profile.displayName, title: profile.title }
       : { id: booking.providerProfileId, displayName: "", title: "" },
+    balanceState: effectiveBalanceState(booking),
     balancePaymentTxHash: booking.balancePaymentTxHash,
     intakeAnswers: parseIntakeAnswers(booking.intakeAnswers),
     anchorTransactionId: booking.anchorDepositId,
@@ -3287,7 +3453,7 @@ function toBookingListItemBase(
     escrowState: booking.escrowState,
     lifecycle: { contractId: lifecycle?.contractId, action: lifecycle?.action, outcome: lifecycle?.outcome },
     pendingAction: derivePendingAction(booking, lifecycle?.action),
-    balanceState: booking.balanceState,
+    balanceState: effectiveBalanceState(booking),
     balancePaymentTxHash: booking.balancePaymentTxHash,
     anchorTransactionId: booking.anchorDepositId,
     cancelDeadline: booking.cancelDeadline,

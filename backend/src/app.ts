@@ -111,6 +111,7 @@ import {
   BookingActionPendingError,
   BalanceAlreadySettledError,
   BookingDeployInFlightError,
+  reconcileBookingBalancePayment,
   DepositAlreadyLandedError,
   BookingEscrowStateError,
   BookingHoldExpiredError,
@@ -151,6 +152,7 @@ import {
   submitSignedTransaction,
   getProviderDepositWeekTotals,
   type BuildBalancePaymentDeps,
+  type ReconcilePaymentDeps,
 } from "./services/booking.js";
 import { getProviderTrustlineStatus } from "./services/providerTrustline.js";
 import {
@@ -182,7 +184,7 @@ import {
 import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
 import type { EscrowAdapter } from "./escrow/interface.js";
-import { PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
+import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
 import type { SubmitPaymentDeps } from "./payments/stellar.js";
 import { InvalidBreaksError } from "./services/availability.js";
 import {
@@ -198,12 +200,14 @@ import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type Di
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
+  claimBalanceReconcileSync,
   claimEscrowReconcileSync,
   getBookingById,
   setBookingNote,
   clearBookingNote,
   setLateNote,
 } from "./db/bookings.js";
+import { claimCashOutReconcileSync, getCashOutForProvider } from "./db/cashOuts.js";
 
 import {
   AmountOutOfRangeError,
@@ -232,10 +236,12 @@ import {
   getCashOutBalance,
   listCashOuts,
   pollCashOut,
+  reconcileCashOutPayment,
   startCashOut,
   submitCashOut,
   type CashOutDeps,
 } from "./services/cashOut.js";
+import { findDuplicateBalancePayments, type DuplicateBalancePaymentDeps } from "./services/balancePaymentAudit.js";
 import {
   SandboxOnlyError,
   beginBookingAnchorAuth,
@@ -427,6 +433,12 @@ export interface CreateAppOptions {
    * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
    * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
   submitBalancePaymentDeps?: SubmitPaymentDeps;
+  /** Issue #249: transaction lookup / USDC seams shared by the payment
+   * runner and the manual balance/cash-out "check again" routes. */
+  reconcilePaymentDeps?: ReconcilePaymentDeps;
+  /** Issue #249: overrides the one-off duplicate balance payment audit's
+   * Horizon read and USDC resolution. */
+  duplicateBalancePaymentDeps?: DuplicateBalancePaymentDeps;
   /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
    * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
    * exercise the quote route's success/unavailable/unsupported paths
@@ -495,6 +507,19 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const reconcilePaymentDeps: ReconcilePaymentDeps = {
+    ...options.reconcilePaymentDeps,
+    ...(options.reconcilePaymentDeps?.resolveUsdcAsset
+      ? {}
+      : buildBalancePaymentDeps.resolveUsdcAsset
+        ? { resolveUsdcAsset: buildBalancePaymentDeps.resolveUsdcAsset }
+        : {}),
+    ...(options.reconcilePaymentDeps?.getTransaction
+      ? {}
+      : options.cashOutDeps?.getTransaction
+        ? { getTransaction: options.cashOutDeps.getTransaction }
+        : {}),
+  };
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
@@ -2400,6 +2425,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
       return c.json({ code: "QUOTE_UNAVAILABLE", message: "We couldn't check the cash-out limits just now." }, 503);
     }
+    if (error instanceof PaymentConfirmingError) {
+      return c.json({ code: "PAYMENT_CONFIRMING", message: error.message }, 409);
+    }
     if (error instanceof PaymentFailedError) {
       return c.json({ code: "PAYMENT_FAILED", message: "The cash-out payment was not accepted." }, 502);
     }
@@ -2503,6 +2531,51 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  /** Issue #249: provider-triggered "check again" for a confirming
+   * cash-out transfer, with the same 15-second cool-down as the escrow
+   * reconcile route. */
+  async function handleCashOutReconcile(c: Context<{ Variables: Variables }>) {
+    const id = c.req.param("id");
+    if (!id) {
+      return c.json({ code: "invalid_request", message: "cash-out id is required." }, 400);
+    }
+    try {
+      const wallet = c.get("walletAddress");
+      const row = await getCashOutForProvider(db, id, wallet);
+      if (!row) {
+        return c.json({ code: "CASH_OUT_NOT_FOUND", message: "That cash-out could not be found." }, 404);
+      }
+      if (!row.paymentBuiltHash || row.paymentTxHash || row.status === "paid_out") {
+        return c.json({ code: "CASH_OUT_STATE", message: "No cash-out transfer is waiting for confirmation." }, 409);
+      }
+      const now = Math.floor(Date.now() / 1000);
+      if (!claimCashOutReconcileSync(db, id, now)) {
+        c.header("Retry-After", "15");
+        return c.json(
+          { code: "RECONCILE_RATE_LIMITED", message: "Please wait before refreshing this cash-out again." },
+          429,
+        );
+      }
+      await reconcileCashOutPayment(db, id, {
+        ...reconcilePaymentDeps,
+        now,
+        ...(reconcilePaymentDeps.resolveUsdcAsset
+          ? {}
+          : cashOutDeps.resolveUsdcAsset
+            ? { resolveUsdcAsset: cashOutDeps.resolveUsdcAsset }
+            : {}),
+        ...(cashOutDeps.fetchImpl ? { fetchImpl: cashOutDeps.fetchImpl } : {}),
+      });
+      return c.json(await getCashOut(db, wallet, id, { ...cashOutDeps, now: () => now * 1000 }));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+  app.post("/me/provider/cash-out/:id/reconcile", requirePactlyAuth, handleCashOutReconcile);
+  app.post("/me/provider/cash-out/:id/check", requirePactlyAuth, handleCashOutReconcile);
 
   // ---------------------------------------------------------------------
   // Story 3.6: appointment completion, release and resolution. Every
@@ -2761,6 +2834,19 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     return c.json({ audit: rows });
   });
 
+  /** Issue #249: one-off duplicate balance payment audit for pre-existing
+   * affected bookings. */
+  app.get("/admin/balance-payments/duplicates", requirePactlyAuth, requireAdmin, async (c) => {
+    try {
+      return c.json({ duplicates: await findDuplicateBalancePayments(db, options.duplicateBalancePaymentDeps) });
+    } catch (error) {
+      if (error instanceof PaymentUnavailableError) {
+        return c.json({ code: "PAYMENT_UNAVAILABLE", message: error.message }, 503);
+      }
+      throw error;
+    }
+  });
+
   /** The newest link of the audit chain. Noting it down somewhere outside this
    * database is what later reveals a log that was cut short or replaced
    * (`npm run -w backend audit:verify -- --expect <seq>:<hash>`). */
@@ -2970,6 +3056,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       if (error instanceof BookingEscrowStateError) {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
+      if (error instanceof PaymentConfirmingError) {
+        return c.json({ code: "PAYMENT_CONFIRMING", message: error.message }, 409);
+      }
       if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
         const response = paymentErrorResponse(error);
         return c.json({ code: response.code, message: response.message }, response.status);
@@ -2977,6 +3066,39 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  /** Issue #249: client-triggered "check again" for a confirming balance
+   * payment, sharing the escrow reconcile route's 15-second cool-down. */
+  async function handleBalanceReconcile(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const wallet = c.get("walletAddress");
+      const booking = await getBookingForClient(db, bookingId, wallet);
+      if (booking.balanceState !== "unpaid" || !booking.balancePaymentBuiltHash) {
+        return c.json({ code: "BOOKING_STATE", message: "No balance payment is waiting for confirmation." }, 409);
+      }
+      const now = Math.floor(Date.now() / 1000);
+      if (!claimBalanceReconcileSync(db, bookingId, now)) {
+        c.header("Retry-After", "15");
+        return c.json(
+          { code: "RECONCILE_RATE_LIMITED", message: "Please wait before refreshing this booking again." },
+          429,
+        );
+      }
+      await reconcileBookingBalancePayment(db, bookingId, { ...reconcilePaymentDeps, now });
+      return c.json(await getBookingView(db, bookingId, wallet, now));
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  }
+  app.post("/bookings/:id/balance/reconcile", requirePactlyAuth, handleBalanceReconcile);
+  app.post("/bookings/:id/balance/check", requirePactlyAuth, handleBalanceReconcile);
 
   app.post("/bookings/:id/balance/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");

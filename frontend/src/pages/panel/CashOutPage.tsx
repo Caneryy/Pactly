@@ -69,7 +69,7 @@ export function CashOutPage() {
 
   const cashOuts: CashOutView[] = cashOutsQuery.data?.cashOuts ?? [];
   const pendingKey = cashOuts
-    .filter((cashOut: CashOutView) => cashOut.status === "sent" || cashOut.status === "waiting")
+    .filter((cashOut: CashOutView) => cashOut.status === "sent" || cashOut.status === "waiting" || cashOut.status === "confirming")
     .map((cashOut: CashOutView) => cashOut.id)
     .join(",");
 

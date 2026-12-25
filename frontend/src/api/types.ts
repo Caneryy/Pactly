@@ -313,6 +313,9 @@ export interface BookingView {
    * entry is temporarily unreadable. */
   entryArchived?: boolean;
   provider: BookingProviderSummary;
+  /** Issue #249: `balanceState`, with `"confirming"` while a submitted
+   * platform balance payment waits for its ledger result. */
+  balanceState: BalanceState;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the
    * balance row's own Stellar Expert link. */
@@ -348,7 +351,7 @@ export interface BookingView {
 // file.
 // ---------------------------------------------------------------------------
 
-export type BalanceState = "unpaid" | "paid_platform" | "paid_cash";
+export type BalanceState = "unpaid" | "confirming" | "paid_platform" | "paid_cash";
 
 export interface BookingLifecycle {
   contractId?: string;
@@ -662,7 +665,7 @@ export interface CashOutBalance {
   limits?: CashOutLimits;
 }
 
-export type CashOutStatus = "awaiting_signature" | "waiting" | "sent" | "paid_out" | "failed";
+export type CashOutStatus = "awaiting_signature" | "confirming" | "waiting" | "sent" | "paid_out" | "failed";
 
 export interface CashOutView {
   id: string;

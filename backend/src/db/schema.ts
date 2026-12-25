@@ -229,7 +229,7 @@ export const providerClosedDates = sqliteTable(
 export const ESCROW_STATES = ["locked", "disputed", "released", "refunded"] as const;
 export type EscrowState = (typeof ESCROW_STATES)[number];
 
-export const BALANCE_STATES = ["unpaid", "paid_platform", "paid_cash"] as const;
+export const BALANCE_STATES = ["unpaid", "confirming", "paid_platform", "paid_cash"] as const;
 export type BalanceState = (typeof BALANCE_STATES)[number];
 
 /** Why an unpaid hold ended before its own clock ran out. Today the only
@@ -482,6 +482,19 @@ export const bookings = sqliteTable("bookings", {
    * simply overwrites whatever was stored before.
    */
   balancePaymentBuiltHash: text("balance_payment_built_hash"),
+  /** Issue #249: UTC epoch seconds when the built balance-payment
+   * envelope's own time bounds expire. No new build is accepted while this
+   * is still in the future; once passed and the network never saw the
+   * transaction, the hash is released for rebuilding. */
+  balancePaymentBuiltExpiresAt: integer("balance_payment_built_expires_at"),
+  /** Issue #249: UTC epoch seconds when the signed balance-payment envelope
+   * was first relayed. While the booking is still unpaid and this is set,
+   * the views expose `"confirming"` and the runner looks the hash up. */
+  balancePaymentSubmittedAt: integer("balance_payment_submitted_at"),
+  /** Issue #249: last caller-triggered balance "check again" attempt (UTC
+   * epoch seconds), used for the same 15-second per-booking cool-down as
+   * the escrow reconcile route. */
+  balancePaymentReconcileAttemptedAt: integer("balance_payment_reconcile_attempted_at"),
   /** The real, on-chain transaction hash once `getTransaction` reports
    * SUCCESS for that same payment -- set in the same write that moves
    * `balanceState` to `"paid_platform"`, never before (the spec's own
@@ -619,7 +632,7 @@ export const reviews = sqliteTable("reviews", {
  * own plain-language state (see `services/cashOut.ts`); `anchorStatus`
  * keeps the anchor's raw value for polling and support.
  */
-export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed"] as const;
+export const CASH_OUT_STATES = ["awaiting_signature", "confirming", "waiting", "sent", "paid_out", "failed"] as const;
 export type CashOutState = (typeof CASH_OUT_STATES)[number];
 
 export const cashOuts = sqliteTable("cash_outs", {
@@ -642,6 +655,13 @@ export const cashOuts = sqliteTable("cash_outs", {
   moreInfoUrl: text("more_info_url"),
   /** Hash of the unsigned payment built for this cash-out (submit binding). */
   paymentBuiltHash: text("payment_built_hash"),
+  /** Issue #249: when the built transfer's own time bounds expire. */
+  paymentBuiltExpiresAt: integer("payment_built_expires_at"),
+  /** Issue #249: when the signed transfer was relayed (views expose
+   * `"confirming"` while it is set and the chain result is not yet known). */
+  paymentSubmittedAt: integer("payment_submitted_at"),
+  /** Issue #249: last caller-triggered "check again" attempt. */
+  reconcileAttemptedAt: integer("reconcile_attempted_at"),
   paymentTxHash: text("payment_tx_hash"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
