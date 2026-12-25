@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { CalendarIcon } from "@phosphor-icons/react";
 
@@ -8,7 +9,7 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { shortenStellarId } from "../../lib/stellar";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
 import { SignInPanel } from "../../components/SignInPanel";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 import type { EscrowEvent } from "../../api/types";
 
 const EVENT_LABEL: Record<EscrowEvent["type"], string> = {
@@ -21,13 +22,7 @@ const EVENT_LABEL: Record<EscrowEvent["type"], string> = {
 
 
 export function EventsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => {
-    try {
-      return getSession();
-    } catch {
-      return undefined;
-    }
-  });
+  const { session, setSession, signOut } = useSession();
   const [sessionExpired, setSessionExpired] = useState(false);
 
   const eventsQuery = useMyEvents(session);
