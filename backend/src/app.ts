@@ -139,6 +139,8 @@ import {
   listBookingsForClient,
   listBookingsForProvider,
   listOpenDisputes,
+  listPendingDisputes,
+  InvalidSplitResolutionError,
   lockDeposit,
   markArrived,
   markBalancePaidCash,
@@ -200,10 +202,19 @@ import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 import {
   claimEscrowReconcileSync,
   getBookingById,
+  listActiveBookingsForSlot,
+  listConflictedBookings,
   setBookingNote,
   clearBookingNote,
   setLateNote,
 } from "./db/bookings.js";
+import {
+  acknowledgeEscrowAnomaly,
+  getEscrowAnomaly,
+  listEscrowAnomalies,
+} from "./db/escrowAnomalies.js";
+import { insertAdminDecisionAuditSync } from "./db/adminDecisionAudit.js";
+import { getEscrowDisputeResolution } from "./db/escrowDisputeResolutions.js";
 
 import {
   AmountOutOfRangeError,
@@ -974,10 +985,19 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     ]);
 
     const status = booking.escrowState === "released" ? "released" : booking.escrowState === "refunded" ? "cancelled" : "locked";
+    // Issue #245: a split resolution is shown on the proof page, with each
+    // side's amount. The proof already publishes the deposit, so the shares
+    // are public too.
+    const decision = booking.escrowState === "released" ? await getEscrowDisputeResolution(db, booking.id) : undefined;
+    const resolution =
+      decision?.outcome === "split"
+        ? { outcome: "split" as const, clientAmount: decision.clientAmount, providerAmount: decision.providerAmount }
+        : null;
 
     return c.json({
       id: booking.id,
       status,
+      resolution,
       shop: {
         displayName: profile?.displayName ?? "",
         title: profile?.title ?? "",
@@ -2709,6 +2729,24 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         400,
       );
     }
+    // Issue #245: a split names both sides, as integer strings in smallest
+    // units. The service checks that they add up to the deposit.
+    let split: { clientAmount: string; providerAmount: string } | undefined;
+    if (outcome === "split") {
+      const fields: Record<string, string> = {};
+      const clientAmount = typeof body?.clientAmount === "string" ? body.clientAmount.trim() : "";
+      const providerAmount = typeof body?.providerAmount === "string" ? body.providerAmount.trim() : "";
+      if (!/^\d+$/.test(clientAmount)) {
+        fields.clientAmount = "clientAmount must be a non-negative integer string in smallest units.";
+      }
+      if (!/^\d+$/.test(providerAmount)) {
+        fields.providerAmount = "providerAmount must be a non-negative integer string in smallest units.";
+      }
+      if (Object.keys(fields).length > 0) {
+        return c.json({ code: "invalid_request", message: "The split amounts are invalid.", fields }, 400);
+      }
+      split = { clientAmount, providerAmount };
+    }
     const reason = typeof body?.reason === "string" ? body.reason : undefined;
     const existing = await getBookingById(db, bookingId);
     if (!existing) {
@@ -2717,12 +2755,19 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       const blocked = await rejectIfCircuitOpen(c);
       if (blocked) return blocked;
-      const result = await resolveBookingDispute(db, bookingId, outcome as DisputeOutcome, escrowAdapter, {
-        adminWallet: c.get("walletAddress"),
-        reason,
-      });
+      const result = await resolveBookingDispute(
+        db,
+        bookingId,
+        outcome as DisputeOutcome,
+        escrowAdapter,
+        { adminWallet: c.get("walletAddress"), reason },
+        split,
+      );
       return c.json(result);
     } catch (error) {
+      if (error instanceof InvalidSplitResolutionError) {
+        return c.json({ code: "invalid_request", message: error.message, fields: error.fields }, 400);
+      }
       if (error instanceof BookingActionPendingError) {
         return c.json({ code: "ACTION_PENDING", message: error.message }, 409);
       }
@@ -2743,8 +2788,60 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * view this, whether or not it is also the dispute resolver -- only
    * `/admin/bookings/:id/resolve` itself needs that stricter check. */
   app.get("/admin/disputes", requirePactlyAuth, requireAdmin, async (c) => {
-    const disputes = await listOpenDisputes(db);
-    return c.json({ disputes });
+    const [disputes, pending] = await Promise.all([listOpenDisputes(db), listPendingDisputes(db)]);
+    return c.json({ disputes, pending });
+  });
+
+  /** Issue #248: the open reconciler anomalies, with filters. Any admin may
+   * read them; an acknowledgement is recorded in `admin_decision_audit`. */
+  app.get("/admin/escrow-anomalies", requirePactlyAuth, requireAdmin, async (c) => {
+    const stateParam = c.req.query("state");
+    const state = stateParam === "all" || stateParam === "resolved" ? stateParam : "open";
+    const kind = c.req.query("kind") || undefined;
+    const bookingId = c.req.query("bookingId") || undefined;
+    const anomalies = await listEscrowAnomalies(db, { state, ...(kind ? { kind } : {}), ...(bookingId ? { bookingId } : {}) });
+    return c.json({ anomalies });
+  });
+
+  app.post("/admin/escrow-anomalies/:id/acknowledge", requirePactlyAuth, requireAdmin, async (c) => {
+    const id = c.req.param("id") ?? "";
+    const anomaly = await getEscrowAnomaly(db, id);
+    if (!anomaly) {
+      return c.json({ code: "ANOMALY_NOT_FOUND", message: "No anomaly was found with that id." }, 404);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const note = typeof body?.note === "string" ? body.note.trim() : "";
+    const adminWallet = c.get("walletAddress");
+    await acknowledgeEscrowAnomaly(db, id, adminWallet, note.length > 0 ? note : null, Date.now());
+    insertAdminDecisionAuditSync(db, {
+      adminWallet,
+      action: "acknowledge-anomaly",
+      targetId: id,
+      reason: note.length > 0 ? note : null,
+      decidedAt: Date.now(),
+    });
+    return c.json({ acknowledged: true });
+  });
+
+  /** Issue #246: conflicted bookings, with the booking that holds the same
+   * slot beside them, so an admin can start a refund through the existing
+   * dispute path. */
+  app.get("/admin/bookings/conflicts", requirePactlyAuth, requireAdmin, async (c) => {
+    const conflicts = await listConflictedBookings(db);
+    const now = Math.floor(Date.now() / 1000);
+    return c.json({
+      conflicts: conflicts.map((booking) => ({
+        bookingId: booking.id,
+        slotId: booking.slotId,
+        contractId: booking.escrowContractId,
+        depositAmount: booking.depositAmount,
+        escrowState: booking.escrowState,
+        conflictedAt: booking.conflictedAt,
+        otherBookingIds: booking.slotId
+          ? listActiveBookingsForSlot(db, booking.slotId, booking.id, now).map((other) => other.id)
+          : [],
+      })),
+    });
   });
 
   // ---------------------------------------------------------------------

@@ -70,6 +70,7 @@ import {
   listBookingRowsForProviderInRange,
   listPotentialDoubleSales,
   listConflictingSlotBookings,
+  HOLD_DEPLOY_GRACE_SECONDS,
   clearUnsubmittedEscrowContractId,
   claimEscrowLock,
   releaseEscrowLock,
@@ -87,6 +88,8 @@ import {
   setEscrowActionTxHashSync,
   setEscrowFundTxHashSync,
   setPendingDisputeSync,
+  clearPendingDisputeSync,
+  listStalePendingDisputesSync,
   updateBalanceState,
   updateClientEmail,
   updateEscrowContractIdSync,
@@ -114,9 +117,11 @@ import {
 } from "./availability.js";
 import {
   getEscrowDisputeResolution,
+  getEscrowDisputeResolutionsForBookings,
   recordEscrowDisputeResolution,
   recordEscrowDisputeResolutionSync,
 } from "../db/escrowDisputeResolutions.js";
+import { listOpenAnomaliesForContract, recordSlotConflictSync } from "../db/escrowAnomalies.js";
 import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
 import { listContractDeployments, recordContractDeployment } from "../db/escrowContractDeployments.js";
@@ -125,6 +130,7 @@ import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEsc
 import { getProviderProfileById, getProviderProfileByWallet } from "../db/providerProfiles.js";
 import { getReviewByBookingId, getReviewsForBookings, toReviewView, type ReviewView } from "../db/reviews.js";
 import { computeDepositAmount, NotAProviderError, ProviderNotFoundError } from "./profile.js";
+import { computeSuggestedOutcome } from "./disputePolicy.js";
 import { readClientUsdcHoldings, type ClientUsdcHoldings, type UsdcTrustlineDeps } from "../anchor/trustline.js";
 import { FIAT_AMOUNT_DECIMALS, USDC_AMOUNT_DECIMALS, validatedDecimalAmount } from "../anchor/sep6-deposit.js";
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
@@ -1276,6 +1282,60 @@ export async function fundDeposit(
 
 export interface ResolveBookingDisputeResult extends UnsignedTransaction {
   outcome: DisputeOutcome;
+  /** Issue #245: both present only for a `"split"` outcome. */
+  clientAmount?: string;
+  providerAmount?: string;
+}
+
+/** Issue #245: the two sides of a split resolution, as integer strings in
+ * smallest units. They must sum to the booking's deposit. */
+export interface SplitResolutionAmounts {
+  clientAmount: string;
+  providerAmount: string;
+}
+
+/** Issue #245: a split's amounts are wrong (not integers, negative, both
+ * zero, or not summing to the deposit). Carries the field errors the route
+ * returns as-is. */
+export class InvalidSplitResolutionError extends Error {
+  constructor(
+    message: string,
+    readonly fields: Record<string, string>,
+  ) {
+    super(message);
+    this.name = "InvalidSplitResolutionError";
+  }
+}
+
+/** Validates a split against the booking's own deposit, in exact integer
+ * arithmetic. Throws {@link InvalidSplitResolutionError} with one entry per
+ * bad field. */
+function requireValidSplit(depositAmount: string, split: SplitResolutionAmounts): Required<SplitResolutionAmounts> {
+  const fields: Record<string, string> = {};
+  const isIntegerString = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
+  if (!isIntegerString(split.clientAmount)) {
+    fields.clientAmount = "The client amount must be a non-negative integer string in smallest units.";
+  }
+  if (!isIntegerString(split.providerAmount)) {
+    fields.providerAmount = "The provider amount must be a non-negative integer string in smallest units.";
+  }
+  if (Object.keys(fields).length > 0) {
+    throw new InvalidSplitResolutionError("The split amounts are not valid amounts.", fields);
+  }
+  const clientAmount = split.clientAmount;
+  const providerAmount = split.providerAmount;
+  if (BigInt(clientAmount) + BigInt(providerAmount) !== BigInt(depositAmount)) {
+    throw new InvalidSplitResolutionError(
+      "The two split amounts must add up to the deposit exactly.",
+      { clientAmount: "The two amounts must add up to the deposit.", providerAmount: "The two amounts must add up to the deposit." },
+    );
+  }
+  if (BigInt(clientAmount) === 0n && BigInt(providerAmount) === 0n) {
+    throw new InvalidSplitResolutionError("A split must pay at least one side.", {
+      clientAmount: "A split must pay at least one side.",
+    });
+  }
+  return { clientAmount, providerAmount };
 }
 
 /**
@@ -1306,6 +1366,8 @@ export async function resolveBookingDispute(
   outcome: DisputeOutcome,
   adapter: EscrowAdapter = defaultEscrowAdapter,
   audit?: { adminWallet: string; reason?: string },
+  /** Issue #245: required for `outcome: "split"`, ignored otherwise. */
+  split?: SplitResolutionAmounts,
 ): Promise<ResolveBookingDisputeResult> {
   const booking = await requireBooking(db, bookingId);
   // Issue #33: a second resolve returns the stored outcome and does not
@@ -1313,7 +1375,13 @@ export async function resolveBookingDispute(
   // by an earlier resolution is not re-resolved.
   const existing = await getEscrowDisputeResolution(db, bookingId);
   if (existing) {
-    return { unsignedXdr: "", txHash: existing.txHash, outcome: existing.outcome };
+    return {
+      unsignedXdr: "",
+      txHash: existing.txHash,
+      outcome: existing.outcome,
+      ...(existing.clientAmount !== null ? { clientAmount: existing.clientAmount } : {}),
+      ...(existing.providerAmount !== null ? { providerAmount: existing.providerAmount } : {}),
+    };
   }
   if (booking.escrowState !== "locked" || !booking.escrowContractId) {
     throw new BookingEscrowStateError(
@@ -1336,11 +1404,28 @@ export async function resolveBookingDispute(
     throw new BookingActionPendingError();
   }
   const providerAddress = await requireProviderAddress(db, booking);
-  const targetAddress = outcome === "refund-client" ? booking.clientWalletAddress : providerAddress;
+
+  // Issue #245: a split names both sides; the two full-amount outcomes name
+  // exactly one. A zero side is left out of the distribution list entirely
+  // (the adapter refuses a non-positive amount, and a zero side must behave
+  // exactly like the matching single-recipient outcome).
+  const splitAmounts = outcome === "split" ? requireValidSplit(booking.depositAmount, split ?? { clientAmount: "", providerAmount: "" }) : undefined;
+  const distributions =
+    splitAmounts === undefined
+      ? [
+          {
+            address: outcome === "refund-client" ? booking.clientWalletAddress : providerAddress,
+            amount: booking.depositAmount,
+          },
+        ]
+      : [
+          { address: booking.clientWalletAddress, amount: splitAmounts.clientAmount },
+          { address: providerAddress, amount: splitAmounts.providerAmount },
+        ].filter((distribution) => BigInt(distribution.amount) > 0n);
 
   const result = await adapter.resolveDispute({
     contractId: booking.escrowContractId,
-    distributions: [{ address: targetAddress, amount: booking.depositAmount }],
+    distributions,
   });
 
   const decidedAt = Math.floor(Date.now() / 1000);
@@ -1349,6 +1434,7 @@ export async function resolveBookingDispute(
       bookingId,
       contractId: booking.escrowContractId as string,
       outcome,
+      ...(splitAmounts ? { clientAmount: splitAmounts.clientAmount, providerAmount: splitAmounts.providerAmount } : {}),
       txHash: result.txHash,
       decidedAt,
     });
@@ -1361,7 +1447,15 @@ export async function resolveBookingDispute(
       bookingId,
       { wallet: audit?.adminWallet ?? config.trustlessWorkPlatformAddress, role: "admin" },
       "build.resolve",
-      { txHash: result.txHash, detail: { outcome, amount: booking.depositAmount, asset: DEPOSIT_ASSET_SYMBOL } },
+      {
+        txHash: result.txHash,
+        detail: {
+          outcome,
+          amount: booking.depositAmount,
+          asset: DEPOSIT_ASSET_SYMBOL,
+          ...(splitAmounts ? { clientAmount: splitAmounts.clientAmount, providerAmount: splitAmounts.providerAmount } : {}),
+        },
+      },
     );
     if (audit) {
       const cleanReason = typeof audit.reason === "string" ? audit.reason.trim() : "";
@@ -1375,7 +1469,7 @@ export async function resolveBookingDispute(
     }
   });
 
-  return { ...result, outcome };
+  return { ...result, outcome, ...(splitAmounts ?? {}) };
 }
 
 /**
@@ -1416,6 +1510,20 @@ export async function withdrawDispute(
   const storedEscrowState: string | null = booking.escrowState;
   // If the dispute is already resolved (escrowState is not "disputed"), reject withdrawal
   if (storedEscrowState !== "disputed") {
+    // Issue #247: a dispute is pending until the reconciler confirms it.
+    // Its opener may still withdraw it here, which clears the pending
+    // record and frees the booking for another action.
+    if (storedEscrowState === "locked" && booking.pendingDisputeReason !== null) {
+      if (booking.escrowResolveSubmittedAt !== null) {
+        throw new DisputeAlreadyResolvedError();
+      }
+      clearPendingDisputeSync(db, bookingId);
+      const pendingOpening = await getEscrowDisputeOpening(db, bookingId);
+      if (pendingOpening && pendingOpening.contractId === booking.escrowContractId) {
+        await db.update(escrowDisputeOpenings).set({ withdrawnAt: now }).where(eq(escrowDisputeOpenings.bookingId, bookingId));
+      }
+      return { bookingId, escrowState: "locked", withdrawnAt: now };
+    }
     // If it's already locked (previously withdrawn), this is a safe no-op
     if (storedEscrowState === "locked") {
       const opening = await getEscrowDisputeOpening(db, bookingId);
@@ -1681,19 +1789,7 @@ function isDisputeReasonAllowedForRole(reason: DisputeReason, role: "client" | "
  * (Story 3.6's own Boundaries: "The suggestion is guidance, never automatic"
  * applies doubly here, since there is no suggestion).
  */
-function computeSuggestedOutcome(reason: DisputeReason, booking: BookingRow, now: number): DisputeOutcome | undefined {
-  switch (reason) {
-    case "provider-cancel":
-    case "provider-no-show":
-      return "refund-client";
-    case "client-no-show":
-      return "pay-provider";
-    case "client-cancel":
-      return now <= booking.cancelDeadline ? "refund-client" : "pay-provider";
-    case "disagreement":
-      return undefined;
-  }
-}
+
 
 export interface OpenDisputeResult extends UnsignedTransaction {
   reason: DisputeReason;
@@ -1885,7 +1981,14 @@ export async function listOpenDisputes(db: Db): Promise<AdminDisputeListItem[]> 
   const slots = await Promise.all(slotIds.map((id) => getSlotById(db, id)));
   const slotById = new Map(slots.filter((slot): slot is NonNullable<typeof slot> => Boolean(slot)).map((slot) => [slot.id, slot]));
 
-  return disputedBookings.map((booking) => {
+  // Issue #247: only a chain-confirmed opening belongs in this list. A
+  // submitted but unconfirmed dispute is shown separately (`listPendingDisputes`).
+  const confirmedBookings = disputedBookings.filter((booking) => {
+    const opening = openingByBooking.get(booking.id);
+    return opening === undefined || (opening.contractId === booking.escrowContractId && opening.confirmedAt !== null);
+  });
+
+  return confirmedBookings.map((booking) => {
     const opening = openingByBooking.get(booking.id);
     const matchesCurrentContract = opening !== undefined && opening.contractId === booking.escrowContractId;
     const profile = profileById.get(booking.providerProfileId);
@@ -1908,6 +2011,65 @@ export async function listOpenDisputes(db: Db): Promise<AdminDisputeListItem[]> 
       evidenceHash: matchesCurrentContract ? (opening.evidenceHash ?? undefined) : undefined,
       pendingAction: derivePendingAction(booking, "disputed"),
       intakeAnswers: parseIntakeAnswers(booking.intakeAnswers),
+    };
+  });
+}
+
+/** Issue #247: a dispute that was submitted but not yet confirmed on chain.
+ * Shown separately from the confirmed list, so an admin never treats a
+ * pending dispute as an open one. */
+export interface PendingDisputeListItem {
+  bookingId: string;
+  contractId: string;
+  openedByWallet: string;
+  openedByRole?: DisputeOpenerRole;
+  reason: DisputeReason;
+  amount: Money;
+  provider: BookingProviderSummary;
+  clientWalletAddress: string;
+  /** UTC epoch seconds. */
+  submittedAt: number;
+  pendingAction: EscrowActionKind | null;
+}
+
+export async function listPendingDisputes(db: Db): Promise<PendingDisputeListItem[]> {
+  const candidates = await getReconcilableBookings(db);
+  if (candidates.length === 0) return [];
+  const bookingIds = candidates.map((candidate) => candidate.booking.id);
+  const [lifecycles, openings] = await Promise.all([
+    getEscrowLifecycleForBookings(db, candidates.map((candidate) => candidate.booking)),
+    getEscrowDisputeOpeningsForBookings(db, bookingIds),
+  ]);
+  const pending = candidates.filter((candidate) => {
+    const booking = candidate.booking;
+    if (booking.pendingDisputeReason === null) return false;
+    const opening = openings.get(booking.id);
+    if (opening && opening.contractId === booking.escrowContractId && opening.confirmedAt !== null) return false;
+    return lifecycles.get(booking.id)?.action !== "disputed";
+  });
+  if (pending.length === 0) return [];
+
+  const providerIds = [...new Set(pending.map((candidate) => candidate.booking.providerProfileId))];
+  const profiles = await Promise.all(providerIds.map((id) => getProviderProfileById(db, id)));
+  const profileById = new Map(
+    profiles.filter((profile): profile is NonNullable<typeof profile> => Boolean(profile)).map((profile) => [profile.id, profile]),
+  );
+
+  return pending.map(({ booking }) => {
+    const profile = profileById.get(booking.providerProfileId);
+    return {
+      bookingId: booking.id,
+      contractId: booking.escrowContractId as string,
+      openedByWallet: booking.pendingDisputeOpenerWallet ?? "",
+      openedByRole: booking.pendingDisputeOpenerRole ?? undefined,
+      reason: booking.pendingDisputeReason as DisputeReason,
+      amount: { amount: booking.depositAmount, asset: ASSET },
+      provider: profile
+        ? { id: profile.id, displayName: profile.displayName, title: profile.title }
+        : { id: booking.providerProfileId, displayName: "", title: "" },
+      clientWalletAddress: booking.clientWalletAddress,
+      submittedAt: booking.escrowDisputeSubmittedAt ?? 0,
+      pendingAction: derivePendingAction(booking, "disputed"),
     };
   });
 }
@@ -2640,6 +2802,12 @@ export interface BookingView {
    * `getEscrowLifecycle`) -- `undefined` fields when nothing has been
    * recorded yet. */
   lifecycle: { contractId?: string; action?: string; outcome?: DisputeOutcome };
+  /** Issue #245: the recorded decision, with each side's amount for a split. */
+  resolution: { outcome: DisputeOutcome; clientAmount?: string; providerAmount?: string } | null;
+  /** Issue #248: an open anomaly means the chain state cannot be confirmed. */
+  chainStateUnconfirmed: boolean;
+  /** Issue #246: set when this booking funded while another held its slot. */
+  conflictedAt: number | null;
   /** Story 3.6 (review round): see {@link derivePendingAction}. */
   pendingAction: EscrowActionKind | null;
   holdExpiresAt: number | null;
@@ -2846,6 +3014,23 @@ export async function getBookingView(
     }
   }
 
+  // Issue #245: the recorded decision, once a resolution exists. A split's
+  // two amounts are shown to both parties.
+  const decision = lifecycle.action === "resolved" ? await getEscrowDisputeResolution(db, bookingId) : undefined;
+  const resolutionView = decision
+    ? {
+        outcome: decision.outcome,
+        ...(decision.clientAmount !== null ? { clientAmount: decision.clientAmount } : {}),
+        ...(decision.providerAmount !== null ? { providerAmount: decision.providerAmount } : {}),
+      }
+    : null;
+  // Issue #248: the booking view tells both sides when the chain state
+  // cannot be confirmed, without exposing the internal reason.
+  const openAnomalies = booking.escrowContractId
+    ? await listOpenAnomaliesForContract(db, booking.escrowContractId)
+    : [];
+  const chainStateUnconfirmed = openAnomalies.length > 0;
+
   // Issue #44: include the dispute opener wallet when a dispute is open
   let disputeOpenedByWallet: string | null = null;
   if (lifecycle.action === "disputed") {
@@ -2860,6 +3045,9 @@ export async function getBookingView(
     escrowState: booking.escrowState,
     resume: deriveResumeDescriptor({ ...booking, lifecycleAction: lifecycle.action }, now),
     lifecycle: { contractId: lifecycle.contractId, action: lifecycle.action, outcome: lifecycle.outcome },
+    resolution: resolutionView,
+    chainStateUnconfirmed,
+    conflictedAt: booking.conflictedAt ?? null,
     pendingAction: derivePendingAction(booking, lifecycle.action),
     holdExpiresAt: booking.holdExpiresAt,
     holdReleasedReason: booking.holdReleaseReason,
@@ -3060,30 +3248,11 @@ export async function submitSignedTransaction(
     if (match.kind === "deploy" && booking.escrowContractId && booking.escrowDeployTxHash) {
       recordDeploySubmissionSync(tx, bookingId, booking.escrowContractId, booking.escrowDeployTxHash, now + HOLD_DURATION_SECONDS, now);
     } else if (match.kind === "dispute") {
-      if (booking.escrowContractId && booking.pendingDisputeReason && booking.pendingDisputeOpenerWallet && booking.pendingDisputeOpenerRole) {
-        const suggestedOutcome = computeSuggestedOutcome(booking.pendingDisputeReason, booking, now);
-        recordEscrowDisputeOpeningSync(tx, {
-          bookingId,
-          contractId: booking.escrowContractId,
-          openedByWallet: booking.pendingDisputeOpenerWallet,
-          openedByRole: booking.pendingDisputeOpenerRole,
-          reason: booking.pendingDisputeReason,
-          suggestedOutcome,
-          txHash: hash,
-          openedAt: now,
-          note: booking.pendingDisputeNote ?? undefined,
-          evidenceHash: booking.pendingDisputeEvidenceHash ?? undefined,
-        });
-        // Issue #2: the provider's cancellation counter moves only when the
-        // provider is the cancelling party -- the reason the dispute was opened
-        // under is what names that, never who pressed the button (either side
-        // may report a provider cancellation). The booking-level marker makes
-        // this once-only. A client cancel, a no-show, a plain disagreement and
-        // every refund/release path leave it untouched.
-        if (booking.pendingDisputeReason === "provider-cancel") {
-          recordProviderCancellationCountedSync(tx, bookingId, booking.providerProfileId, now);
-        }
-      }
+      // Issue #247: submitting only marks the dispute pending. The opening
+      // row and the provider cancellation count are written by the
+      // reconciler once the chain confirms the `disputed` action -- a
+      // transaction that is accepted and then fails must leave no dispute
+      // and no permanent mark against the shop.
       setEscrowActionSubmittedAtSync(tx, bookingId, "dispute", now);
     } else if (match.kind === "complete" || match.kind === "approve" || match.kind === "release" || match.kind === "resolve") {
       setEscrowActionSubmittedAtSync(tx, bookingId, match.kind, now);
@@ -3113,7 +3282,9 @@ export async function submitSignedTransaction(
  *    (an in-memory set -- restarting the process re-arms it, which is fine
  *    for a log line, not a correctness mechanism).
  */
-const loggedConflictPairs = new Set<string>();
+/** Pending disputes older than this, never confirmed on chain, are treated
+ * as failed and cleared (issue #247). */
+const PENDING_DISPUTE_TIMEOUT_SECONDS = 30 * 60;
 
 export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = console.error): number {
   const potentialDoubleSales = listPotentialDoubleSales(db, now);
@@ -3124,11 +3295,11 @@ export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000),
     );
   }
 
+  // Issue #246: reports are persisted, so a restart neither repeats nor
+  // loses one (replaces the old in-memory set).
   let newlyLoggedConflicts = 0;
   for (const pair of listConflictingSlotBookings(db, now)) {
-    const key = [pair.slotId, ...[pair.bookingIdA, pair.bookingIdB].sort()].join("|");
-    if (loggedConflictPairs.has(key)) continue;
-    loggedConflictPairs.add(key);
+    if (!recordSlotConflictSync(db, pair.slotId, pair.bookingIdA, pair.bookingIdB, now)) continue;
     newlyLoggedConflicts += 1;
     log(
       `[hold-expiry] anomaly: slot ${pair.slotId} has conflicting bookings ${pair.bookingIdA} and ${pair.bookingIdB}, ` +
@@ -3136,8 +3307,17 @@ export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000),
     );
   }
 
+  // Issue #247: a dispute transaction that failed or expired is cleared, so
+  // the booking is free for another action.
+  for (const booking of listStalePendingDisputesSync(db, now - PENDING_DISPUTE_TIMEOUT_SECONDS)) {
+    if (clearPendingDisputeSync(db, booking.id)) {
+      log(`[hold-expiry] cleared a pending dispute for booking ${booking.id}: its transaction was never confirmed`);
+    }
+  }
+
   return potentialDoubleSales.length + newlyLoggedConflicts;
 }
+
 
 // ---------------------------------------------------------------------------
 // Story 3.5: the two-sided status panel's own list reads
@@ -3392,7 +3572,10 @@ export async function listBookingsForProvider(
   if (!profile) {
     throw new NotAProviderError();
   }
-  const rows = await listBookingRowsForProvider(db, profile.id);
+  // Issue #246: a conflicted booking is left out of the shop's own schedule --
+  // the shop is not asked to serve two clients. It stays visible to the two
+  // clients and in the admin conflicts queue (`GET /admin/bookings/conflicts`).
+  const rows = (await listBookingRowsForProvider(db, profile.id)).filter((row) => row.booking.conflictedAt === null);
   if (rows.length === 0) return [];
 
   const lifecycleByBooking = await getEscrowLifecycleForBookings(
@@ -3503,6 +3686,13 @@ export async function getSlotUnbookableReason(
           or(
             and(isNotNull(bookings.escrowState), ne(bookings.escrowState, "refunded")),
             and(isNull(bookings.escrowState), gte(bookings.holdExpiresAt, now)),
+            // Issue #246: a submitted deploy inside the grace period still
+            // reserves the slot even after the hold clock passed.
+            and(
+              isNull(bookings.escrowState),
+              isNotNull(bookings.deploySubmittedAt),
+              gte(bookings.deploySubmittedAt, now - HOLD_DEPLOY_GRACE_SECONDS),
+            ),
           ),
         ),
       )
@@ -3540,10 +3730,14 @@ export interface DepositWeekTotals {
  * windowEnd]` -- a row with no slot, or outside the window, is in neither
  * total. Amounts are the bookings' own stored deposit amounts, summed with
  * `BigInt` (never a float). */
+/** Issue #245's stated rule: a split resolution counts each side's own
+ * amount -- the client share as `returned`, the provider share as
+ * `released`. A full outcome keeps counting the whole deposit. */
 export function computeDepositWeekTotals(
-  rows: Array<{ booking: Pick<BookingRow, "escrowState" | "depositAmount">; slotStartsAt: number | null }>,
+  rows: Array<{ booking: { id?: string; escrowState: BookingRow["escrowState"]; depositAmount: string }; slotStartsAt: number | null }>,
   windowStart: number,
   windowEnd: number,
+  resolutions?: Map<string, { outcome: DisputeOutcome; clientAmount: string | null; providerAmount: string | null }>,
 ): DepositWeekTotals {
   let returned = 0n;
   let released = 0n;
@@ -3551,10 +3745,16 @@ export function computeDepositWeekTotals(
     if (slotStartsAt === null || slotStartsAt <= windowStart || slotStartsAt > windowEnd) {
       continue;
     }
+    const decision = booking.id !== undefined ? resolutions?.get(booking.id) : undefined;
     if (booking.escrowState === "refunded") {
       returned += BigInt(booking.depositAmount);
     } else if (booking.escrowState === "released") {
-      released += BigInt(booking.depositAmount);
+      if (decision?.outcome === "split" && decision.clientAmount !== null && decision.providerAmount !== null) {
+        returned += BigInt(decision.clientAmount);
+        released += BigInt(decision.providerAmount);
+      } else {
+        released += BigInt(booking.depositAmount);
+      }
     }
   }
   return {
@@ -3577,6 +3777,7 @@ export async function getProviderDepositWeekTotals(
   }
   const windowStart = now - 7 * 24 * 60 * 60;
   const rows = await listBookingRowsForProviderInRange(db, profile.id, windowStart, now);
-  return computeDepositWeekTotals(rows, windowStart, now);
+  const resolutions = await getEscrowDisputeResolutionsForBookings(db, rows.map((row) => row.booking.id));
+  return computeDepositWeekTotals(rows, windowStart, now, resolutions);
 }
 

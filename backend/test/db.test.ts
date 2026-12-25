@@ -1177,8 +1177,9 @@ test("an old-fixture database already stamped at version 1 is self-healed, not r
 
     runMigrations(sqlite);
 
-    // Still version 1 (the latest), and the missing later column was added by self-heal.
-    assert.equal(getVersion(sqlite), 1);
+    // The open applies the pending migrations (version 2) and self-heals the
+    // baseline; the missing later column is added either way.
+    assert.equal(getVersion(sqlite), 2);
     assert.ok(hasColumn(sqlite, "bookings", "client_reminder_silenced"));
     assert.ok(hasColumn(sqlite, "bookings", "escrow_entry_archived"));
   } finally {

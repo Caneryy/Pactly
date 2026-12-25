@@ -6,6 +6,8 @@
  * *reads* this table to learn which of `refunded`/`released` a chain-shown
  * resolved dispute actually means (the read-model shows that a dispute
  * resolved, never to whom the money went).
+ *
+ * Issue #245: a `"split"` decision also carries the two sides' amounts.
  */
 import { eq, inArray } from "drizzle-orm";
 
@@ -16,6 +18,9 @@ export interface NewEscrowDisputeResolution {
   bookingId: string;
   contractId: string;
   outcome: DisputeOutcome;
+  /** Issue #245: both present only for `outcome: "split"`. */
+  clientAmount?: string;
+  providerAmount?: string;
   txHash: string;
   decidedAt: number;
 }
@@ -36,10 +41,21 @@ export async function recordEscrowDisputeResolution(db: Db, values: NewEscrowDis
 
 export function recordEscrowDisputeResolutionSync(db: DbOrTx, values: NewEscrowDisputeResolution): void {
   db.insert(escrowDisputeResolutions)
-    .values(values)
+    .values({
+      ...values,
+      clientAmount: values.clientAmount ?? null,
+      providerAmount: values.providerAmount ?? null,
+    })
     .onConflictDoUpdate({
       target: escrowDisputeResolutions.bookingId,
-      set: { contractId: values.contractId, outcome: values.outcome, txHash: values.txHash, decidedAt: values.decidedAt },
+      set: {
+        contractId: values.contractId,
+        outcome: values.outcome,
+        clientAmount: values.clientAmount ?? null,
+        providerAmount: values.providerAmount ?? null,
+        txHash: values.txHash,
+        decidedAt: values.decidedAt,
+      },
     })
     .run();
 }

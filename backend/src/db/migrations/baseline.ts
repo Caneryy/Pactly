@@ -17,7 +17,7 @@ import { computeAuditHash, computeReasonHash, GENESIS_HASH, type HashedAuditFiel
 
 /** Every secondary index, by name. Mirrors `schema.ts` (same table, columns
  * and `WHERE`). */
-export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+export const INDEXES: ReadonlyArray<{ name: string; sql: string; unique?: boolean }> = [
   // Hold path: the slot-taken check in `insertBookingHoldIfSlotFree`.
   { name: "idx_bookings_slot_id", sql: "ON bookings(slot_id)" },
   // `/me/bookings` and the per-wallet pending-hold cap.
@@ -56,6 +56,19 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
   // Issue #286: the daily sponsorship budget sum.
   { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
+  // Issue #248: one anomaly row per escrow and kind.
+  {
+    name: "idx_escrow_anomalies_contract_kind",
+    sql: "ON escrow_anomalies(contract_id, kind)",
+    unique: true,
+  },
+  { name: "idx_escrow_anomalies_open", sql: "ON escrow_anomalies(resolved_at, last_seen_at)" },
+  // Issue #246: one persisted report per slot conflict pair.
+  {
+    name: "idx_slot_conflict_reports_pair",
+    sql: "ON slot_conflict_reports(slot_id, booking_id_a, booking_id_b)",
+    unique: true,
+  },
 ];
 
 /** `true` when `table` already has a column named `column` -- `PRAGMA
@@ -95,6 +108,33 @@ function createAllTables(sqlite: Database): void {
       count INTEGER NOT NULL,
       blocked_until INTEGER NOT NULL,
       expires_at INTEGER NOT NULL
+    );
+
+    -- Issues #246/#248: created here too so the index self-heal below can
+    -- always find these tables, on every open and every restored backup.
+    CREATE TABLE IF NOT EXISTS escrow_anomalies (
+      id TEXT PRIMARY KEY,
+      booking_id TEXT,
+      contract_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      ledger_seq TEXT,
+      occurrences INTEGER NOT NULL DEFAULT 1,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      resolved_at INTEGER,
+      acknowledged_at INTEGER,
+      acknowledged_by TEXT,
+      note TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS slot_conflict_reports (
+      id TEXT PRIMARY KEY,
+      slot_id TEXT NOT NULL,
+      booking_id_a TEXT NOT NULL,
+      booking_id_b TEXT NOT NULL,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS categories (
@@ -818,7 +858,7 @@ export function ensureIndexes(sqlite: Database): void {
   sqlite
     .transaction(() => {
       for (const index of missing) {
-        sqlite.exec(`CREATE INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
+        sqlite.exec(`CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
       }
     })
     .immediate();

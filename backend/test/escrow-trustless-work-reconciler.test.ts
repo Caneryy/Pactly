@@ -49,6 +49,10 @@ import {
   type BookingRow,
 } from "../src/db/bookings.js";
 import { recordEscrowDisputeResolution } from "../src/db/escrowDisputeResolutions.js";
+import { listEscrowAnomalies } from "../src/db/escrowAnomalies.js";
+import { getEscrowDisputeOpening } from "../src/db/escrowDisputeOpenings.js";
+import { bookings } from "../src/db/schema.js";
+import { eq } from "drizzle-orm";
 import { getEscrowWatermark, setEscrowWatermark } from "../src/db/escrowReconcilerWatermarks.js";
 import { getEscrowProcessedEvent } from "../src/db/escrowProcessedEvents.js";
 import { closeDatabase, openTestDatabase, randomBookingId, seedBooking, seedProviderProfile } from "./helpers.js";
@@ -383,6 +387,83 @@ test("a resolved dispute (recorded decision pay-provider) sets escrow_state to r
     assert.equal(outcome, "applied");
     const booking = await getBooking(result.db, seed.bookingId);
     assert.equal(booking?.escrowState, "released");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a split resolution maps onto released and does not raise the verified-session count (issue #245)", async () => {
+  const result = openTestDatabase();
+  try {
+    const seed = await seedReconcilableBooking(result);
+    await recordEscrowDisputeResolution(result.db, {
+      bookingId: seed.bookingId,
+      contractId: seed.contractId,
+      outcome: "split",
+      clientAmount: "400000",
+      providerAmount: "600000",
+      txHash: "resolve-tx-hash",
+      decidedAt: Date.now(),
+    });
+    const row = fakeEscrowRow(seed, { status: "disputed", balance: "0" }, { dispute: { isDisputed: true, reason: "no-show", resolved: true } });
+    const outcome = await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, row);
+    assert.equal(outcome, "applied");
+    const booking = await getBooking(result.db, seed.bookingId);
+    assert.equal(booking?.escrowState, "released", "a split follows the released terminal state");
+    assert.equal(booking?.verifiedSessionCountedAt, null, "a split does not count as a verified session");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a chain-confirmed dispute writes the opening and the provider cancellation count (issue #247)", async () => {
+  const result = openTestDatabase();
+  try {
+    const seed = await seedReconcilableBooking(result);
+    await result.db.update(bookings).set({
+      pendingDisputeReason: "provider-cancel",
+      pendingDisputeOpenerWallet: seed.clientAddress,
+      pendingDisputeOpenerRole: "client",
+      escrowDisputeTxHash: "pending-hash",
+      escrowDisputeSubmittedAt: 100,
+    }).where(eq(bookings.id, seed.bookingId));
+
+    assert.equal(await getEscrowDisputeOpening(result.db, seed.bookingId), undefined);
+    const row = fakeEscrowRow(seed, { status: "disputed", balance: "1" }, { dispute: { isDisputed: true, reason: "provider-cancel", resolved: false } });
+    const outcome = await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, row);
+    assert.equal(outcome, "applied");
+
+    const opening = await getEscrowDisputeOpening(result.db, seed.bookingId);
+    assert.ok(opening, "the reconciler writes the opening from chain evidence");
+    assert.equal(opening?.reason, "provider-cancel");
+    assert.equal(opening?.openedByWallet, seed.clientAddress);
+    assert.ok(opening?.confirmedAt, "the opening is confirmed by the chain evidence");
+    const booking = await getBooking(result.db, seed.bookingId);
+    assert.ok(booking?.providerCancellationCountedAt, "the provider cancellation count is raised from chain evidence");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("the same anomaly over ten passes stores one row with a count of ten and logs once (issue #248)", async () => {
+  const result = openTestDatabase();
+  try {
+    const seed = await seedReconcilableBooking(result);
+    const row = fakeEscrowRow(seed, { status: "active", balance: "1", lastLedgerSeq: "not-a-number" });
+    const messages: string[] = [];
+    for (let pass = 0; pass < 10; pass += 1) {
+      const outcome = await processEscrowRow(result.db, (await getBooking(result.db, seed.bookingId))!, seed.providerAddress, PLATFORM_ADDRESS, row, (m) => messages.push(m));
+      assert.equal(outcome, "anomaly");
+    }
+    const anomalies = await listEscrowAnomalies(result.db, { state: "all" });
+    assert.equal(anomalies.length, 1);
+    assert.equal(anomalies[0]?.occurrences, 10);
+    assert.equal(messages.filter((message) => message.includes("anomaly")).length, 1, "only the first sight is logged");
+
+    // A second batch pass inside the backoff window skips the escrow.
+    const batch = await runOnce(result.db, { listEscrows: listEscrowsReturning([row]) });
+    assert.equal(batch.skippedBackoff, 1);
+    assert.equal(batch.anomalies, 0);
   } finally {
     closeDatabase(result);
   }
@@ -799,6 +880,8 @@ test("deriveEscrowLifecycle evaluates the derivation order: a resolved dispute w
     bookingId: seed.bookingId,
     contractId: seed.contractId,
     outcome: "pay-provider",
+    clientAmount: null,
+    providerAmount: null,
     txHash: "h",
     decidedAt: 1,
   });
@@ -1013,7 +1096,7 @@ test("runReconcilerOnce with no reconcilable bookings does nothing and never cal
         throw new Error("listEscrows should not have been called");
       },
     });
-    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0 });
+    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0, skippedBackoff: 0 });
   } finally {
     closeDatabase(result);
   }
