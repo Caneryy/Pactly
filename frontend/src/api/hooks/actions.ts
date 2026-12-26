@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "../client";
+import { apiDelete, apiGet, apiPost, apiPostNeedsIdentity, apiPut, ApiError } from "../client";
 import { queryKeys, STALE_TIMES, pollWhile } from "../keys";
 import { applyMutationInvalidations } from "../mutations";
 import type * as T from "../types";
@@ -37,6 +37,7 @@ type AnchorChallengeResponse = T.AnchorChallengeResponse;
 type CustomerIdentityResult = T.CustomerIdentityResult;
 type LocalDepositView = T.LocalDepositView;
 type OpenLocalDepositResponse = T.OpenLocalDepositResponse;
+type NeedsIdentityResult = T.NeedsIdentityResult;
 type AdminApplicationsResponse = T.AdminApplicationsResponse;
 type AdminProviderApplication = T.AdminProviderApplication;
 type DepositPreviewInput = T.DepositPreviewInput;
@@ -242,7 +243,11 @@ export function openLocalDeposit(
   session: Session,
   quote?: QuoteResponse,
 ): Promise<OpenLocalDepositResponse> {
-  return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local`, quote ? { quote } : {}, session.token);
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local`,
+    quote ? { quote } : {},
+    session.token,
+  );
 }
 
 export function submitLocalDepositTrustline(
@@ -251,7 +256,31 @@ export function submitLocalDepositTrustline(
   session: Session,
   quote?: QuoteResponse,
 ): Promise<OpenLocalDepositResponse> {
-  return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local/trustline`, { signedXdr, quote }, session.token);
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/trustline`,
+    { signedXdr, quote },
+    session.token,
+  );
+}
+
+export function openInteractiveLocalDeposit(
+  bookingId: string,
+  session: Session,
+  quote?: QuoteResponse,
+): Promise<OpenLocalDepositResponse> {
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/interactive`,
+    quote ? { quote } : {},
+    session.token,
+  );
+}
+
+export function retryLocalDeposit(bookingId: string, session: Session): Promise<OpenLocalDepositResponse> {
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/retry`,
+    {},
+    session.token,
+  );
 }
 
 export function getLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
@@ -277,11 +306,10 @@ export function submitLocalDepositIdentity(
   bookingId: string,
   fields: Record<string, string>,
   session: Session,
-): Promise<CustomerIdentityResult | LocalDepositView | OpenLocalDepositResponse> {
-  return apiPost<CustomerIdentityResult | LocalDepositView | OpenLocalDepositResponse>(
+): Promise<NeedsIdentityResult | LocalDepositView | OpenLocalDepositResponse> {
+  return apiPostNeedsIdentity<NeedsIdentityResult | LocalDepositView | OpenLocalDepositResponse>(
     `/bookings/${bookingId}/deposit/local/identity`,
     { fields },
     session.token,
   );
 }
-

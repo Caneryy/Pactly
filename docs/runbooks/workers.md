@@ -1,0 +1,3 @@
+# Reconciler or event worker stalled
+
+**Symptom:** booking state stops advancing, `[runner] … tick failed` repeats, or an `[event-worker] anomaly:` appears. **Check:** verify `TRUSTLESS_WORK_API_URL`, `TRUSTLESS_WORK_API_KEY`, and `TRUSTLESS_WORK_PLATFORM_ADDRESS` are configured without printing values; check the host and database health. Unknown/malformed event anomalies are recorded by event id and ledger. **Safe action:** restore partner/database connectivity and allow the next leased tick; confirm the backlog drains. **Do not:** reset the event cursor or delete anomaly/dedupe rows. Tell the operator with the job name, event id, and ledger, omitting payloads.

@@ -1,0 +1,3 @@
+# Stuck hold or funding
+
+**Symptom:** a booking remains pending, the hold expires, or a log contains `[hold-expiry] anomaly:`. **Check:** inspect the booking in the provider/client views and call `GET /health`; use a local DB copy only with `npm run -w backend db:check`. Confirm whether a contract id and funding transaction are present in the booking's proof. **Safe action:** retry the normal booking status/reconcile action once the chain partner is reachable, then compare the resulting transaction on Stellar testnet. **Do not:** create a second booking for the same appointment or relay an old unsigned transaction. Tell the booking owner and deployment operator if funds may have landed without a matching booking.

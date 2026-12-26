@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "../client";
+import { apiDelete, apiGet, apiPost, apiPostNeedsIdentity, apiPut, ApiError } from "../client";
 import { queryKeys, STALE_TIMES, pollWhile } from "../keys";
 import { applyMutationInvalidations } from "../mutations";
 import type * as T from "../types";
@@ -94,7 +94,7 @@ export function verifyCashOutAnchorChallenge(signedXdr: string, session: Session
 }
 
 export function startCashOut(amount: string, session: Session): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
-  return apiPost<StartCashOutIdentityResult | StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
+  return apiPostNeedsIdentity<StartCashOutIdentityResult | StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
 }
 
 export function submitCashOut(cashOutId: string, signedXdr: string, session: Session): Promise<CashOutView> {
@@ -118,10 +118,9 @@ export function submitCashOutIdentity(
   fields: Record<string, string>,
   session: Session,
 ): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
-  return apiPost<StartCashOutIdentityResult | StartCashOutResponse>(
+  return apiPostNeedsIdentity<StartCashOutIdentityResult | StartCashOutResponse>(
     "/me/provider/cash-out/identity",
     { amount, fields },
     session.token,
   );
 }
-

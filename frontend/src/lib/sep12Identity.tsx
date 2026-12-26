@@ -30,6 +30,8 @@ function fieldInput(
             value={value}
             disabled={disabled}
             required={field.required}
+            minLength={field.minLength}
+            maxLength={field.maxLength}
             aria-invalid={field.required && value.trim() === ""}
             onChange={(event) => onChange(event.target.value)}
           />
@@ -80,9 +82,27 @@ function fieldInput(
         </label>
       );
     case "binary":
-      return <span key={field.id} />;
+      return (
+        <div key={field.id} className="sep12-field sep12-field--binary">
+          <span>
+            {field.description || field.id}
+            {field.required ? " (required)" : ""}
+          </span>
+          <span className="sep12-field__hint">
+            Upload this document directly with the anchor. Pactly does not receive or store it.
+          </span>
+        </div>
+      );
     default:
-      return <span key={field.id} />;
+      return (
+        <div key={field.id} className="sep12-field sep12-field--unsupported">
+          <span>
+            {field.description || field.id}
+            {field.required ? " (required)" : ""}
+          </span>
+          <span className="sep12-field__hint">This field type is not supported here.</span>
+        </div>
+      );
   }
 }
 
@@ -98,7 +118,8 @@ export function Sep12IdentityForm({
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | undefined>();
 
-  const missingRequired = fields.filter(
+  const answerableFields = fields.filter((field) => field.type === "text" || field.type === "date" || field.type === "choice");
+  const missingRequired = answerableFields.filter(
     (field) => field.required && (draft[field.id] ?? "").trim() === "",
   );
 
@@ -114,7 +135,8 @@ export function Sep12IdentityForm({
     setSaving(true);
     setNotice(undefined);
     try {
-      await onSave(draft);
+      const submitted = Object.fromEntries(answerableFields.map((field) => [field.id, draft[field.id] ?? ""]));
+      await onSave(submitted);
       setNotice({ text: "Saved. Verifying your information\u2026", isError: false });
     } catch (error) {
       setNotice({
@@ -128,7 +150,7 @@ export function Sep12IdentityForm({
 
   if (fields.length === 0) return null;
 
-  const dirty = fields.some((field) => (draft[field.id] ?? "") !== String(existing[field.id] ?? ""));
+  const dirty = answerableFields.some((field) => (draft[field.id] ?? "") !== String(existing[field.id] ?? ""));
   const disabledFlag = saving || !dirty || missingRequired.length > 0;
   const fieldElements = fields.map((field) =>
     fieldInput(field, draft[field.id] ?? "", (value) => setDraft({ ...draft, [field.id]: value }), disabled),

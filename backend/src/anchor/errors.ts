@@ -106,6 +106,16 @@ export class Sep12NeedsInfoError extends Error {
   }
 }
 
+/** Issue #258: a SEP-12 field value failed local validation (bad name,
+ * type, length or choice) and was not forwarded to the anchor. Maps to
+ * `400 INVALID_IDENTITY_FIELDS`. */
+export class Sep12FieldValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "Sep12FieldValidationError";
+  }
+}
+
 /** A single SEP-12 customer field the frontend renders on a generated form. */
 export interface Sep12Field {
   id: string;

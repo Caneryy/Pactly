@@ -20,6 +20,7 @@ import { config } from "../config.js";
 import {
   AnchorKycError,
   AnchorUnavailableError,
+  Sep12FieldValidationError,
   Sep12NeedsInfoError,
 } from "./errors.js";
 import {
@@ -34,6 +35,15 @@ const ACCEPTED = "ACCEPTED";
 const NEEDS_INFO = "NEEDS_INFO";
 const PROCESSING = "PROCESSING";
 const REJECTED = "REJECTED";
+
+/** Field ids that the anchor's PUT body reserves for its own envelope. A
+ * caller may never supply these as SEP-12 field names. */
+const RESERVED_FIELD_NAMES = new Set(["account", "memo", "id", "type"]);
+/** Conservative field-name shape; an unknown or malformed name is refused. */
+const FIELD_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+/** Absolute cap on a single submitted value, even when the anchor's own
+ * metadata omits maxLength. */
+const MAX_FIELD_VALUE_LENGTH = 1024;
 
 export type Sep12FieldType = "text" | "date" | "choice" | "binary";
 
@@ -224,12 +234,72 @@ export async function submitCustomerFields(
   }
   const kycServer = endpoints.kycServer.replace(/\/$/, "");
 
+  if (typeof params.fields !== "object" || params.fields === null || Array.isArray(params.fields)) {
+    throw new Sep12FieldValidationError("Identity fields must be an object of field names to values.");
+  }
+
+  // Build the allow-list from the fields the anchor actually asked for;
+  // any other name, reserved envelope key, or binary field is refused
+  // before anything is forwarded.
+  const existing = await readCustomerRaw(kycServer, params.account, params.token, fetchImpl);
+  if (existing.status >= 300) {
+    const reason = existing.body && typeof existing.body === "object" && "error" in existing.body
+      ? String((existing.body as { error?: unknown }).error)
+      : undefined;
+    throw new AnchorKycError(
+      `${config.anchorHomeDomain} refused SEP-12 customer lookup (HTTP ${existing.status})${reason ? `: ${reason}` : ""}`,
+    );
+  }
+  const { fields: requestedFields } = parseFields(existing.body);
+  const requestedById = new Map(requestedFields.map((field) => [field.id, field]));
+
+  const sanitized: Record<string, string> = {};
+  for (const [name, value] of Object.entries(params.fields)) {
+    if (!FIELD_NAME_PATTERN.test(name) || RESERVED_FIELD_NAMES.has(name)) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" is not allowed.`);
+    }
+    const field = requestedById.get(name);
+    if (!field) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" was not requested by the anchor.`);
+    }
+    if (field.type === "binary") {
+      throw new Sep12FieldValidationError(`Identity field "${name}" must be uploaded directly to the anchor.`);
+    }
+    if (typeof value !== "string") {
+      throw new Sep12FieldValidationError(`Identity field "${name}" must be text.`);
+    }
+    if (field.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" must be a date in YYYY-MM-DD form.`);
+    }
+    if (field.type === "choice" && field.options && !field.options.includes(value)) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" must be one of the offered options.`);
+    }
+    if (typeof field.minLength === "number" && value.length < field.minLength) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" is shorter than the anchor allows.`);
+    }
+    if (typeof field.maxLength === "number" && value.length > field.maxLength) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" is longer than the anchor allows.`);
+    }
+    if (value.length > MAX_FIELD_VALUE_LENGTH) {
+      throw new Sep12FieldValidationError(`Identity field "${name}" is too long.`);
+    }
+    sanitized[name] = value;
+  }
+
+  // Never spread the raw request fields after `account`: build the PUT body
+  // explicitly from the allow-listed values so account/memo/id/type cannot
+  // be overwritten.
+  const putBody: Record<string, string> = { account: params.account };
+  for (const [name, value] of Object.entries(sanitized)) {
+    putBody[name] = value;
+  }
+
   let response: Pick<Response, "ok" | "status" | "json" | "text">;
   try {
     response = await fetchImpl(`${kycServer}/customer`, {
       method: "PUT",
       headers: { ...bearer(params.token), "content-type": "application/json" },
-      body: JSON.stringify({ account: params.account, ...params.fields }),
+      body: JSON.stringify(putBody),
     });
   } catch (cause) {
     const reason = cause instanceof Error ? cause.message : String(cause);
@@ -249,10 +319,11 @@ export async function submitCustomerFields(
  * - `ACCEPTED` → returns.
  * - `NEEDS_INFO` → throws {@link Sep12NeedsInfoError} carrying the fields
  *   the client must fill, so the caller can present a generated form.
- * - `PROCESSING` → returns (the anchor is still deciding).
+ * - `PROCESSING` → throws {@link AnchorKycError} (not approved yet).
  * - `REJECTED` → throws {@link AnchorKycError}.
  * - Anything else → attempts a minimal `{ account }` PUT (the mock's own
- *   auto-approve path), then re-checks and throws if still not accepted.
+ *   auto-approve path), then re-checks and throws unless the anchor now
+ *   reports ACCEPTED.
  */
 export async function ensureSep12Approved(
   params: EnsureSep12ApprovedParams,
@@ -289,7 +360,7 @@ export async function ensureSep12Approved(
     throw new Sep12NeedsInfoError(fields, existingFields);
   }
   if (status === PROCESSING) {
-    return;
+    throw new AnchorKycError(`${config.anchorHomeDomain} is still processing SEP-12 for this wallet.`);
   }
   if (status === REJECTED) {
     throw new AnchorKycError(`${config.anchorHomeDomain} rejected this wallet for SEP-12.`);
@@ -325,7 +396,7 @@ export async function ensureSep12Approved(
     throw new Sep12NeedsInfoError(fields, existingFields);
   }
   if (afterStatus === PROCESSING) {
-    return;
+    throw new AnchorKycError(`${config.anchorHomeDomain} is still processing SEP-12 for this wallet.`);
   }
   throw new AnchorKycError(
     `${config.anchorHomeDomain} did not approve this wallet for a local-currency transfer${afterStatus ? ` (status ${afterStatus})` : ""}.`,

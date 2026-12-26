@@ -42,7 +42,30 @@ export interface ProviderBreak {
   endMinute: number;
 }
 
+/** Issue #359: a staff member as the public sees them, with the times they offer. */
+export interface PublicStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  /** UTC epoch seconds, ascending. */
+  slots: number[];
+}
+
+/** Issue #359: a staff member as the shop owner manages them. */
+export interface OwnStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  isActive: boolean;
+  walletAddress: string | null;
+  bufferMinutes: number | null;
+  minimumNoticeMinutes: number | null;
+  slots: number[];
+}
+
 export interface ProviderProfile {
+  /** Issue #359: the shop's active staff members; absent when it has none. */
+  staff?: PublicStaff[];
   id: string;
   displayName: string;
   title: string;
@@ -84,6 +107,10 @@ export interface ProviderProfile {
   breaks?: ProviderBreak[];
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
+  /** Issue #358: average and count of the visible reviews. */
+  reviewSummary?: ReviewSummary;
+  /** Issue #358: true when the signed-in caller owns this shop. */
+  viewerIsOwner?: boolean;
 }
 
 /** One client review, tied to the released booking it came from. */
@@ -94,6 +121,31 @@ export interface ProviderReview {
   comment: string;
   /** UTC epoch seconds. */
   createdAt: number;
+  /** Issue #358: the shop's one public reply. */
+  reply: ReviewReply | null;
+}
+
+export interface ReviewReply {
+  text: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Issue #358: average (one decimal) and count of the visible reviews. */
+export interface ReviewSummary {
+  average: number | null;
+  count: number;
+}
+
+/** Issue #358: one report in the admin queue. */
+export interface ReviewReportItem {
+  id: string;
+  reviewId: string;
+  reason: string;
+  reportedByWallet: string;
+  createdAt: number;
+  providerProfileId: string;
+  review: { rating: number; comment: string; hiddenAt: number | null; hiddenReason: string | null };
 }
 
 /** `GET/PUT/DELETE /me/provider/closed-dates` -- the shop's one-off
@@ -123,6 +175,8 @@ export interface CategoriesResponse {
  * `slots`; adds `providerCancellationCount` and the capped
  * `earliestSlots`. */
 export interface ProviderCard {
+  /** Issue #359: the shop's active staff members, when it has any. */
+  staff?: Array<{ id: string; displayName: string }>;
   id: string;
   displayName: string;
   title: string;
@@ -145,6 +199,8 @@ export interface ProviderCard {
   earliestSlots: number[];
   timeZone?: string;
   publicHours?: Array<{ weekday: string; hours: string }>;
+  /** Issue #358: present once the shop has enough reviews to show one. */
+  rating?: ReviewSummary | null;
 }
 
 /** Issue #30: what an empty text search offers -- the nearest category
@@ -218,6 +274,8 @@ export interface IntakeAnswer {
 }
 
 export interface HoldSlotResponse {
+  /** Issue #359: who the hold is with; null for the shop's own calendar. */
+  staff?: { id: string; displayName: string } | null;
   bookingId: string;
   /** The questions this booking asks, with the client's answers so far. */
   intakeAnswers: IntakeAnswer[];
@@ -313,6 +371,9 @@ export interface BookingView {
    * entry is temporarily unreadable. */
   entryArchived?: boolean;
   provider: BookingProviderSummary;
+  /** Issue #249: `balanceState`, with `"confirming"` while a submitted
+   * platform balance payment waits for its ledger result. */
+  balanceState: BalanceState;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the
    * balance row's own Stellar Expert link. */
@@ -348,7 +409,7 @@ export interface BookingView {
 // file.
 // ---------------------------------------------------------------------------
 
-export type BalanceState = "unpaid" | "paid_platform" | "paid_cash";
+export type BalanceState = "unpaid" | "confirming" | "paid_platform" | "paid_cash";
 
 export interface BookingLifecycle {
   contractId?: string;
@@ -616,10 +677,14 @@ export interface BankDetails {
 }
 
 export type LocalDepositStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositRail = "sep6" | "sep24";
 
 export interface LocalDepositView {
   status: LocalDepositStatus;
   statusLabel: string;
+  /** Issue #254: SEP-6 shows bank details; SEP-24 opens the anchor's page. */
+  rail: LocalDepositRail;
+  interactiveUrl?: string;
   bankDetails: BankDetails;
   moreInfoUrl?: string;
   expiresAt?: number;
@@ -628,8 +693,9 @@ export interface LocalDepositView {
   stale?: boolean;
   reason?: string;
   needsIdentity?: true;
-  identityFields?: Sep12Field[];
-  identityExisting?: Record<string, unknown>;
+  /** Exact fields/existing shape returned by the backend's identity step. */
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
   amountIn?: string;
   amountOut?: string;
   amountFee?: string;
@@ -638,7 +704,16 @@ export interface LocalDepositView {
   amountFeeAsset?: string;
 }
 
-export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
+export interface NeedsIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export type OpenLocalDepositResponse =
+  | { needsTrustline: true; unsignedXdr: string }
+  | NeedsIdentityResult
+  | (LocalDepositView & { needsTrustline?: false });
 
 // ---------------------------------------------------------------------------
 // Issue #258: SEP-12 customer identity fields. Mirrors
@@ -700,7 +775,7 @@ export interface CashOutBalance {
   limits?: CashOutLimits;
 }
 
-export type CashOutStatus = "awaiting_signature" | "waiting" | "sent" | "paid_out" | "failed";
+export type CashOutStatus = "awaiting_signature" | "confirming" | "waiting" | "sent" | "paid_out" | "failed";
 
 export interface CashOutView {
   id: string;
@@ -716,8 +791,8 @@ export interface CashOutView {
   reason?: string;
   stale?: boolean;
   needsIdentity?: true;
-  identityFields?: Sep12Field[];
-  identityExisting?: Record<string, unknown>;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
 }
 
 export interface CashOutsResponse {
