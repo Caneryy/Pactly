@@ -223,7 +223,7 @@ export function ProviderProfilePage() {
     return null;
   }
 
-  const dayGroups = groupSlotsByDay(visibleSlots);
+  const dayGroups = groupSlotsByDay(visibleSlots, profile.timezone);
   
   const canSave = session && profile.isApproved;
   const canReport = session && profile.isApproved;
@@ -328,36 +328,48 @@ export function ProviderProfilePage() {
 
         {!profile.bookingsPaused && (
           <div style={{ marginTop: "var(--space-6)" }}>
-            <h2 style={{ fontSize: "var(--text-18)" }}>Upcoming slots · {profile.timezone}</h2>
+            <h2 id="upcoming-slots-heading" style={{ fontSize: "var(--text-18)" }}>
+              Upcoming slots · {profile.timezone}
+            </h2>
             {dayGroups.length === 0 ? (
               <p className="banner">No open slots in the next 30 days. Check back soon.</p>
             ) : (
-              dayGroups.map((group) => (
-                <div className="slot-day" key={group.dayLabel}>
-                  <div className="slot-day__label">{group.dayLabel}</div>
-                  <div className="slot-day__chips">
-                    {group.slots.map((startsAt) => (
-                      <SlotChip
-                        key={startsAt}
-                        startsAt={startsAt}
-                        selected={startsAt === selectedSlot}
-                        onSelect={selectSlot}
-                        timeZone={profile.timezone}
-                      />
-                    ))}
-                    {group.slots.length === 0 && canWaitlist && (
-                      <button
-                        type="button"
-                        className="button-secondary"
-                        style={{ fontSize: "var(--text-14)" }}
-                        onClick={() => openWaitlistDialog(group.dateISO)}
-                      >
-                        Join waitlist
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))
+              <div role="region" aria-labelledby="upcoming-slots-heading">
+                {dayGroups.map((group, index) => {
+                  const headingId = `slot-day-${group.dateISO}-${index}`;
+                  return (
+                    <section className="slot-day" key={`${group.dateISO}-${index}`} aria-labelledby={headingId}>
+                      <h3 id={headingId} className="slot-day__label" aria-label={group.dayAriaLabel}>
+                        {group.dayLabel}
+                      </h3>
+                      <ul className="slot-day__chips" role="list">
+                        {group.slots.map((startsAt) => (
+                          <li key={startsAt}>
+                            <SlotChip
+                              startsAt={startsAt}
+                              selected={startsAt === selectedSlot}
+                              onSelect={selectSlot}
+                              timeZone={profile.timezone}
+                            />
+                          </li>
+                        ))}
+                        {group.slots.length === 0 && canWaitlist && (
+                          <li>
+                            <button
+                              type="button"
+                              className="button-secondary"
+                              style={{ fontSize: "var(--text-14)" }}
+                              onClick={() => openWaitlistDialog(group.dateISO)}
+                            >
+                              Join waitlist
+                            </button>
+                          </li>
+                        )}
+                      </ul>
+                    </section>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
