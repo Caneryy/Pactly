@@ -29,6 +29,7 @@ import { migration as conflictWarningPairsMigration } from "./0003_conflict_warn
 import { migration as reviewRepliesMigration } from "./0004_review_replies_and_reports.js";
 import { migration as staffMembersMigration, STAFF_INDEXES, ensureStaffIndexes } from "./0005_staff_members.js";
 import { migration as swapPathMigration } from "./0006_swap_path.js";
+import { migration as streamNotificationsOperationsMigration } from "./0007_stream_notifications_operations.js";
 import { migration as emailAndProviderSearchMigration, EMAIL_INDEXES, ensureEmailIndexes } from "./0008_email_and_provider_search.js";
 
 export interface Migration {
@@ -55,6 +56,7 @@ export const MIGRATIONS: readonly Migration[] = [
   reviewRepliesMigration,
   staffMembersMigration,
   swapPathMigration,
+  streamNotificationsOperationsMigration,
   emailAndProviderSearchMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
