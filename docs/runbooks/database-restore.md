@@ -1,0 +1,3 @@
+# Database restore
+
+**Symptom:** startup integrity check fails or recent data is missing. **Check:** stop writes and run `npm run -w backend db:check` on a copied database/backup. Preserve the damaged database and all candidate backups. **Safe action:** the deployment owner selects and verifies a known-good backup, then restores while the application is stopped with `npm run -w backend db:restore -- <backup-file>`. Re-run `npm run -w backend db:check` before restarting. **Do not:** overwrite the only copy or restore while an app instance is open. Notify the data owner and record the chosen backup timestamp.

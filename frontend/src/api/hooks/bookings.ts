@@ -75,6 +75,8 @@ export interface HoldSlotInput {
   /** Optional client contact email for the shop's post-release mailto draft. */
   clientEmail?: string;
   renewExpired?: boolean;
+  /** Issue #359: a staff member's id; omitted or "any" lets the shop assign one. */
+  staffId?: string;
 }
 
 /**

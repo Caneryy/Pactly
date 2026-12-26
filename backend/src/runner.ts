@@ -26,7 +26,7 @@ import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
 import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
-export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS, TTL_KEEPER_INTERVAL_MS } from "./jobs/registry.js";
+export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, PAYMENT_RECONCILER_INTERVAL_MS, RECONCILER_INTERVAL_MS, TTL_KEEPER_INTERVAL_MS } from "./jobs/registry.js";
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -113,6 +113,9 @@ export interface StartRunnerOptions {
   /** Replace the chain passes themselves (tests only). */
   runEventWorker?: () => Promise<void>;
   runNativeReconciler?: () => Promise<void>;
+  paymentReconcilerIntervalMs?: number;
+  paymentReconcilerDeps?: import("./services/paymentReconciler.js").PaymentReconcilerDeps;
+  runPaymentReconciler?: () => Promise<void>;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -238,6 +241,15 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       nativeContractId: config.escrowProvider === "native" ? config.escrowContractId : "",
       runEventWorker: options.runEventWorker ?? (() => runLiveEventWorker(db, log)),
       runNativeReconciler: options.runNativeReconciler ?? (() => runLiveNativeReconciler(db, log)),
+      ...(options.paymentReconcilerIntervalMs !== undefined
+        ? { paymentReconcilerIntervalMs: options.paymentReconcilerIntervalMs }
+        : {}),
+      ...(options.paymentReconcilerDeps !== undefined
+        ? { paymentReconcilerDeps: options.paymentReconcilerDeps }
+        : {}),
+      ...(options.runPaymentReconciler !== undefined
+        ? { runPaymentReconciler: options.runPaymentReconciler }
+        : {}),
     })
   );
 }
