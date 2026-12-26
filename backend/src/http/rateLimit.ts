@@ -77,7 +77,9 @@ export const defaultRateLimitStore = new RateLimitStore();
  * `/providers/suggest`; listing both would count that call twice.
  * `/health` is in neither. */
 export const DISCOVERY_PATHS = ["/categories", "/providers", "/providers/:id"] as const;
-export const BOOKING_PATHS = ["/bookings/*", "/me/bookings"] as const;
+/** Issue #358: review reports share the booking bucket, so one wallet or IP
+ * cannot flood the admin queue. */
+export const BOOKING_PATHS = ["/bookings/*", "/me/bookings", "/reviews/:id/report"] as const;
 
 export function clientIp(c: Context, trustProxy: boolean): string {
   if (trustProxy) {

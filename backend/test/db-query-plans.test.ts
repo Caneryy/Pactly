@@ -143,22 +143,23 @@ const CASES: PlanCase[] = [
   },
   {
     name: "listFutureSlots",
-    indexes: ["sqlite_autoindex_availability_slots_2"],
+    // The shop's own calendar: its partial unique index is the narrowest.
+    indexes: ["availability_slots_own_start"],
     run: (db) => listFutureSlots(db, "provider", { now: NOW, withinSeconds: 30 * 86_400 }),
   },
   {
     name: "listOpenFutureSlots",
-    indexes: ["sqlite_autoindex_availability_slots_2", "idx_bookings_slot_id"],
+    indexes: ["idx_availability_slots_provider_start", "idx_bookings_slot_id"],
     run: (db) => listOpenFutureSlots(db, "provider", { now: NOW }),
   },
   {
     name: "listEarliestFutureSlotsByProvider",
-    indexes: ["sqlite_autoindex_availability_slots_2", "idx_bookings_slot_id"],
+    indexes: ["idx_availability_slots_provider_start", "idx_bookings_slot_id"],
     run: (db) => listEarliestFutureSlotsByProvider(db, ["provider-a", "provider-b"], { now: NOW, limit: 3 }),
   },
   {
     name: "listOpenSlotsInRange",
-    indexes: ["sqlite_autoindex_availability_slots_2", "idx_bookings_slot_id"],
+    indexes: ["idx_availability_slots_provider_start", "idx_bookings_slot_id"],
     run: (db) => listOpenSlotsInRange(db, "provider", NOW, NOW + 86_400, NOW),
   },
   {

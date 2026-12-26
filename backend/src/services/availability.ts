@@ -6,9 +6,10 @@
  * - Appointment buffer gaps between bookings
  * - Rescheduling locked bookings and provider date closure window
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
+import { listStaffForProvider } from "../db/shopStaff.js";
 import { availabilitySlots, bookings } from "../db/schema.js";
 import {
   closeSlotsInRange,
@@ -477,12 +478,21 @@ export function filterSlotsOutsideAppointmentBuffer(
 
 /** UTC epoch seconds for every slot this shop currently has in `locked`
  * escrow -- the only bookings the buffer cares about (holds do not count). */
-export async function listLockedBookingStarts(db: Db, providerProfileId: string): Promise<number[]> {
+export async function listLockedBookingStarts(
+  db: Db,
+  providerProfileId: string,
+  /** Issue #359: `undefined` is every booking of the shop; `null` the shop's
+   * own calendar; a string one staff member's (buffers are per person). */
+  staffId?: string | null,
+): Promise<number[]> {
+  const conditions = [eq(bookings.providerProfileId, providerProfileId), eq(bookings.escrowState, "locked")];
+  if (staffId === null) conditions.push(isNull(bookings.staffId));
+  else if (staffId !== undefined) conditions.push(eq(bookings.staffId, staffId));
   const rows = await db
     .select({ startsAt: availabilitySlots.startsAt })
     .from(bookings)
     .innerJoin(availabilitySlots, eq(bookings.slotId, availabilitySlots.id))
-    .where(and(eq(bookings.providerProfileId, providerProfileId), eq(bookings.escrowState, "locked")));
+    .where(and(...conditions));
   return rows.map((row) => row.startsAt);
 }
 
@@ -491,23 +501,47 @@ export interface OfferedSlotsOptions extends ListFutureSlotsOptions {
   bufferMinutes: number;
 }
 
+/** Issue #359: the start times a shop (or one member, with `staffId`) offers:
+ * each calendar is filtered by its own buffer and notice (a member's own when
+ * set, else the shop's), then the calendars are merged into distinct starts.
+ * A shop with no staff has only the default calendar, so this is exactly the
+ * previous behaviour. */
+
 /** Open future slots for one shop, minus any start that lands inside the
  * buffer after a locked booking on that same shop. */
 export async function listOfferedSlots(db: Db, providerProfileId: string, options: OfferedSlotsOptions): Promise<number[]> {
+  const now = options.now ?? Math.floor(Date.now() / 1000);
   const open = await listOpenFutureSlots(db, providerProfileId, {
-    now: options.now,
+    now,
     withinSeconds: options.withinSeconds,
+    staffId: options.staffId,
+    perCalendar: true,
   });
-  if (options.bufferMinutes <= 0) {
-    return open.map((slot) => slot.startsAt);
+  if (open.length === 0) return [];
+  const members = new Map((await listStaffForProvider(db, providerProfileId)).map((member) => [member.id, member]));
+  const byCalendar = new Map<string | null, number[]>();
+  for (const slot of open) {
+    const list = byCalendar.get(slot.staffId) ?? [];
+    list.push(slot.startsAt);
+    byCalendar.set(slot.staffId, list);
   }
-  const lockedStarts = await listLockedBookingStarts(db, providerProfileId);
-  return filterSlotsOutsideAppointmentBuffer(
-    open.map((slot) => slot.startsAt),
-    lockedStarts,
-    options.sessionLengthMinutes,
-    options.bufferMinutes,
-  );
+  const offered = new Set<number>();
+  for (const [calendar, starts] of byCalendar) {
+    const member = calendar ? members.get(calendar) : undefined;
+    const buffer = member?.bufferMinutes ?? options.bufferMinutes;
+    const notice = member?.minimumNoticeMinutes ?? options.minimumNoticeMinutes ?? 0;
+    let kept = notice > 0 ? starts.filter((startsAt) => startsAt >= now + notice * 60) : starts;
+    if (buffer > 0 && kept.length > 0) {
+      kept = filterSlotsOutsideAppointmentBuffer(
+        kept,
+        await listLockedBookingStarts(db, providerProfileId, calendar),
+        options.sessionLengthMinutes,
+        buffer,
+      );
+    }
+    for (const startsAt of kept) offered.add(startsAt);
+  }
+  return [...offered].sort((x, y) => x - y);
 }
 
 /** Same-day open slots for `SLOT_TAKEN`, with the appointment buffer applied. */
@@ -711,7 +745,8 @@ export async function rescheduleLockedBooking(
     throw new SlotUnavailableError("Pick a valid slot start time.");
   }
 
-  const newSlot = await getSlotByProviderAndStart(db, booking.providerProfileId, newSlotStartsAt);
+  // Issue #359: a booking moves within the same member's calendar.
+  const newSlot = await getSlotByProviderAndStart(db, booking.providerProfileId, newSlotStartsAt, booking.staffId ?? null);
   if (!newSlot || newSlot.withdrawnAt !== null || newSlot.startsAt <= now) {
     throw new SlotUnavailableError("That time is no longer open.");
   }

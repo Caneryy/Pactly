@@ -732,7 +732,7 @@ test("expireHolds logs an anomaly only for an expired, unconfirmed hold whose sl
   }
 });
 
-test("expireHolds also catches two bookings sharing one slot where one is locked and the other is locked or actively held, logging each pair once per process", async () => {
+test("expireHolds catches conflicting bookings and persists the warning dedupe", async () => {
   const result = openTestDatabase();
   try {
     const providerProfileId = await seedProviderProfile(result, { isApproved: true });

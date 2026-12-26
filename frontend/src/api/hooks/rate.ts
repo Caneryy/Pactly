@@ -117,4 +117,3 @@ export function useTryRate(): TryRate {
   });
   return query.data ?? FALLBACK_TRY_RATE;
 }
-

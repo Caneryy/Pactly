@@ -113,6 +113,7 @@ import {
   BookingActionPendingError,
   BalanceAlreadySettledError,
   BookingDeployInFlightError,
+  reconcileBookingBalancePayment,
   DepositAlreadyLandedError,
   BookingEscrowStateError,
   BookingHoldExpiredError,
@@ -153,6 +154,7 @@ import {
   submitSignedTransaction,
   getProviderDepositWeekTotals,
   type BuildBalancePaymentDeps,
+  type ReconcilePaymentDeps,
 } from "./services/booking.js";
 import { getProviderTrustlineStatus } from "./services/providerTrustline.js";
 import {
@@ -184,7 +186,7 @@ import {
 import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
 import type { EscrowAdapter } from "./escrow/interface.js";
-import { PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
+import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
 import type { SubmitPaymentDeps } from "./payments/stellar.js";
 import { InvalidBreaksError } from "./services/availability.js";
 import {
@@ -200,12 +202,14 @@ import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type Di
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
+  claimBalanceReconcileSync,
   claimEscrowReconcileSync,
   getBookingById,
   setBookingNote,
   clearBookingNote,
   setLateNote,
 } from "./db/bookings.js";
+import { claimCashOutReconcileSync, getCashOutForProvider } from "./db/cashOuts.js";
 
 import {
   AmountOutOfRangeError,
@@ -234,14 +238,17 @@ import {
   getCashOutBalance,
   listCashOuts,
   pollCashOut,
+  reconcileCashOutPayment,
   startCashOut,
   submitCashOut,
   type CashOutDeps,
 } from "./services/cashOut.js";
+import { findDuplicateBalancePayments, type DuplicateBalancePaymentDeps } from "./services/balancePaymentAudit.js";
 import {
   SandboxOnlyError,
   beginBookingAnchorAuth,
   completeBookingAnchorAuth,
+  openInteractiveLocalDeposit,
   openLocalDeposit,
   readLocalDeposit,
   simulateLocalDeposit,
@@ -274,6 +281,31 @@ import {
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
+import {
+  InvalidStaffError,
+  StaffNotFoundError,
+  TooManyStaffError,
+  createStaff,
+  listBookingsForStaffWallet,
+  listOwnStaff,
+  setStaffAvailability,
+  updateStaff,
+} from "./services/staff.js";
+import {
+  InvalidReviewError,
+  InvalidReviewTextError,
+  ReplyExistsError,
+  ReviewExistsError,
+  ReviewForbiddenError,
+  ReviewNotFoundError,
+  ReviewReportExistsError,
+  createReview,
+  hideReview,
+  listReviewReportsForAdmin,
+  replyToReview,
+  reportReview,
+  unhideReview,
+} from "./services/reviews.js";
 import { SeoCache, renderProviderPage, renderRobots, renderSitemap } from "./services/seo.js";
 
 export interface Variables {
@@ -430,6 +462,12 @@ export interface CreateAppOptions {
    * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
    * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
   submitBalancePaymentDeps?: SubmitPaymentDeps;
+  /** Issue #249: transaction lookup / USDC seams shared by the payment
+   * runner and the manual balance/cash-out "check again" routes. */
+  reconcilePaymentDeps?: ReconcilePaymentDeps;
+  /** Issue #249: overrides the one-off duplicate balance payment audit's
+   * Horizon read and USDC resolution. */
+  duplicateBalancePaymentDeps?: DuplicateBalancePaymentDeps;
   /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
    * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
    * exercise the quote route's success/unavailable/unsupported paths
@@ -503,6 +541,19 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const reconcilePaymentDeps: ReconcilePaymentDeps = {
+    ...options.reconcilePaymentDeps,
+    ...(options.reconcilePaymentDeps?.resolveUsdcAsset
+      ? {}
+      : buildBalancePaymentDeps.resolveUsdcAsset
+        ? { resolveUsdcAsset: buildBalancePaymentDeps.resolveUsdcAsset }
+        : {}),
+    ...(options.reconcilePaymentDeps?.getTransaction
+      ? {}
+      : options.cashOutDeps?.getTransaction
+        ? { getTransaction: options.cashOutDeps.getTransaction }
+        : {}),
+  };
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
@@ -1634,6 +1685,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     const clientEmail = typeof body?.clientEmail === "string" ? body.clientEmail : undefined;
     const renewExpired = body?.renewExpired === true;
     const intakeAnswers: unknown = body?.intakeAnswers;
+    const staffId = typeof body?.staffId === "string" ? body.staffId : undefined;
     if (!providerId || slotStartsAt === undefined) {
       return c.json(
         { code: "invalid_request", message: "providerId and slotStartsAt are required." },
@@ -1652,6 +1704,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         clientEmail,
         renewExpired,
         intakeAnswers,
+        staffId,
       });
       return c.json(result, 201);
     } catch (error) {
@@ -1920,6 +1973,87 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
         return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #358: the booking's own client reviews a released booking, once. */
+  app.post("/bookings/:id/review", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const review = await createReview(db, bookingId, c.get("walletAddress"), {
+        rating: body?.rating,
+        comment: body?.comment ?? "",
+      });
+      return c.json({ review }, 201);
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_NOT_RELEASED", message: error.message }, 409);
+      }
+      if (error instanceof InvalidReviewError) {
+        return c.json({ code: "INVALID_REVIEW", message: error.message, details: error.details }, 400);
+      }
+      if (error instanceof ReviewExistsError) {
+        return c.json({ code: "REVIEW_EXISTS", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #358: the shop's one public reply to a review. */
+  app.post("/reviews/:id/reply", requirePactlyAuth, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const review = await replyToReview(db, reviewId, c.get("walletAddress"), body?.text);
+      return c.json({ review });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof ReviewForbiddenError) {
+        return c.json({ code: "REVIEW_FORBIDDEN", message: error.message }, 403);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REPLY", message: error.message }, 400);
+      }
+      if (error instanceof ReplyExistsError) {
+        return c.json({ code: "REPLY_EXISTS", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #358: a signed-in wallet reports a review to the admins. */
+  app.post("/reviews/:id/report", requirePactlyAuth, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const result = await reportReview(db, reviewId, c.get("walletAddress"), body?.reason);
+      return c.json(result, 201);
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REASON", message: error.message }, 400);
+      }
+      if (error instanceof ReviewReportExistsError) {
+        return c.json({ code: "REPORT_EXISTS", message: error.message }, 409);
       }
       throw error;
     }
@@ -2248,6 +2382,30 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
+  // Issue #254: open the interactive (SEP-24) deposit rail explicitly for a
+  // held booking. Stores the anchor transaction id and rail kind on the
+  // booking; an already-open SEP-6 transfer is returned unchanged.
+  app.post("/bookings/:id/deposit/local/interactive", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const confirmedQuote = parseConfirmedQuote(body);
+    try {
+      await ensureCustodialReady(c.get("walletAddress"));
+      const result = await openInteractiveLocalDeposit(db, bookingId, c.get("walletAddress"), {
+        ...localDepositDeps,
+        confirmedQuote,
+      });
+      return c.json(result);
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
   // Story #19: retry a failed anchor deposit without starting a new hold
   app.post("/bookings/:id/deposit/local/retry", requirePactlyAuth, async (c) => {
     const bookingId = c.req.param("id");
@@ -2387,10 +2545,65 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * shop's own USDC trustline readiness so the dashboard can warn before a
    * client discovers it by failing to lock; a failed check is `null` and
    * never hides the bookings below it. */
+  // Issue #359: staff members. Every route resolves the shop from the caller's
+  // own wallet, so another shop's member is indistinguishable from a missing one.
+  function staffErrorResponse(error: unknown, c: Context<{ Variables: Variables }>) {
+    if (error instanceof NotAProviderError) {
+      return c.json({ code: "NOT_A_PROVIDER", message: error.message }, 404);
+    }
+    if (error instanceof StaffNotFoundError) {
+      return c.json({ code: "STAFF_NOT_FOUND", message: error.message }, 404);
+    }
+    if (error instanceof InvalidStaffError) {
+      return c.json({ code: "INVALID_STAFF", message: error.message, details: error.details }, 400);
+    }
+    if (error instanceof TooManyStaffError) {
+      return c.json({ code: "TOO_MANY_STAFF", message: error.message }, 409);
+    }
+    if (error instanceof InvalidAvailabilitySlotsError) {
+      return c.json({ code: "INVALID_SLOTS", message: error.message, details: error.details }, 400);
+    }
+    throw error;
+  }
+  app.get("/me/provider/staff", requirePactlyAuth, async (c) => {
+    try {
+      return c.json({ staff: await listOwnStaff(db, c.get("walletAddress")) });
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.post("/me/provider/staff", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json({ staff: await createStaff(db, c.get("walletAddress"), body) }, 201);
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.patch("/me/provider/staff/:id", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json(await updateStaff(db, c.get("walletAddress"), c.req.param("id") ?? "", body));
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.put("/me/provider/staff/:id/availability", requirePactlyAuth, async (c) => {
+    try {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json({ staff: await setStaffAvailability(db, c.get("walletAddress"), c.req.param("id") ?? "", body?.slots) });
+    } catch (error) {
+      return staffErrorResponse(error, c);
+    }
+  });
+  app.get("/me/staff/bookings", requirePactlyAuth, async (c) => {
+    return c.json({ bookings: await listBookingsForStaffWallet(db, c.get("walletAddress")) });
+  });
+
   app.get("/me/provider/bookings", requirePactlyAuth, async (c) => {
     const walletAddress = c.get("walletAddress");
     try {
-      const bookingsList = await listBookingsForProvider(db, walletAddress);
+      const bookingsList = await listBookingsForProvider(db, walletAddress, undefined, c.req.query("staffId") || undefined);
       const trustline = await getProviderTrustlineStatus(walletAddress, usdcTrustlineDeps);
       return c.json({ bookings: bookingsList, trustline });
     } catch (error) {
@@ -2451,6 +2664,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
       return c.json({ code: "QUOTE_UNAVAILABLE", message: "We couldn't check the cash-out limits just now." }, 503);
+    }
+    if (error instanceof PaymentConfirmingError) {
+      return c.json({ code: "PAYMENT_CONFIRMING", message: error.message }, 409);
     }
     if (error instanceof PaymentFailedError) {
       return c.json({ code: "PAYMENT_FAILED", message: "The cash-out payment was not accepted." }, 502);
@@ -2555,6 +2771,51 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  /** Issue #249: provider-triggered "check again" for a confirming
+   * cash-out transfer, with the same 15-second cool-down as the escrow
+   * reconcile route. */
+  async function handleCashOutReconcile(c: Context<{ Variables: Variables }>) {
+    const id = c.req.param("id");
+    if (!id) {
+      return c.json({ code: "invalid_request", message: "cash-out id is required." }, 400);
+    }
+    try {
+      const wallet = c.get("walletAddress");
+      const row = await getCashOutForProvider(db, id, wallet);
+      if (!row) {
+        return c.json({ code: "CASH_OUT_NOT_FOUND", message: "That cash-out could not be found." }, 404);
+      }
+      if (!row.paymentBuiltHash || row.paymentTxHash || row.status === "paid_out") {
+        return c.json({ code: "CASH_OUT_STATE", message: "No cash-out transfer is waiting for confirmation." }, 409);
+      }
+      const now = Math.floor(Date.now() / 1000);
+      if (!claimCashOutReconcileSync(db, id, now)) {
+        c.header("Retry-After", "15");
+        return c.json(
+          { code: "RECONCILE_RATE_LIMITED", message: "Please wait before refreshing this cash-out again." },
+          429,
+        );
+      }
+      await reconcileCashOutPayment(db, id, {
+        ...reconcilePaymentDeps,
+        now,
+        ...(reconcilePaymentDeps.resolveUsdcAsset
+          ? {}
+          : cashOutDeps.resolveUsdcAsset
+            ? { resolveUsdcAsset: cashOutDeps.resolveUsdcAsset }
+            : {}),
+        ...(cashOutDeps.fetchImpl ? { fetchImpl: cashOutDeps.fetchImpl } : {}),
+      });
+      return c.json(await getCashOut(db, wallet, id, { ...cashOutDeps, now: () => now * 1000 }));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+  app.post("/me/provider/cash-out/:id/reconcile", requirePactlyAuth, handleCashOutReconcile);
+  app.post("/me/provider/cash-out/:id/check", requirePactlyAuth, handleCashOutReconcile);
 
   // ---------------------------------------------------------------------
   // Story 3.6: appointment completion, release and resolution. Every
@@ -2813,6 +3074,19 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     return c.json({ audit: rows });
   });
 
+  /** Issue #249: one-off duplicate balance payment audit for pre-existing
+   * affected bookings. */
+  app.get("/admin/balance-payments/duplicates", requirePactlyAuth, requireAdmin, async (c) => {
+    try {
+      return c.json({ duplicates: await findDuplicateBalancePayments(db, options.duplicateBalancePaymentDeps) });
+    } catch (error) {
+      if (error instanceof PaymentUnavailableError) {
+        return c.json({ code: "PAYMENT_UNAVAILABLE", message: error.message }, 503);
+      }
+      throw error;
+    }
+  });
+
   /** The newest link of the audit chain. Noting it down somewhere outside this
    * database is what later reveals a log that was cut short or replaced
    * (`npm run -w backend audit:verify -- --expect <seq>:<hash>`). */
@@ -2940,6 +3214,53 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // audit chain records who did it and when; the reason stays on the profile.
   // ---------------------------------------------------------------------
 
+  app.get("/admin/review-reports", requirePactlyAuth, requireAdmin, async (c) => {
+    const limit = Number(c.req.query("limit") ?? "50");
+    const offset = Number(c.req.query("offset") ?? "0");
+    return c.json({
+      reports: await listReviewReportsForAdmin(db, {
+        limit: Number.isFinite(limit) ? limit : 50,
+        offset: Number.isFinite(offset) ? offset : 0,
+      }),
+    });
+  });
+
+  app.post("/admin/reviews/:id/hide", requirePactlyAuth, requireAdmin, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      await hideReview(db, reviewId, body?.reason);
+      return c.json({ hidden: true });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REASON", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/admin/reviews/:id/unhide", requirePactlyAuth, requireAdmin, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    try {
+      await unhideReview(db, reviewId);
+      return c.json({ hidden: false });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
   app.post("/admin/providers/:id/suspend", requirePactlyAuth, requireAdmin, async (c) => {
     const id = c.req.param("id");
     if (!id) {
@@ -3022,6 +3343,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       if (error instanceof BookingEscrowStateError) {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
       }
+      if (error instanceof PaymentConfirmingError) {
+        return c.json({ code: "PAYMENT_CONFIRMING", message: error.message }, 409);
+      }
       if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
         const response = paymentErrorResponse(error);
         return c.json({ code: response.code, message: response.message }, response.status);
@@ -3029,6 +3353,39 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  /** Issue #249: client-triggered "check again" for a confirming balance
+   * payment, sharing the escrow reconcile route's 15-second cool-down. */
+  async function handleBalanceReconcile(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const wallet = c.get("walletAddress");
+      const booking = await getBookingForClient(db, bookingId, wallet);
+      if (booking.balanceState !== "unpaid" || !booking.balancePaymentBuiltHash) {
+        return c.json({ code: "BOOKING_STATE", message: "No balance payment is waiting for confirmation." }, 409);
+      }
+      const now = Math.floor(Date.now() / 1000);
+      if (!claimBalanceReconcileSync(db, bookingId, now)) {
+        c.header("Retry-After", "15");
+        return c.json(
+          { code: "RECONCILE_RATE_LIMITED", message: "Please wait before refreshing this booking again." },
+          429,
+        );
+      }
+      await reconcileBookingBalancePayment(db, bookingId, { ...reconcilePaymentDeps, now });
+      return c.json(await getBookingView(db, bookingId, wallet, now));
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  }
+  app.post("/bookings/:id/balance/reconcile", requirePactlyAuth, handleBalanceReconcile);
+  app.post("/bookings/:id/balance/check", requirePactlyAuth, handleBalanceReconcile);
 
   app.post("/bookings/:id/balance/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
