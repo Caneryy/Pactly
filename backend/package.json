@@ -21,7 +21,8 @@
     "db:check": "tsx src/db/maintenanceCli.ts check",
     "db:restore": "tsx src/db/maintenanceCli.ts restore",
     "bench:queries": "tsx scripts/bench-queries.ts",
-    "reindex": "tsx src/chain/reindex.ts"
+    "reindex": "tsx src/chain/reindex.ts",
+    "search:rebuild": "tsx src/tools/rebuildSearch.ts"
   },
   "dependencies": {
     "@hono/node-server": "2.1.1",
