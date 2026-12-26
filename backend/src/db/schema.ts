@@ -15,7 +15,7 @@
  * workspace); a column added here must be added there too.
  */
 import { sql } from "drizzle-orm";
-import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, uniqueIndex, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
 export const idempotencyResponses = sqliteTable("idempotency_responses", {
   walletAddress: text("wallet_address").notNull(),
@@ -180,6 +180,31 @@ export const providerProfiles = sqliteTable("provider_profiles", {
  * retry: saving the same set twice can never produce two rows for the same
  * start time.
  */
+/** Issue #359: a person who works for a shop and has their own calendar. A
+ * shop with no rows here behaves exactly as before: its slots and bookings
+ * have a null `staff_id`, the implicit default member. Money still goes to the
+ * shop's wallet; `walletAddress` only gives read-only panel access to that
+ * member's own bookings. `bufferMinutes` and `minimumNoticeMinutes` fall back
+ * to the shop's when null. */
+export const shopStaff = sqliteTable(
+  "shop_staff",
+  {
+    id: text("id").primaryKey(),
+    providerProfileId: text("provider_profile_id")
+      .notNull()
+      .references(() => providerProfiles.id),
+    displayName: text("display_name").notNull(),
+    bio: text("bio").notNull().default(""),
+    isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+    walletAddress: text("wallet_address"),
+    bufferMinutes: integer("buffer_minutes"),
+    minimumNoticeMinutes: integer("minimum_notice_minutes"),
+    createdAt: integer("created_at").notNull(),
+    deactivatedAt: integer("deactivated_at"),
+  },
+  (table) => [index("idx_shop_staff_provider").on(table.providerProfileId), index("idx_shop_staff_wallet").on(table.walletAddress)],
+);
+
 export const availabilitySlots = sqliteTable(
   "availability_slots",
   {
@@ -197,8 +222,24 @@ export const availabilitySlots = sqliteTable(
      * it (the unique pair below still names one row per start time). */
     withdrawnAt: integer("withdrawn_at"),
     createdAt: integer("created_at").notNull(),
+    /** Issue #359: whose calendar this slot is on; null is the shop's own
+     * default calendar. At most one slot per (shop, calendar, start): see the
+     * two unique indexes below. */
+    staffId: text("staff_id").references(() => shopStaff.id),
   },
-  (table) => [unique().on(table.providerProfileId, table.startsAt)],
+  (table) => [
+    // Reads: every slot listing filters a shop and a start time range.
+    index("idx_availability_slots_provider_start").on(table.providerProfileId, table.startsAt),
+    // Issue #359: at most one slot per calendar per start. The shop's own
+    // calendar (null staff id) and each member's are two partial indexes, since
+    // SQLite treats two NULLs as different in a plain unique index.
+    uniqueIndex("availability_slots_own_start")
+      .on(table.providerProfileId, table.startsAt)
+      .where(sql`staff_id IS NULL`),
+    uniqueIndex("availability_slots_member_start")
+      .on(table.providerProfileId, table.staffId, table.startsAt)
+      .where(sql`staff_id IS NOT NULL`),
+  ],
 );
 
 /**
@@ -229,7 +270,7 @@ export const providerClosedDates = sqliteTable(
 export const ESCROW_STATES = ["locked", "disputed", "released", "refunded"] as const;
 export type EscrowState = (typeof ESCROW_STATES)[number];
 
-export const BALANCE_STATES = ["unpaid", "paid_platform", "paid_cash"] as const;
+export const BALANCE_STATES = ["unpaid", "confirming", "paid_platform", "paid_cash"] as const;
 export type BalanceState = (typeof BALANCE_STATES)[number];
 
 /** Why an unpaid hold ended before its own clock ran out. Today the only
@@ -359,6 +400,9 @@ export const bookings = sqliteTable("bookings", {
    * "active" (a non-expired hold, or a non-null `escrowState`) at a time.
    */
   slotId: text("slot_id").references(() => availabilitySlots.id),
+  /** Issue #359: the staff member this booking is with; null for the shop's
+   * default calendar (every booking made before staff existed). */
+  staffId: text("staff_id").references(() => shopStaff.id),
   /**
    * Story 3.4 (AD-13): the hold's own 10-minute expiry, UTC epoch seconds.
    * `null` for a pre-3.4 booking. Once this passes with `escrowState` still
@@ -482,6 +526,19 @@ export const bookings = sqliteTable("bookings", {
    * simply overwrites whatever was stored before.
    */
   balancePaymentBuiltHash: text("balance_payment_built_hash"),
+  /** Issue #249: UTC epoch seconds when the built balance-payment
+   * envelope's own time bounds expire. No new build is accepted while this
+   * is still in the future; once passed and the network never saw the
+   * transaction, the hash is released for rebuilding. */
+  balancePaymentBuiltExpiresAt: integer("balance_payment_built_expires_at"),
+  /** Issue #249: UTC epoch seconds when the signed balance-payment envelope
+   * was first relayed. While the booking is still unpaid and this is set,
+   * the views expose `"confirming"` and the runner looks the hash up. */
+  balancePaymentSubmittedAt: integer("balance_payment_submitted_at"),
+  /** Issue #249: last caller-triggered balance "check again" attempt (UTC
+   * epoch seconds), used for the same 15-second per-booking cool-down as
+   * the escrow reconcile route. */
+  balancePaymentReconcileAttemptedAt: integer("balance_payment_reconcile_attempted_at"),
   /** The real, on-chain transaction hash once `getTransaction` reports
    * SUCCESS for that same payment -- set in the same write that moves
    * `balanceState` to `"paid_platform"`, never before (the spec's own
@@ -512,6 +569,11 @@ export const bookings = sqliteTable("bookings", {
    * client opens a local-currency deposit.
    */
   anchorDepositId: text("anchor_deposit_id"),
+  /** Issue #254: which rail opened this deposit -- `"sep6"` (Pactly shows
+   * bank details) or `"sep24"` (the anchor hosts an interactive page).
+   * `null` on rows created before the interactive rail existed; those are
+   * treated as SEP-6. */
+  anchorDepositRail: text("anchor_deposit_rail"),
   anchorDepositStatus: text("anchor_deposit_status"),
   anchorDepositMoreInfoUrl: text("anchor_deposit_more_info_url"),
   anchorDepositBankDetails: text("anchor_deposit_bank_details"),
@@ -599,6 +661,7 @@ export const bookings = sqliteTable("bookings", {
   // Issue #261 -- every index here is mirrored in `migrations.ts`'s
   // `INDEXES`, and `test/db-query-plans.test.ts` proves each is used.
   index("idx_bookings_slot_id").on(table.slotId),
+  index("idx_bookings_staff_id").on(table.staffId),
   index("idx_bookings_client_wallet").on(table.clientWalletAddress, table.escrowState, table.holdExpiresAt),
   index("idx_bookings_provider_state").on(table.providerProfileId, table.escrowState),
   // Open escrows only: the reconcile poll and the double-sale detector.
@@ -620,7 +683,25 @@ export const reviews = sqliteTable("reviews", {
   rating: integer("rating").notNull(),
   comment: text("comment").notNull().default(""),
   createdAt: integer("created_at").notNull(),
+  /** Issue #358: the shop's one public reply, editable for a short window. */
+  replyText: text("reply_text"),
+  replyAt: integer("reply_at"),
+  replyUpdatedAt: integer("reply_updated_at"),
+  /** Issue #358: an admin hid it; hidden reviews are not listed or averaged. */
+  hiddenAt: integer("hidden_at"),
+  hiddenReason: text("hidden_reason"),
 });
+
+/** Issue #358: a shop's or client's report of a review, one per wallet. */
+export const reviewReports = sqliteTable("review_reports", {
+  id: text("id").primaryKey(),
+  reviewId: text("review_id")
+    .notNull()
+    .references(() => reviews.id),
+  reportedByWallet: text("reported_by_wallet").notNull(),
+  reason: text("reason").notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (table) => [unique().on(table.reviewId, table.reportedByWallet)]);
 
 /**
  * Issue #1 (Story 2.3): one row per SEP-6 cash-out a provider starts. The
@@ -632,7 +713,7 @@ export const reviews = sqliteTable("reviews", {
  * own plain-language state (see `services/cashOut.ts`); `anchorStatus`
  * keeps the anchor's raw value for polling and support.
  */
-export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed"] as const;
+export const CASH_OUT_STATES = ["awaiting_signature", "confirming", "waiting", "sent", "paid_out", "failed"] as const;
 export type CashOutState = (typeof CASH_OUT_STATES)[number];
 
 export const cashOuts = sqliteTable("cash_outs", {
@@ -655,6 +736,13 @@ export const cashOuts = sqliteTable("cash_outs", {
   moreInfoUrl: text("more_info_url"),
   /** Hash of the unsigned payment built for this cash-out (submit binding). */
   paymentBuiltHash: text("payment_built_hash"),
+  /** Issue #249: when the built transfer's own time bounds expire. */
+  paymentBuiltExpiresAt: integer("payment_built_expires_at"),
+  /** Issue #249: when the signed transfer was relayed (views expose
+   * `"confirming"` while it is set and the chain result is not yet known). */
+  paymentSubmittedAt: integer("payment_submitted_at"),
+  /** Issue #249: last caller-triggered "check again" attempt. */
+  reconcileAttemptedAt: integer("reconcile_attempted_at"),
   paymentTxHash: text("payment_tx_hash"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),

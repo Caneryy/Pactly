@@ -6,3 +6,7 @@ export const RPC_URL = "https://soroban-testnet.stellar.org";
 export const WALLET_INDEXER_URL = "https://testnet.mercurydata.app";
 /** The backend's `ANCHOR_HOME_DOMAIN` default. */
 export const ANCHOR_HOME_DOMAIN = "tr-mock-anchor.fly.dev";
+/** Issue #254: the host that serves the anchor's SEP-24 interactive page.
+ * Kept separate so a deployment whose interactive server lives on another
+ * host can allow it in the CSP without changing the pool's home domain. */
+export const ANCHOR_INTERACTIVE_DOMAIN = "tr-mock-anchor.fly.dev";

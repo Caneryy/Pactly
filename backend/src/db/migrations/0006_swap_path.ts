@@ -14,7 +14,7 @@ import { hasColumn } from "./baseline.js";
 import type { Migration } from "./index.js";
 
 export const migration: Migration = {
-  version: 4,
+  version: 6,
   up(sqlite: Database): void {
     if (!hasColumn(sqlite, "bookings", "swap_quote_path")) {
       sqlite.exec(`ALTER TABLE bookings ADD COLUMN swap_quote_path TEXT`);

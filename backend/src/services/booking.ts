@@ -40,7 +40,7 @@
  * function's own doc comment below.
  */
 import { randomBytes } from "node:crypto";
-import { Account, Asset, TransactionBuilder } from "@stellar/stellar-sdk";
+import { Account, Asset, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 import { and, eq, gte, isNotNull, isNull, ne, or } from "drizzle-orm";
 
 import { config } from "../config.js";
@@ -89,6 +89,8 @@ import {
   setBalancePaymentBuiltHashSync,
   setSwapQuoteSync,
   clearSwapQuoteSync,
+  recordBalancePaymentSubmittedSync,
+  releaseBalancePaymentBuiltHashSync,
   setEscrowActionTxHashSync,
   setEscrowFundTxHashSync,
   setPendingDisputeSync,
@@ -110,7 +112,8 @@ import {
   snapshotIntakeAnswers,
   type IntakeAnswer,
 } from "./intake.js";
-import { getSlotById, getSlotByProviderAndStart } from "../db/availabilitySlots.js";
+import { getSlotById, getSlotByProviderAndStart, listSlotsAtStart } from "../db/availabilitySlots.js";
+import { getStaffById, listAllStaffWallets, listStaffForProvider, type ShopStaffRow } from "../db/shopStaff.js";
 import { isDateClosed, utcDateFor } from "../db/closedDates.js";
 import {
   isSlotInsideBufferAfterLocked,
@@ -135,12 +138,16 @@ import { FIAT_AMOUNT_DECIMALS, USDC_AMOUNT_DECIMALS, validatedDecimalAmount } fr
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
 import { UsdcTrustlineMissingError } from "../anchor/errors.js";
 import {
+  PAYMENT_TIMEOUT_SECONDS,
   buildBalancePaymentTransaction,
+  lookupPaymentTransaction,
   submitBalancePaymentTransaction,
+  verifyPaymentTransactionOperations,
   type BuildPaymentDeps,
   type SubmitPaymentDeps,
+  type TransactionLookupDeps,
 } from "../payments/stellar.js";
-import { PaymentFailedError, PaymentUnavailableError } from "../payments/errors.js";
+import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "../payments/errors.js";
 import {
   assetKey,
   buildSwapTransaction,
@@ -414,9 +421,14 @@ export interface HoldSlotInput {
    * as `{ questionId: answer }`. Optional and allowed to be incomplete --
    * the lock, not the hold, refuses a blank required answer. */
   intakeAnswers?: unknown;
+  /** Issue #359: a staff member's id, or `"any"`/omitted for any available
+   * member (the shop's own calendar counts as one). */
+  staffId?: string;
 }
 
 export interface HoldSlotResult {
+  /** Issue #359: who the hold is with; null for the shop's own calendar. */
+  staff?: { id: string; displayName: string } | null;
   bookingId: string;
   holdExpiresAt: number;
   deposit: Money;
@@ -498,44 +510,67 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
   if (profile.bookingsPaused) {
     throw new BookingsPausedError();
   }
-  const slot = await getSlotByProviderAndStart(db, profile.id, input.slotStartsAt);
-  if (!slot || slot.startsAt <= now) {
+  // Issue #359: the slot rows a hold at this start could take: the one
+  // member's when a member was chosen, else every live calendar in order (the
+  // shop's own first). A shop with no staff has exactly one candidate.
+  const requestedMember = input.staffId && input.staffId !== "any" ? input.staffId : undefined;
+  const members = new Map<string, ShopStaffRow>();
+  let candidates = await listSlotsAtStart(db, profile.id, input.slotStartsAt);
+  for (const candidate of candidates) {
+    if (candidate.staffId) {
+      const member = await getStaffById(db, candidate.staffId);
+      if (member) members.set(member.id, member);
+    }
+  }
+  if (requestedMember !== undefined) {
+    candidates = candidates.filter((candidate) => candidate.staffId === requestedMember);
+  }
+  if (candidates.length === 0 || candidates[0]!.startsAt <= now) {
     throw new SlotUnavailableError();
   }
-  if (!isWithinBookingWindow(slot.startsAt, now, profile.maxBookingDaysAhead)) {
+  const firstStart = candidates[0]!.startsAt;
+  if (!isWithinBookingWindow(firstStart, now, profile.maxBookingDaysAhead)) {
     throw new SlotUnavailableError();
   }
   // A one-off closure hides the slot from every list; refuse a direct post of
   // a stale start time too. The slot row itself is left alone, so reopening
   // the date makes it bookable again with no pattern edit.
-  if (await isDateClosed(db, profile.id, utcDateFor(slot.startsAt))) {
+  if (await isDateClosed(db, profile.id, utcDateFor(firstStart))) {
     throw new SlotUnavailableError();
   }
-
-  // Issue #36: a slot sooner than the shop's notice period cannot be held.
-  if (profile.minimumNoticeMinutes > 0) {
-    const minStartTime = now + profile.minimumNoticeMinutes * 60;
-    if (slot.startsAt < minStartTime) {
-      throw new SlotUnavailableError();
-    }
+  // A staff member's own wallet is not a client of their own shop.
+  if ((await listAllStaffWallets(db, profile.id)).includes(input.clientWalletAddress)) {
+    throw new ProviderSelfBookingError();
   }
 
-  // A slot inside the post-lock buffer is not offered -- refuse the hold the
-  // same way as an unknown/past slot so a stale deep-link cannot claim it.
-  if (profile.bufferMinutes > 0) {
-    const lockedStarts = await listLockedBookingStarts(db, profile.id);
-    const blocked = lockedStarts.some((lockedStartsAt) =>
-      isSlotInsideBufferAfterLocked(
-        input.slotStartsAt,
-        lockedStartsAt,
-        profile.sessionLengthMinutes,
-        profile.bufferMinutes,
-      ),
-    );
-    if (blocked) {
-      throw new SlotUnavailableError();
+  // Notice and buffer are per calendar: a member's own setting when set, else
+  // the shop's. A calendar that fails either is not a candidate.
+  const usable: typeof candidates = [];
+  for (const candidate of candidates) {
+    const member = candidate.staffId ? members.get(candidate.staffId) : undefined;
+    const notice = member?.minimumNoticeMinutes ?? profile.minimumNoticeMinutes;
+    // Issue #36: a slot sooner than the notice period cannot be held.
+    if (notice > 0 && candidate.startsAt < now + notice * 60) continue;
+    // A slot inside the post-lock buffer is not offered -- refuse the hold the
+    // same way as an unknown/past slot so a stale deep-link cannot claim it.
+    const buffer = member?.bufferMinutes ?? profile.bufferMinutes;
+    if (buffer > 0) {
+      const lockedStarts = await listLockedBookingStarts(db, profile.id, candidate.staffId);
+      const blocked = lockedStarts.some((lockedStartsAt) =>
+        isSlotInsideBufferAfterLocked(input.slotStartsAt, lockedStartsAt, profile.sessionLengthMinutes, buffer),
+      );
+      if (blocked) continue;
     }
+    usable.push(candidate);
   }
+  if (usable.length === 0) {
+    throw new SlotUnavailableError();
+  }
+  const staffOf = (slotStaffId: string | null) => {
+    const member = slotStaffId ? members.get(slotStaffId) : undefined;
+    return member ? { id: member.id, displayName: member.displayName } : null;
+  };
+  let slot = usable[0]!;
 
   const provider: BookingProviderSummary = { id: profile.id, displayName: profile.displayName, title: profile.title };
 
@@ -543,7 +578,14 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
   // actively holds gets that same booking back, not a spurious
   // `SLOT_TAKEN` -- a double-click, a retried request, or a reopened tab
   // are all the same wallet asking for what it already has.
-  const existing = await getActiveBookingForWalletAndSlot(db, slot.id, input.clientWalletAddress, now);
+  let existing: Awaited<ReturnType<typeof getActiveBookingForWalletAndSlot>>;
+  for (const candidate of usable) {
+    existing = await getActiveBookingForWalletAndSlot(db, candidate.id, input.clientWalletAddress, now);
+    if (existing) {
+      slot = candidate;
+      break;
+    }
+  }
   if (existing) {
     if (input.clientEmail !== undefined) {
       await updateClientEmail(db, existing.id, input.clientEmail);
@@ -558,12 +600,20 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
       serverTime: now,
       provider,
       intakeAnswers: parseIntakeAnswers(existing.intakeAnswers),
+      staff: staffOf(slot.staffId),
       ...(existing.cancelDeadline <= now ? { freeCancellationEnded: true as const } : {}),
     };
   }
 
   if (!input.renewExpired) {
-    const expired = await getExpiredHoldForWalletAndSlot(db, slot.id, input.clientWalletAddress, now);
+    let expired: Awaited<ReturnType<typeof getExpiredHoldForWalletAndSlot>>;
+    for (const candidate of usable) {
+      expired = await getExpiredHoldForWalletAndSlot(db, candidate.id, input.clientWalletAddress, now);
+      if (expired) {
+        slot = candidate;
+        break;
+      }
+    }
     if (expired) {
       return {
         bookingId: expired.id,
@@ -575,6 +625,7 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
         serverTime: now,
         provider,
         intakeAnswers: parseIntakeAnswers(expired.intakeAnswers),
+        staff: staffOf(slot.staffId),
         isExpiredHold: true,
       };
     }
@@ -595,24 +646,35 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
   const holdExpiresAt = now + HOLD_DURATION_SECONDS;
   const intakeAnswers = snapshotIntakeAnswers(parseIntakeQuestions(profile.intakeQuestions), input.intakeAnswers);
 
-  const inserted = await insertBookingHoldIfSlotFree(
-    db,
-    {
-      id: bookingId,
-      providerProfileId: profile.id,
-      clientWalletAddress: input.clientWalletAddress,
-      clientEmail: input.clientEmail?.trim() || null,
-      tokenAddress: usdc.contractId,
-      depositAmount,
-      balanceAmount,
-      cancelDeadline,
-      slotId: slot.id,
-      holdExpiresAt,
-      intakeAnswers: serializeIntakeAnswers(intakeAnswers),
-      createdAt: Date.now(),
-    },
-    now,
-  );
+  // "Any available" claims a concrete calendar atomically: each candidate is
+  // taken (or refused) by one INSERT ... WHERE NOT EXISTS, so two clients can
+  // never both get the same person; the second simply gets the next one.
+  let inserted = false;
+  for (const candidate of usable) {
+    inserted = await insertBookingHoldIfSlotFree(
+      db,
+      {
+        id: bookingId,
+        providerProfileId: profile.id,
+        clientWalletAddress: input.clientWalletAddress,
+        clientEmail: input.clientEmail?.trim() || null,
+        tokenAddress: usdc.contractId,
+        depositAmount,
+        balanceAmount,
+        cancelDeadline,
+        slotId: candidate.id,
+        staffId: candidate.staffId,
+        holdExpiresAt,
+        intakeAnswers: serializeIntakeAnswers(intakeAnswers),
+        createdAt: Date.now(),
+      },
+      now,
+    );
+    if (inserted) {
+      slot = candidate;
+      break;
+    }
+  }
 
   if (!inserted) {
     const { start, end } = dayRange(input.slotStartsAt, input.tzOffsetMinutes);
@@ -638,6 +700,7 @@ export async function holdSlot(db: Db, input: HoldSlotInput, deps: HoldSlotDeps 
     serverTime: now,
     provider,
     intakeAnswers,
+    staff: staffOf(slot.staffId),
     ...(cancelDeadline <= now ? { freeCancellationEnded: true as const } : {}),
   };
 }
@@ -2055,6 +2118,17 @@ export async function buildBalancePayment(
   if (booking.balanceAmount === "0") {
     throw new NothingToPayError();
   }
+  if (booking.balancePaymentBuiltHash) {
+    const expiresAt = booking.balancePaymentBuiltExpiresAt;
+    if (expiresAt !== null && now < expiresAt) {
+      throw new PaymentConfirmingError(
+        "An earlier balance payment could still confirm on the network. Wait a few moments, then try again.",
+      );
+    }
+    // Its time bounds have passed and it was never confirmed: release it so
+    // this booking can be rebuilt.
+    await releaseBalancePaymentBuiltHashSync(db, bookingId);
+  }
   const providerAddress = await requireProviderAddress(db, booking);
 
   let usdc: UsdcAsset;
@@ -2089,7 +2163,7 @@ export async function buildBalancePayment(
     );
   }
   auditedTransaction(db, (tx) => {
-    setBalancePaymentBuiltHashSync(tx, bookingId, built.txHash);
+    setBalancePaymentBuiltHashSync(tx, bookingId, built.txHash, now + PAYMENT_TIMEOUT_SECONDS);
     auditBookingStep(tx, bookingId, { wallet: clientWalletAddress, role: "client" }, "build.balance", {
       txHash: built.txHash,
       detail: { amount: booking.balanceAmount, asset: usdc.code },
@@ -2495,7 +2569,19 @@ export async function submitBalancePayment(
   if (booking.balancePaymentBuiltHash.toLowerCase() !== hash) {
     throw new XdrMismatchError();
   }
-  const result = await submitBalancePaymentTransaction(signedXdr, deps);
+  // Mark the attempt before the network call: if it times out or the
+  // response is lost, the row stays "confirming" and the runner (or a
+  // manual check again) looks the built hash up later.
+  recordBalancePaymentSubmittedSync(db, bookingId, now);
+  let result: Awaited<ReturnType<typeof submitBalancePaymentTransaction>>;
+  try {
+    result = await submitBalancePaymentTransaction(signedXdr, deps);
+  } catch (error) {
+    if (error instanceof PaymentFailedError) {
+      await releaseBalancePaymentBuiltHashSync(db, bookingId);
+    }
+    throw error;
+  }
   const recorded = auditedTransaction(db, (tx) => {
     const changed = markBalancePaidPlatformSync(tx, bookingId, result.txHash);
     // The payment is on the ledger either way.
@@ -2516,6 +2602,139 @@ export async function submitBalancePayment(
     throw new BalanceAlreadySettledError(bookingId, result.txHash);
   }
   return result;
+}
+
+export type PaymentReconcileOutcome =
+  | "confirmed"
+  | "failed"
+  | "pending"
+  | "released"
+  | "mismatch"
+  | "already_settled"
+  | "unavailable"
+  | "none";
+
+export interface ReconcilePaymentDeps extends TransactionLookupDeps {
+  now?: number;
+  resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
+  fetchImpl?: import("../anchor/http.js").AnchorFetchLike;
+  log?: (message: string) => void;
+}
+
+export function effectiveBalanceState(
+  booking: Pick<BookingRow, "balanceState" | "balancePaymentBuiltHash" | "balancePaymentSubmittedAt">,
+): BalanceState {
+  if (
+    booking.balanceState === "unpaid"
+    && booking.balancePaymentBuiltHash
+    && booking.balancePaymentSubmittedAt !== null
+  ) {
+    return "confirming";
+  }
+  return booking.balanceState;
+}
+
+/** Issue #249: looks one booking's built balance-payment hash up on the
+ * ledger, verifies the confirmed operations, and applies the result exactly
+ * once. Used by the runner tick and the manual "check again" route. */
+export async function reconcileBookingBalancePayment(
+  db: Db,
+  bookingId: string,
+  deps: ReconcilePaymentDeps = {},
+): Promise<PaymentReconcileOutcome> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const log = deps.log ?? ((message: string) => console.error(message));
+  const booking = await getBookingById(db, bookingId);
+  if (!booking || !booking.balancePaymentBuiltHash) return "none";
+  if (booking.balanceState === "paid_platform") return "none";
+  const builtHash = booking.balancePaymentBuiltHash;
+
+  let response;
+  try {
+    response = await lookupPaymentTransaction(builtHash, deps);
+  } catch (error) {
+    log(
+      `[balance-payment] lookup for booking ${bookingId} (tx ${builtHash}) failed: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "unavailable";
+  }
+
+  if (response.status === rpc.Api.GetTransactionStatus.FAILED) {
+    await releaseBalancePaymentBuiltHashSync(db, bookingId);
+    return "failed";
+  }
+  if (response.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+    if (booking.balancePaymentBuiltExpiresAt === null || now >= booking.balancePaymentBuiltExpiresAt) {
+      await releaseBalancePaymentBuiltHashSync(db, bookingId);
+      return "released";
+    }
+    return "pending";
+  }
+
+  let usdc: UsdcAsset;
+  try {
+    usdc = await (deps.resolveUsdcAsset ?? resolveUsdcAsset)();
+  } catch (error) {
+    log(
+      `[balance-payment] could not resolve USDC to verify booking ${bookingId} (tx ${builtHash}): ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "unavailable";
+  }
+  let providerAddress: string;
+  try {
+    providerAddress = await requireProviderAddress(db, booking);
+  } catch (error) {
+    log(
+      `[balance-payment] booking ${bookingId} has no provider address to verify tx ${builtHash}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "mismatch";
+  }
+  const matches = verifyPaymentTransactionOperations(response, {
+    sourceAddress: booking.clientWalletAddress,
+    destinationAddress: providerAddress,
+    assetCode: usdc.code,
+    assetIssuer: usdc.issuer,
+    amount: booking.balanceAmount,
+  });
+  if (!matches) {
+    log(
+      `[balance-payment] booking ${bookingId} tx ${builtHash} confirmed with operations that do not match the built payment; not marking paid`,
+    );
+    return "mismatch";
+  }
+
+  let outcome: PaymentReconcileOutcome = "pending";
+  auditedTransaction(db, (tx) => {
+    if (markBalancePaidPlatformSync(tx, bookingId, builtHash)) {
+      appendAuditEntrySync(tx, {
+        actorWallet: null,
+        role: "system",
+        action: "balance.paid-platform",
+        target: { type: "booking", id: bookingId },
+        txHash: builtHash,
+        detail: { amount: booking.balanceAmount, asset: usdc.code },
+      });
+      outcome = "confirmed";
+      return;
+    }
+    // The balance moved on while the platform payment was confirming -- a
+    // provider's cash mark won the race. Keep that state, record the late
+    // platform payment once for support, and release the hash.
+    appendAuditEntrySync(tx, {
+      actorWallet: null,
+      role: "system",
+      action: "balance.paid-unrecorded",
+      target: { type: "booking", id: bookingId },
+      txHash: builtHash,
+      detail: { amount: booking.balanceAmount, asset: usdc.code },
+    });
+    releaseBalancePaymentBuiltHashSync(tx, bookingId);
+    outcome = "already_settled";
+  });
+  return outcome;
 }
 
 /**
@@ -3063,6 +3282,9 @@ export interface BookingView {
    * database snapshot rather than a fresh chain read. */
   stale: boolean;
   provider: BookingProviderSummary;
+  /** Issue #249: `balanceState`, with `"confirming"` exposed while a
+   * submitted platform payment is awaiting its ledger result. */
+  balanceState: BalanceState;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` otherwise -- unpaid, or paid in cash, which has
    * no transaction to point at). Drives the balance row's own Stellar
@@ -3259,6 +3481,7 @@ export async function getBookingView(
     provider: profile
       ? { id: profile.id, displayName: profile.displayName, title: profile.title }
       : { id: booking.providerProfileId, displayName: "", title: "" },
+    balanceState: effectiveBalanceState(booking),
     balancePaymentTxHash: booking.balancePaymentTxHash,
     intakeAnswers: parseIntakeAnswers(booking.intakeAnswers),
     anchorTransactionId: booking.anchorDepositId,
@@ -3584,6 +3807,10 @@ export interface ClientBookingListItem extends BookingListItemBase {
 }
 
 export interface ProviderBookingListItem extends BookingListItemBase {
+  /** Issue #359: the staff member this booking is with; null for the shop's
+   * own calendar. */
+  staffId: string | null;
+  staffName: string | null;
   /** The full wallet address -- shortened only at render time (the
    * frontend's own `shortenStellarId`, the same helper `EscrowProof` already
    * uses), never truncated here (this backend never invents a display
@@ -3662,7 +3889,7 @@ function toBookingListItemBase(
     escrowState: booking.escrowState,
     lifecycle: { contractId: lifecycle?.contractId, action: lifecycle?.action, outcome: lifecycle?.outcome },
     pendingAction: derivePendingAction(booking, lifecycle?.action),
-    balanceState: booking.balanceState,
+    balanceState: effectiveBalanceState(booking),
     balancePaymentTxHash: booking.balancePaymentTxHash,
     anchorTransactionId: booking.anchorDepositId,
     cancelDeadline: booking.cancelDeadline,
@@ -3762,13 +3989,20 @@ export async function listBookingsForProvider(
   db: Db,
   providerWalletAddress: string,
   now: number = Math.floor(Date.now() / 1000),
+  /** Issue #359: only this member's bookings (`"none"` for the shop's own
+   * calendar); omitted lists every booking, as before. */
+  staffFilter?: string,
 ): Promise<ProviderBookingListItem[]> {
   const profile = await getProviderProfileByWallet(db, providerWalletAddress);
   if (!profile) {
     throw new NotAProviderError();
   }
-  const rows = await listBookingRowsForProvider(db, profile.id);
+  let rows = await listBookingRowsForProvider(db, profile.id);
+  if (staffFilter !== undefined) {
+    rows = rows.filter(({ booking }) => (staffFilter === "none" ? booking.staffId === null : booking.staffId === staffFilter));
+  }
   if (rows.length === 0) return [];
+  const staffNames = new Map((await listStaffForProvider(db, profile.id)).map((member) => [member.id, member.displayName]));
 
   const lifecycleByBooking = await getEscrowLifecycleForBookings(
     db,
@@ -3809,6 +4043,8 @@ export async function listBookingsForProvider(
     intakeAnswers: parseIntakeAnswers(booking.intakeAnswers),
     inPersonBalance: toInPersonBalanceView(booking),
     receivingAddress: profile.walletAddress,
+    staffId: booking.staffId ?? null,
+    staffName: booking.staffId ? (staffNames.get(booking.staffId) ?? null) : null,
   }));
   items.sort((a, b) => compareByAppointmentDate(a, b, now));
   return items;

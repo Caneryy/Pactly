@@ -277,6 +277,18 @@ export function submitLocalDepositTrustline(
   return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local/trustline`, { signedXdr, quote }, session.token);
 }
 
+export function openInteractiveLocalDeposit(
+  bookingId: string,
+  session: Session,
+  quote?: QuoteResponse,
+): Promise<OpenLocalDepositResponse> {
+  return apiPost<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/interactive`,
+    quote ? { quote } : {},
+    session.token,
+  );
+}
+
 export function getLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
   return apiGet<LocalDepositView>(`/bookings/${bookingId}/deposit/local`, session.token);
 }
