@@ -6,7 +6,20 @@
 import { and, eq } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
-import { processedEvents, type EscrowState } from "./schema.js";
+import { chainEventAnomalies, processedEvents, type EscrowState } from "./schema.js";
+
+export interface NewChainEventAnomaly {
+  eventId: string;
+  ledger: number;
+  reason: string;
+  bookingId?: string;
+  firstSeenAt: number;
+}
+
+export function insertChainEventAnomalyIfNewSync(db: DbOrTx, anomaly: NewChainEventAnomaly): boolean {
+  const result = db.insert(chainEventAnomalies).values(anomaly).onConflictDoNothing().run();
+  return result.changes > 0;
+}
 
 export interface NewProcessedEvent {
   bookingId: string;

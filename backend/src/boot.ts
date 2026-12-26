@@ -73,6 +73,7 @@ export function boot(): Promise<BootedServer> {
             integrityIntervalMs: config.integrityCheckIntervalMinutes * 60_000,
           },
         });
+        console.info("[runner] started; see docs/runbooks/workers.md for scheduled-job checks");
         let shuttingDown = false;
         const app = createApp(db, { isShuttingDown: () => shuttingDown });
         const shutdown = createShutdown({

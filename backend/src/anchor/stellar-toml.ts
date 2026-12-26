@@ -60,6 +60,10 @@ export interface AnchorSepEndpoints {
   /** SEP-6, read here (not called) so Story 2.3/2.4 do not have to
    * re-parse `stellar.toml` themselves. */
   transferServer?: string;
+  /** SEP-24 interactive transfer server (issue #254), read from
+   * `TRANSFER_SERVER_SEP0024` so the interactive deposit rail can be chosen
+   * and opened without re-parsing `stellar.toml`. */
+  interactiveTransferServer?: string;
   /** SEP-12. */
   kycServer?: string;
   /** SEP-38. */
@@ -133,6 +137,8 @@ export function parseSepEndpoints(tomlBody: string, homeDomain: string): AnchorS
     webAuthEndpoint: requireHttpsUrlField(table, "WEB_AUTH_ENDPOINT", homeDomain),
     signingKey: requireField(table, "SIGNING_KEY", homeDomain),
     transferServer: optionalField(table, "TRANSFER_SERVER"),
+    interactiveTransferServer:
+      optionalField(table, "TRANSFER_SERVER_SEP0024") ?? optionalField(table, "TRANSFER_SERVER_SEP24"),
     kycServer: optionalField(table, "KYC_SERVER"),
     quoteServer: optionalField(table, "ANCHOR_QUOTE_SERVER"),
     currencies,
