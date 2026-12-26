@@ -102,4 +102,3 @@ export function submitCashOut(cashOutId: string, signedXdr: string, session: Ses
 export function getCashOut(cashOutId: string, session: Session): Promise<CashOutView> {
   return apiGet<CashOutView>(`/me/provider/cash-out/${encodeURIComponent(cashOutId)}`, session.token);
 }
-

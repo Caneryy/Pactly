@@ -317,4 +317,3 @@ export function closeProviderDate(
     session.token,
   );
 }
-
