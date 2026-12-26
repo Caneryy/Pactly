@@ -19,6 +19,8 @@ import { DepositPill } from "../../components/DepositPill";
 import { ProviderHeader } from "../../components/ProviderHeader";
 import { ReviewList } from "../../components/ReviewList";
 import { SlotChip } from "../../components/SlotChip";
+import { StaffPicker } from "../../components/StaffPicker";
+import { resolveStaffChoice, slotsForChoice, staffQuery } from "../../lib/staff";
 import { TryAmount } from "../../components/TryAmount";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
 import { formatSessionFormat } from "../../lib/sessionFormat";
@@ -61,13 +63,27 @@ export function ProviderProfilePage() {
   // one; any other value (unknown, stale, malformed) is silently ignored
   // (the spec's own "Slot pre-selection" row).
   const requestedSlot = searchParams.get("slot");
+  // Issue #359: `?staff=<id>` narrows the slots to one member; otherwise any available.
+  const staffChoice = resolveStaffChoice(searchParams.get("staff"), profile?.staff);
+  const visibleSlots = useMemo(
+    () => (profile ? slotsForChoice(profile.slots, profile.staff, staffChoice) : []),
+    [profile, staffChoice],
+  );
   const selectedSlot = useMemo(() => {
     if (!requestedSlot || !profile) {
       return undefined;
     }
     const parsed = Number(requestedSlot);
-    return profile.slots.includes(parsed) ? parsed : undefined;
-  }, [requestedSlot, profile]);
+    return visibleSlots.includes(parsed) ? parsed : undefined;
+  }, [requestedSlot, profile, visibleSlots]);
+
+  function chooseStaff(choice: string): void {
+    const next = new URLSearchParams(searchParams);
+    if (choice === "any") next.delete("staff");
+    else next.set("staff", choice);
+    next.delete("slot");
+    setSearchParams(next, { replace: true });
+  }
 
   function selectSlot(startsAt: number): void {
     const next = new URLSearchParams(searchParams);
@@ -207,7 +223,7 @@ export function ProviderProfilePage() {
     return null;
   }
 
-  const dayGroups = groupSlotsByDay(profile.slots);
+  const dayGroups = groupSlotsByDay(visibleSlots);
   
   const canSave = session && profile.isApproved;
   const canReport = session && profile.isApproved;
@@ -306,6 +322,10 @@ export function ProviderProfilePage() {
           />
         </div>
 
+        {!profile.bookingsPaused && profile.staff && profile.staff.length > 0 && (
+          <StaffPicker staff={profile.staff} choice={staffChoice} onChoose={chooseStaff} />
+        )}
+
         {!profile.bookingsPaused && (
           <div style={{ marginTop: "var(--space-6)" }}>
             <h2 style={{ fontSize: "var(--text-18)" }}>Upcoming slots · {profile.timezone}</h2>
@@ -369,7 +389,7 @@ export function ProviderProfilePage() {
 
         {!profile.bookingsPaused && selectedSlot !== undefined && (
           <div style={{ marginTop: "var(--space-6)" }}>
-            <Link to={`/book/${profile.id}?slot=${selectedSlot}`} className="button-primary" style={{ textDecoration: "none" }}>
+            <Link to={`/book/${profile.id}?slot=${selectedSlot}${staffQuery(staffChoice)}`} className="button-primary" style={{ textDecoration: "none" }}>
               Continue
             </Link>
           </div>

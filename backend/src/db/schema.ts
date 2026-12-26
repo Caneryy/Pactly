@@ -15,7 +15,7 @@
  * workspace); a column added here must be added there too.
  */
 import { sql } from "drizzle-orm";
-import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, uniqueIndex, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
 export const idempotencyResponses = sqliteTable("idempotency_responses", {
   walletAddress: text("wallet_address").notNull(),
@@ -180,6 +180,31 @@ export const providerProfiles = sqliteTable("provider_profiles", {
  * retry: saving the same set twice can never produce two rows for the same
  * start time.
  */
+/** Issue #359: a person who works for a shop and has their own calendar. A
+ * shop with no rows here behaves exactly as before: its slots and bookings
+ * have a null `staff_id`, the implicit default member. Money still goes to the
+ * shop's wallet; `walletAddress` only gives read-only panel access to that
+ * member's own bookings. `bufferMinutes` and `minimumNoticeMinutes` fall back
+ * to the shop's when null. */
+export const shopStaff = sqliteTable(
+  "shop_staff",
+  {
+    id: text("id").primaryKey(),
+    providerProfileId: text("provider_profile_id")
+      .notNull()
+      .references(() => providerProfiles.id),
+    displayName: text("display_name").notNull(),
+    bio: text("bio").notNull().default(""),
+    isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+    walletAddress: text("wallet_address"),
+    bufferMinutes: integer("buffer_minutes"),
+    minimumNoticeMinutes: integer("minimum_notice_minutes"),
+    createdAt: integer("created_at").notNull(),
+    deactivatedAt: integer("deactivated_at"),
+  },
+  (table) => [index("idx_shop_staff_provider").on(table.providerProfileId), index("idx_shop_staff_wallet").on(table.walletAddress)],
+);
+
 export const availabilitySlots = sqliteTable(
   "availability_slots",
   {
@@ -197,8 +222,24 @@ export const availabilitySlots = sqliteTable(
      * it (the unique pair below still names one row per start time). */
     withdrawnAt: integer("withdrawn_at"),
     createdAt: integer("created_at").notNull(),
+    /** Issue #359: whose calendar this slot is on; null is the shop's own
+     * default calendar. At most one slot per (shop, calendar, start): see the
+     * two unique indexes below. */
+    staffId: text("staff_id").references(() => shopStaff.id),
   },
-  (table) => [unique().on(table.providerProfileId, table.startsAt)],
+  (table) => [
+    // Reads: every slot listing filters a shop and a start time range.
+    index("idx_availability_slots_provider_start").on(table.providerProfileId, table.startsAt),
+    // Issue #359: at most one slot per calendar per start. The shop's own
+    // calendar (null staff id) and each member's are two partial indexes, since
+    // SQLite treats two NULLs as different in a plain unique index.
+    uniqueIndex("availability_slots_own_start")
+      .on(table.providerProfileId, table.startsAt)
+      .where(sql`staff_id IS NULL`),
+    uniqueIndex("availability_slots_member_start")
+      .on(table.providerProfileId, table.staffId, table.startsAt)
+      .where(sql`staff_id IS NOT NULL`),
+  ],
 );
 
 /**
@@ -359,6 +400,9 @@ export const bookings = sqliteTable("bookings", {
    * "active" (a non-expired hold, or a non-null `escrowState`) at a time.
    */
   slotId: text("slot_id").references(() => availabilitySlots.id),
+  /** Issue #359: the staff member this booking is with; null for the shop's
+   * default calendar (every booking made before staff existed). */
+  staffId: text("staff_id").references(() => shopStaff.id),
   /**
    * Story 3.4 (AD-13): the hold's own 10-minute expiry, UTC epoch seconds.
    * `null` for a pre-3.4 booking. Once this passes with `escrowState` still
@@ -586,6 +630,7 @@ export const bookings = sqliteTable("bookings", {
   // Issue #261 -- every index here is mirrored in `migrations.ts`'s
   // `INDEXES`, and `test/db-query-plans.test.ts` proves each is used.
   index("idx_bookings_slot_id").on(table.slotId),
+  index("idx_bookings_staff_id").on(table.staffId),
   index("idx_bookings_client_wallet").on(table.clientWalletAddress, table.escrowState, table.holdExpiresAt),
   index("idx_bookings_provider_state").on(table.providerProfileId, table.escrowState),
   // Open escrows only: the reconcile poll and the double-sale detector.
