@@ -8,6 +8,7 @@
   },
   "scripts": {
     "setup:testnet": "tsx src/setup-testnet.ts",
+    "contracts:wasm": "tsx src/contract-wasm.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts"
   },

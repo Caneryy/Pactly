@@ -379,9 +379,7 @@ impl EscrowContract {
 
                 // Checked so a list whose amounts would overflow `i128` is
                 // refused before the first transfer rather than wrapping.
-                total = total
-                    .checked_add(item.amount)
-                    .ok_or(Error::InvalidAmount)?;
+                total = total.checked_add(item.amount).ok_or(Error::InvalidAmount)?;
             }
         }
         let _ = total;
@@ -827,3 +825,9 @@ mod test;
 
 #[cfg(test)]
 mod proptests;
+
+#[cfg(test)]
+mod encoding_fixtures;
+
+#[cfg(test)]
+mod auth_matrix;

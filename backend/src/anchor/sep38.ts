@@ -29,12 +29,12 @@
  *    difference below what anyone can see.
  */
 import { config } from "../config.js";
+import { outboundFetch } from "../http/outbound.js";
 import { AnchorQuoteUnavailableError, AnchorQuoteUnsupportedError } from "./errors.js";
 import { discoverAnchorSepEndpoints } from "./stellar-toml.js";
 import { resolveUsdcAsset } from "./usdc.js";
 import type { AnchorCacheStore } from "../cache/store.js";
 
-const REQUEST_TIMEOUT_MS = 10_000;
 const PRICE_CACHE_TTL_MS = 60_000;
 /** A quote that carries no age of its own is honoured for one minute -- the
  * same window as the price cache. A shorter age advertised by the anchor
@@ -65,7 +65,7 @@ function defaultFetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string> },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url, init);
 }
 
 /** Reads a JSON body, translating a body that is not valid JSON (or a

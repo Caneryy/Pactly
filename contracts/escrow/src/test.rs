@@ -3,21 +3,19 @@
 use soroban_sdk::{
     symbol_short,
     testutils::{
-        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth,
-        MockAuthInvoke,
+        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
     token::{StellarAssetClient, TokenClient},
     vec, Address, BytesN, ConversionError, Env, Event, IntoVal, InvokeError, Map, Symbol, Val, Vec,
 };
 
-use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::events;
+use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::storage::{self, DataKey, BUMP_LEDGERS, BUMP_THRESHOLD_LEDGERS};
 use crate::types::{Booking, BookingId, BookingItem, BookingState};
 use crate::{
     Error, EscrowContract, EscrowContractClient, MAX_CREATE_BOOKINGS, MAX_DEADLINE_AHEAD_SECONDS,
-    MAX_GET_BOOKINGS, MAX_RESCHEDULES,
-    SETTLEMENT_MARGIN_SECONDS,
+    MAX_GET_BOOKINGS, MAX_RESCHEDULES, SETTLEMENT_MARGIN_SECONDS,
 };
 
 fn setup() -> (Env, Address, EscrowContractClient<'static>) {
@@ -121,8 +119,11 @@ impl Fixture {
     }
 
     fn reschedule(&self, new_cancel_deadline: u64, new_appointment_at: u64) -> CallResult {
-        self.client_contract
-            .try_reschedule(&self.booking_id, &new_cancel_deadline, &new_appointment_at)
+        self.client_contract.try_reschedule(
+            &self.booking_id,
+            &new_cancel_deadline,
+            &new_appointment_at,
+        )
     }
 
     fn token_client(&self) -> TokenClient<'_> {
@@ -649,7 +650,9 @@ fn get_bookings_returns_none_for_an_unknown_id_without_failing_the_batch() {
     let f = Fixture::new(1_000_000_000);
     f.create().unwrap().unwrap();
     let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
-    let found = f.client_contract.get_bookings(&vec![&f.env, f.booking_id.clone(), unknown]);
+    let found = f
+        .client_contract
+        .get_bookings(&vec![&f.env, f.booking_id.clone(), unknown]);
     assert_eq!(found.len(), 2);
     assert_eq!(found.get(0).unwrap().unwrap().state, BookingState::Locked);
     assert!(found.get(1).unwrap().is_none());
@@ -872,9 +875,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
     assert_eq!(client.get_pending_admin(), None);
     assert!(!client.is_paused());
     assert_eq!(client.try_propose_admin(&new_admin), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminProposed {
-        admin: old_admin.clone(), new_admin: new_admin.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminProposed {
+            admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        },
+    );
     assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
 
     env.mock_auths(&[MockAuth {
@@ -900,9 +908,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
         },
     }]);
     assert_eq!(client.try_accept_admin(), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminAccepted {
-        old_admin: old_admin.clone(), new_admin: new_admin.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminAccepted {
+            old_admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        },
+    );
     assert_eq!(client.get_admin(), new_admin.clone());
     assert_eq!(client.get_pending_admin(), None);
 
@@ -928,9 +941,14 @@ fn administrator_transfer_requires_both_parties_and_revokes_the_old_admin() {
         },
     }]);
     assert_eq!(client.try_set_paused(&true), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin: new_admin.clone(), paused: true,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin: new_admin.clone(),
+            paused: true,
+        },
+    );
     assert!(client.is_paused());
 }
 
@@ -944,8 +962,14 @@ fn proposal_can_be_replaced_or_cancelled_and_invalid_targets_are_rejected() {
     client.initialize(&admin);
 
     assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
-    assert_eq!(client.try_propose_admin(&admin), Err(Ok(Error::InvalidAdmin)));
-    assert_eq!(client.try_propose_admin(&contract_id), Err(Ok(Error::InvalidAdmin)));
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(Error::InvalidAdmin))
+    );
+    assert_eq!(
+        client.try_propose_admin(&contract_id),
+        Err(Ok(Error::InvalidAdmin))
+    );
     assert_eq!(client.get_pending_admin(), None);
 
     client.propose_admin(&first);
@@ -965,9 +989,14 @@ fn proposal_can_be_replaced_or_cancelled_and_invalid_targets_are_rejected() {
 
     env.mock_all_auths();
     assert_eq!(client.try_cancel_admin_proposal(), Ok(Ok(())));
-    assert_management_event(&env, &contract_id, events::AdminCancelled {
-        admin: admin.clone(), proposed_admin: second.clone(),
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::AdminCancelled {
+            admin: admin.clone(),
+            proposed_admin: second.clone(),
+        },
+    );
     assert_eq!(client.get_pending_admin(), None);
     assert_eq!(client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
     assert_eq!(client.get_admin(), admin);
@@ -982,7 +1011,10 @@ fn admin_actions_require_authorization_and_repeated_pause_is_a_no_op() {
     client.initialize(&admin);
 
     env.set_auths(&[]);
-    assert_eq!(client.try_propose_admin(&next), Err(Err(InvokeError::Abort)));
+    assert_eq!(
+        client.try_propose_admin(&next),
+        Err(Err(InvokeError::Abort))
+    );
     assert_eq!(client.try_set_paused(&true), Err(Err(InvokeError::Abort)));
     assert_eq!(client.get_pending_admin(), None);
     assert!(!client.is_paused());
@@ -990,25 +1022,43 @@ fn admin_actions_require_authorization_and_repeated_pause_is_a_no_op() {
     env.mock_all_auths();
     client.propose_admin(&next);
     env.set_auths(&[]);
-    assert_eq!(client.try_cancel_admin_proposal(), Err(Err(InvokeError::Abort)));
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Err(InvokeError::Abort))
+    );
     assert_eq!(client.get_pending_admin(), Some(next));
 
     env.mock_all_auths();
     client.set_paused(&true);
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin: admin.clone(), paused: true,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin: admin.clone(),
+            paused: true,
+        },
+    );
     assert!(client.is_paused());
     env.set_auths(&[]);
     assert_eq!(client.try_set_paused(&true), Err(Err(InvokeError::Abort)));
     assert!(client.is_paused());
     env.mock_all_auths();
     assert_eq!(client.try_set_paused(&true), Ok(Ok(())));
-    assert!(env.events().all().filter_by_contract(&contract_id).events().is_empty());
+    assert!(env
+        .events()
+        .all()
+        .filter_by_contract(&contract_id)
+        .events()
+        .is_empty());
     client.set_paused(&false);
-    assert_management_event(&env, &contract_id, events::PauseChanged {
-        admin, paused: false,
-    });
+    assert_management_event(
+        &env,
+        &contract_id,
+        events::PauseChanged {
+            admin,
+            paused: false,
+        },
+    );
     assert!(!client.is_paused());
 }
 
@@ -1828,14 +1878,16 @@ fn releasing_one_booking_leaves_another_untouched() {
 /// The three paths this story adds, for the matrix rows that hold for all of
 /// them. `release` joins them in [`EVERY_SETTLEMENT_PATH`] where the row covers
 /// every way a deposit can leave the escrow.
-const CANCELLATION_PATHS: [(&str, fn(&Fixture) -> CallResult); 3] = [
+type SettlementPath = (&'static str, fn(&Fixture) -> CallResult);
+
+const CANCELLATION_PATHS: [SettlementPath; 3] = [
     ("cancel_by_professional", Fixture::cancel_by_professional),
     ("cancel_by_client", Fixture::cancel_by_client),
     ("claim_no_show", Fixture::claim_no_show),
 ];
 
 /// Every way a deposit leaves the escrow: the three above plus `release`.
-const EVERY_SETTLEMENT_PATH: [(&str, fn(&Fixture) -> CallResult); 4] = [
+const EVERY_SETTLEMENT_PATH: [SettlementPath; 4] = [
     ("cancel_by_professional", Fixture::cancel_by_professional),
     ("cancel_by_client", Fixture::cancel_by_client),
     ("claim_no_show", Fixture::claim_no_show),
@@ -2742,7 +2794,11 @@ fn reschedule_with_only_the_clients_authorization_is_rejected() {
     let f = locked_fixture();
     let before = f.snapshot();
     let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
-    let args: Vec<Val> = (f.booking_id.clone(), new_cancel_deadline, new_appointment_at)
+    let args: Vec<Val> = (
+        f.booking_id.clone(),
+        new_cancel_deadline,
+        new_appointment_at,
+    )
         .into_val(&f.env);
 
     f.env.mock_auths(&[MockAuth {
@@ -2767,7 +2823,11 @@ fn reschedule_with_only_the_professionals_authorization_is_rejected() {
     let f = locked_fixture();
     let before = f.snapshot();
     let (new_cancel_deadline, new_appointment_at) = later_slot(&f);
-    let args: Vec<Val> = (f.booking_id.clone(), new_cancel_deadline, new_appointment_at)
+    let args: Vec<Val> = (
+        f.booking_id.clone(),
+        new_cancel_deadline,
+        new_appointment_at,
+    )
         .into_val(&f.env);
 
     f.env.mock_auths(&[MockAuth {
@@ -2937,7 +2997,6 @@ fn reschedule_of_a_refunded_booking_is_rejected() {
     assert_nothing_changed(&f, &before);
 }
 
-
 // ---------------------------------------------------------------------------
 // Issue #346 — create_bookings (all-or-nothing batch lock)
 // ---------------------------------------------------------------------------
@@ -2981,6 +3040,7 @@ fn locked_booking(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn locked_event_xdr(
     env: &Env,
     contract_id: &Address,
@@ -3126,10 +3186,7 @@ fn create_bookings_locks_each_item_and_publishes_locked_events_in_list_order() {
     }
 
     let first_token = f.token_client();
-    assert_eq!(
-        first_token.balance(&f.contract_id),
-        f.amount + amount3
-    );
+    assert_eq!(first_token.balance(&f.contract_id), f.amount + amount3);
     assert_eq!(
         first_token.balance(&f.client),
         1_000_000_000 - f.amount - amount3
@@ -3164,13 +3221,7 @@ fn create_bookings_locks_each_item_and_publishes_locked_events_in_list_order() {
         );
         assert_eq!(
             storage::get_booking(&f.env, &id3).unwrap(),
-            locked_booking(
-                &f.client,
-                &third_professional,
-                &f.token,
-                amount3,
-                deadline3
-            )
+            locked_booking(&f.client, &third_professional, &f.token, amount3, deadline3)
         );
         for id in [&id1, &id2, &id3] {
             assert_eq!(
@@ -3525,12 +3576,7 @@ fn create_bookings_rejects_an_invalid_amount_in_any_item_and_changes_nothing() {
 
 #[test]
 fn create_bookings_rejects_an_invalid_deadline_in_any_item_and_changes_nothing() {
-    for bad_deadline in [
-        0_u64,
-        NOW - 1,
-        NOW,
-        NOW + MAX_DEADLINE_AHEAD_SECONDS + 1,
-    ] {
+    for bad_deadline in [0_u64, NOW - 1, NOW, NOW + MAX_DEADLINE_AHEAD_SECONDS + 1] {
         let f = Fixture::new(1_000_000_000);
         let id1 = booking_id_n(&f.env, 0x64);
         let id2 = booking_id_n(&f.env, 0x65);
@@ -3872,10 +3918,22 @@ fn error_catalogue_has_unique_discriminants_outside_the_reserved_token_range() {
         if line.starts_with("//") || line.starts_with("*") || line.is_empty() {
             continue;
         }
-        let Some((_, value)) = line.split_once('=') else { continue };
-        let code: u32 = value.trim().trim_end_matches(',').parse().expect("numeric error discriminant");
-        assert!(!codes[..count].contains(&code), "duplicate escrow error discriminant {code}");
-        assert!(!(10..=15).contains(&code), "error discriminant {code} is reserved for the Stellar Asset Contract");
+        let Some((_, value)) = line.split_once('=') else {
+            continue;
+        };
+        let code: u32 = value
+            .trim()
+            .trim_end_matches(',')
+            .parse()
+            .expect("numeric error discriminant");
+        assert!(
+            !codes[..count].contains(&code),
+            "duplicate escrow error discriminant {code}"
+        );
+        assert!(
+            !(10..=15).contains(&code),
+            "error discriminant {code} is reserved for the Stellar Asset Contract"
+        );
         codes[count] = code;
         count += 1;
     }

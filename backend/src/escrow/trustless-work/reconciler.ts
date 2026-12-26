@@ -46,7 +46,8 @@ import {
   type SingleReleaseMilestone,
 } from "@trustless-work/escrow-js";
 
-import { callTrustlessWork, TRUSTLESS_WORK_TIMEOUT_MS } from "./client.js";
+import { callTrustlessWork } from "./client.js";
+import { outboundFetchForLibrary } from "../../http/outbound.js";
 import { EscrowConfigError, EscrowRequestError } from "./errors.js";
 import { config } from "../../config.js";
 import {
@@ -659,7 +660,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
-  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
+  const timeoutMs = overrides.timeoutMs ?? config.outboundMaxRequestTimeoutMs;
 
   let client: TrustlessWorkClient | undefined;
   const getClient = (): TrustlessWorkClient => {
@@ -675,7 +676,12 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
           "reconciler (see .env.example).",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
+    client ??= new TrustlessWorkClient({
+      baseURL: apiUrl,
+      apiKey,
+      timeoutMs,
+      fetch: outboundFetchForLibrary(timeoutMs),
+    });
     return client;
   };
 

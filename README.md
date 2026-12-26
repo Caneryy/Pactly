@@ -413,8 +413,16 @@ npm test                       # contract tests, then any workspace tests
 npm run -w backend typecheck   # backend type-check only
 npm run contracts:test         # cargo test in contracts/escrow (the pre-pivot contract)
 npm run contracts:build        # release wasm build of the pre-pivot contract
+npm run contracts:fmt          # cargo fmt --check for contracts/escrow
+npm run contracts:clippy       # cargo clippy --all-targets -- -D warnings for contracts/escrow
+npm run contracts:gate         # build release wasm twice, check digest + size budget, write build report
+npm run contracts:quality      # fmt, clippy and the wasm gate in order
 npm run --silent setup:testnet # fund demo accounts/trustlines -- see scripts/README.md
 ```
+
+See [`contracts/escrow/README.md`](contracts/escrow/README.md) for the exact
+contract check commands, the wasm size budget, and how to regenerate the golden
+encoding fixtures.
 
 ## Stack
 

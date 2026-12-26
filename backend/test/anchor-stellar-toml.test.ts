@@ -5,6 +5,7 @@
  * failure row, plus the parsing edge cases (missing field, invalid TOML)
  * that row's "nothing proceeds" guarantee depends on.
  */
+import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 

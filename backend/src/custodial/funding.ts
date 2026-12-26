@@ -23,6 +23,7 @@ import { logger } from "../observability/logger.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
 import type { Sep38FetchLike } from "../anchor/sep38.js";
 import { config } from "../config.js";
+import { outboundFetch } from "../http/outbound.js";
 import type { Db } from "../db/client.js";
 import { getUserByWalletAddress, setUserAccountFlags, type UserRow } from "../db/users.js";
 import {
@@ -33,8 +34,6 @@ import {
 } from "../payments/stellar.js";
 import { AccountFundingError, NoCustodialAccountError } from "./errors.js";
 import { signXdrForWallet } from "./keys.js";
-
-const REQUEST_TIMEOUT_MS = 20_000;
 
 export interface EnsureAccountReadyDeps {
   /** Friendbot *and* the anchor `stellar.toml` fetch (routed by URL) --
@@ -54,7 +53,7 @@ export interface AccountReadiness {
 }
 
 function defaultFetch(url: string, init?: { method?: string; headers?: Record<string, string> }) {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url, init);
 }
 
 /** Friendbot reports "already funded" as a failed `create_account`
