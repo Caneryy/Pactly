@@ -11,5 +11,6 @@ export * from "./hooks/saved";
 export * from "./hooks/insights";
 export * from "./hooks/reviews";
 export * from "./hooks/staff";
+export * from "./hooks/operations";
 export { queryKeys, STALE_TIMES } from "./keys";
 export { mutationDefinitions, applyMutationInvalidations } from "./mutations";

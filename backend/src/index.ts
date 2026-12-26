@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 
 import { boot } from "./boot.js";
 import { config } from "./config.js";
+import { logger } from "./observability/logger.js";
 import { DatabaseInUseError } from "./db/maintenance.js";
 
 let booted: Awaited<ReturnType<typeof boot>>;
@@ -18,7 +19,7 @@ try {
 }
 
 const server = serve({ fetch: booted.app.fetch, port: config.backendPort }, (info) => {
-  console.log(`[backend] listening on http://localhost:${info.port}`);
+  logger.info("[backend] listening", { port: info.port });
 });
 
 // Issue #331: refuse new requests, stop the jobs, close the listener, then
