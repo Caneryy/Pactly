@@ -41,7 +41,7 @@ import { WalletAddressConfirm } from "../../components/WalletAddressConfirm";
 import { ESCROW_UNAVAILABLE_CODE } from "../../lib/escrowConfirmation";
 import { formatFiatAmount, formatMoney } from "../../lib/money";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
-import { formatSlotDay, formatSlotTime, formatSlotWithZone } from "../../lib/time";
+import { formatSlotDay, formatSlotTime, formatSlotWithZone, groupSlotsByDay } from "../../lib/time";
 import { signingAddressMismatch } from "../../lib/walletConfirmation";
 import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote } from "../../lib/quoteFreshness";
 import { signInErrorMessage } from "../../components/SignInPanel";
@@ -1254,6 +1254,7 @@ export function BookingPage() {
   const canCancelHold = phase === "idle" && !localReceived && localDeposit?.status !== "paying";
   const insideFreeWindow = booking.data !== undefined && Math.floor(Date.now() / 1000) < booking.data.cancelDeadline;
   const rescheduleOptions = profile?.slots.filter((startsAt) => startsAt !== slotStartsAt).slice(0, 6) ?? [];
+  const rescheduleGroups = profile ? groupSlotsByDay(rescheduleOptions, profile.timezone) : [];
 
   if (!providerId || slotStartsAt === undefined) {
     return (
@@ -1613,18 +1614,32 @@ export function BookingPage() {
                     Picked the wrong hour? Move this booking to another open time. Your deposit and contract stay exactly
                     where they are.
                   </p>
-                  <div className="slot-day__chips">
-                    {rescheduleOptions.map((startsAt) => (
-                      <button
-                        key={startsAt}
-                        type="button"
-                        className="slot-chip tabular-nums"
-                        disabled={rescheduleBusy}
-                        onClick={() => void handleReschedule(startsAt)}
-                      >
-                        {formatSlotDay(startsAt)} · {formatSlotTime(startsAt)}
-                      </button>
-                    ))}
+                  <div role="region" aria-label="Other open times for this booking">
+                    {rescheduleGroups.map((group, index) => {
+                      const headingId = `reschedule-day-${group.dateISO}-${index}`;
+                      return (
+                        <section className="slot-day" key={`${group.dateISO}-${index}`} aria-labelledby={headingId}>
+                          <h3 id={headingId} className="slot-day__label" aria-label={group.dayAriaLabel}>
+                            {group.dayLabel}
+                          </h3>
+                          <ul className="slot-day__chips" role="list">
+                            {group.slots.map((startsAt) => (
+                              <li key={startsAt}>
+                                <button
+                                  type="button"
+                                  className="slot-chip tabular-nums"
+                                  aria-label={`${group.dayAriaLabel} · ${formatSlotWithZone(startsAt, profile.timezone)}`}
+                                  disabled={rescheduleBusy}
+                                  onClick={() => void handleReschedule(startsAt)}
+                                >
+                                  {formatSlotWithZone(startsAt, profile.timezone)}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      );
+                    })}
                   </div>
                 </div>
               )}

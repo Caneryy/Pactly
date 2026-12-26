@@ -9,6 +9,7 @@
  * (Horizon or the anchor unreachable): the panel then shows no warning
  * rather than a false alarm, and every existing booking still renders.
  */
+import { logger } from "../observability/logger.js";
 import { hasUsdcTrustline, type UsdcTrustlineDeps } from "../anchor/trustline.js";
 
 export interface ProviderTrustlineStatus {
@@ -22,10 +23,9 @@ export async function getProviderTrustlineStatus(
   try {
     return { hasTrustline: await hasUsdcTrustline(walletAddress, deps) };
   } catch (error) {
-    console.error(
-      "[provider-trustline] check unavailable",
-      error instanceof Error ? error.message : String(error),
-    );
+    logger.error("[provider-trustline] check unavailable", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     return { hasTrustline: null };
   }
 }

@@ -203,3 +203,29 @@ test("the photo list matches the frontend's, and vercel.json routes the paths an
     assert.ok(robots.source.includes(path), path);
   }
 });
+
+test("the preview routes carry the site policy themselves, so /api/seo/provider/<id> cannot be framed", async () => {
+  const { result, app, categoryId } = await setup();
+  try {
+    const id = await seedProviderProfile(result, { categoryId, isApproved: true, displayName: "Marmara Hair" });
+    // `/api/seo/provider/<id>` reaches the function as `/seo/provider/<id>`,
+    // past the header rule `vercel.json` applies to every non-/api path.
+    for (const path of [`/seo/provider/${id}`, "/seo/provider/unknown-shop", "/seo/sitemap.xml", "/seo/robots.txt"]) {
+      const res = await app.request(path);
+      assert.equal(res.status, 200, path);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      assert.ok(csp.includes("frame-ancestors 'none'"), `${path}: ${csp}`);
+      assert.ok(csp.includes("default-src 'self'") && csp.includes("script-src 'self'"), `${path}: ${csp}`);
+      assert.equal(res.headers.get("x-frame-options"), "DENY", path);
+      assert.equal(res.headers.get("x-content-type-options"), "nosniff", path);
+    }
+    const vercel = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../vercel.json"), "utf8")) as {
+      headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+    };
+    const site = vercel.headers.flatMap((h) => h.headers).find((x) => x.key === "Content-Security-Policy")!.value;
+    const served = (await app.request(`/seo/provider/${id}`)).headers.get("content-security-policy") ?? "";
+    assert.deepEqual(served.split("; ").sort(), site.split("; ").sort(), "the same directives as the site policy");
+  } finally {
+    closeDatabase(result);
+  }
+});

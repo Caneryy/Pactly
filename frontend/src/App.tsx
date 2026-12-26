@@ -20,6 +20,8 @@ import { ResolutionsPage } from "./pages/admin/ResolutionsPage";
 import { ApplicationsPage } from "./pages/admin/ApplicationsPage";
 import { ApplyPage } from "./pages/apply/ApplyPage";
 import { ReviewReportsPage } from "./pages/admin/ReviewReportsPage";
+import { OperationsPage } from "./pages/admin/OperationsPage";
+import { useBookingStreamSession } from "./api/hooks";
 import { RequireAdmin, RequireSession } from "./session/SessionProvider";
 
 /** Keeps the document title and the robots tag in step with the route
@@ -63,6 +65,7 @@ function TopBar() {
 }
 
 export function App() {
+  useBookingStreamSession();
   return (
     <>
       <PageMetaSync />
@@ -86,6 +89,7 @@ export function App() {
         <Route path="/admin/resolutions" element={<RequireAdmin><ResolutionsPage /></RequireAdmin>} />
         <Route path="/admin/applications" element={<RequireAdmin><ApplicationsPage /></RequireAdmin>} />
         <Route path="/admin/review-reports" element={<RequireAdmin><ReviewReportsPage /></RequireAdmin>} />
+        <Route path="/admin/operations" element={<RequireAdmin><OperationsPage /></RequireAdmin>} />
       </Routes>
     </>
   );

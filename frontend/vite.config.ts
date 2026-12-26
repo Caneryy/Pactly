@@ -33,6 +33,15 @@ export default defineConfig({
     // provided type"). Dedupe onto this workspace's own 16.x install.
     dedupe: ["@stellar/stellar-sdk"],
   },
+  build: {
+    // Issue #360: the embeddable widget is its own small entry next to the app.
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        embed: fileURLToPath(new URL("./embed.html", import.meta.url)),
+      },
+    },
+  },
   optimizeDeps: {
     include: ["passkey-kit", "passkey-kit/storage"],
   },
