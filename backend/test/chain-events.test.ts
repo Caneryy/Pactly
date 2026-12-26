@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Address, Keypair, nativeToScVal, type rpc } from "@stellar/stellar-sdk";
 
-import { decodeEvent, EVENT_NAMES, realFetchEvents } from "../src/chain/events.js";
+import { decodeEvent, decodeEventResult, EVENT_NAMES, realFetchEvents } from "../src/chain/events.js";
 import { ChainConfigError } from "../src/chain/errors.js";
 import { config } from "../src/config.js";
 
@@ -45,7 +45,7 @@ test("decodeEvent decodes a real event: name from topic[0], booking id from topi
   const bookingIdHex = randomBytes(16).toString("hex");
   const raw = fakeEventResponse({ eventName: "locked", bookingIdHex, amount: 1234567890n, id: "evt-1", ledger: 55 });
   const decoded = decodeEvent(raw);
-  assert.deepEqual(decoded, {
+  assert.deepEqual(decoded.kind === "decoded" ? decoded.event : undefined, {
     id: "evt-1",
     ledger: 55,
     bookingId: bookingIdHex,
@@ -59,13 +59,13 @@ test("decodeEvent does not swap topic[0] and topic[1]: the booking id it returns
   const bookingIdHex = randomBytes(16).toString("hex");
   const raw = fakeEventResponse({ eventName: "released", bookingIdHex, amount: 1n });
   const decoded = decodeEvent(raw);
-  assert.equal(decoded?.eventType, "released");
-  assert.equal(decoded?.bookingId, bookingIdHex);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.eventType : undefined, "released");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.bookingId : undefined, bookingIdHex);
   // A topic swap would make topic[0] the (non-symbol) booking-id bytes,
   // which isEventName rejects -- so decodeEvent would return undefined
   // instead of a mismatched pair. Assert the positive case explicitly:
   // the decoded bookingId must come from topic[1], not equal the event name.
-  assert.notEqual(decoded?.bookingId, decoded?.eventType);
+  assert.notEqual(decoded.kind === "decoded" ? decoded.event.bookingId : undefined, decoded.kind === "decoded" ? decoded.event.eventType : undefined);
 });
 
 test("decodeEvent round-trips an i128-max amount as an identical string", () => {
@@ -76,8 +76,8 @@ test("decodeEvent round-trips an i128-max amount as an identical string", () => 
     amount: 170141183460469231731687303715884105727n,
   });
   const decoded = decodeEvent(raw);
-  assert.equal(decoded?.amount, "170141183460469231731687303715884105727");
-  assert.equal(decoded?.eventType, "forfeited");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.amount : undefined, "170141183460469231731687303715884105727");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.eventType : undefined, "forfeited");
 });
 
 test("decodeEvent recognizes dispute event names and their amount payloads", () => {
@@ -85,16 +85,34 @@ test("decodeEvent recognizes dispute event names and their amount payloads", () 
     assert.ok(EVENT_NAMES.includes(name));
     const bookingIdHex = randomBytes(16).toString("hex");
     const decoded = decodeEvent(fakeEventResponse({ eventName: name, bookingIdHex, amount: 7n }));
-    assert.equal(decoded?.eventType, name);
-    assert.equal(decoded?.bookingId, bookingIdHex);
-    assert.equal(decoded?.amount, "7");
+    assert.equal(decoded.kind === "decoded" ? decoded.event.eventType : undefined, name);
+    assert.equal(decoded.kind === "decoded" ? decoded.event.bookingId : undefined, bookingIdHex);
+    assert.equal(decoded.kind === "decoded" ? decoded.event.amount : undefined, "7");
   }
 });
 
-test("decodeEvent drops an event whose topic[0] is not recognized, rather than throwing", () => {
+test("decodeEvent tags an event whose topic[0] is not recognized", () => {
   const bookingIdHex = randomBytes(16).toString("hex");
   const raw = fakeEventResponse({ eventName: "not_a_real_event", bookingIdHex, amount: 1n });
-  assert.equal(decodeEvent(raw), undefined);
+  assert.equal(decodeEvent(raw).kind, "unknown-name");
+  assert.equal(decodeEventResult(raw).kind, "unknown-name");
+});
+
+test("decodeEvent tags malformed topic count, booking id length, and payload without throwing", () => {
+  const raw = fakeEventResponse({ eventName: "locked", bookingIdHex: randomBytes(16).toString("hex"), amount: 1n });
+  raw.topic = [raw.topic[0]!];
+  assert.equal(decodeEventResult(raw).kind, "malformed");
+
+  const shortId = fakeEventResponse({ eventName: "locked", bookingIdHex: randomBytes(15).toString("hex"), amount: 1n });
+  assert.equal(decodeEventResult(shortId).kind, "malformed");
+
+  const wrongPayload = fakeEventResponse({ eventName: "locked", bookingIdHex: randomBytes(16).toString("hex"), amount: 1n });
+  wrongPayload.value = nativeToScVal("not-an-integer", { type: "string" });
+  assert.equal(decodeEventResult(wrongPayload).kind, "malformed");
+
+  const noTopics = fakeEventResponse({ eventName: "locked", bookingIdHex: randomBytes(16).toString("hex"), amount: 1n });
+  noTopics.topic = [];
+  assert.equal(decodeEventResult(noTopics).kind, "malformed");
 });
 
 function fakeV1EventResponse(options: {
@@ -159,15 +177,15 @@ test("decodeEvent decodes a schema-v1 structured event into the same ChainEvent 
     ledger: 77,
   });
   const decoded = decodeEvent(raw);
-  assert.equal(decoded?.eventType, "released");
-  assert.equal(decoded?.bookingId, bookingIdHex);
-  assert.equal(decoded?.amount, "250000000");
-  assert.equal(decoded?.schemaVersion, 1);
-  assert.equal(decoded?.state, "released");
-  assert.equal(decoded?.client, client);
-  assert.equal(decoded?.professional, professional);
-  assert.equal(decoded?.token, token);
-  assert.equal(decoded?.timestamp, 1_767_312_000);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.eventType : undefined, "released");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.bookingId : undefined, bookingIdHex);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.amount : undefined, "250000000");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.schemaVersion : undefined, 1);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.state : undefined, "released");
+  assert.equal(decoded.kind === "decoded" ? decoded.event.client : undefined, client);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.professional : undefined, professional);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.token : undefined, token);
+  assert.equal(decoded.kind === "decoded" ? decoded.event.timestamp : undefined, 1_767_312_000);
 });
 
 test("decodeEvent skips an event with an unknown future schema version rather than throwing", () => {
@@ -178,7 +196,7 @@ test("decodeEvent skips an event with an unknown future schema version rather th
     amount: 1n,
     version: "v2",
   });
-  assert.equal(decodeEvent(raw), undefined);
+  assert.equal(decodeEvent(raw).kind, "malformed");
 });
 
 test("decodeEvent skips an event from another contract that reuses Pactly topic names", () => {
@@ -187,7 +205,7 @@ test("decodeEvent skips an event from another contract that reuses Pactly topic 
   const other = Address.contract(randomBytes(32)).toString();
   const raw = fakeEventResponse({ eventName: "locked", bookingIdHex, amount: 1n });
   raw.contractId = other as unknown as rpc.Api.EventResponse["contractId"];
-  assert.equal(decodeEvent(raw, pactly), undefined);
+  assert.equal(decodeEvent(raw, pactly).kind, "ignored");
 });
 
 test("realFetchEvents refuses before constructing the RPC server when ESCROW_CONTRACT_ID is empty", () => {

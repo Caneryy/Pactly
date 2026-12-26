@@ -104,6 +104,7 @@ export interface BookingCardProps {
  * `<td>` instead of a card, without a second copy of this map. */
 export const BALANCE_STATE_LABEL: Record<BalanceState, string> = {
   unpaid: "due before the session",
+  confirming: "confirming payment",
   paid_platform: "paid through Pactly",
   paid_cash: "paid in person",
 };

@@ -6,7 +6,12 @@ import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { closeDatabase, openTestDatabase } from "./helpers.js";
+import { Keypair } from "@stellar/stellar-sdk";
+
+import { createApp } from "../src/app.js";
+import { config } from "../src/config.js";
+import { getBookingById } from "../src/db/bookings.js";
+import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile, sessionAssertion, sessionJwt } from "./helpers.js";
 import { LogEmailTransport, HttpEmailTransport } from "../src/services/emailTransport.js";
 import {
   buildBookingCalendarAttachment,
@@ -289,4 +294,93 @@ test("HTTP email transport forwards JSON with the configured secret and fails on
   assert.equal((calls[0]?.init?.headers as Record<string, string>)["x-pactly-email-secret"], "s3cret");
   assert.equal(JSON.parse(String(calls[0]?.init?.body)).subject, "Hi");
   await assert.rejects(transport.send(message), /HTTP 500/);
+});
+
+test("one wallet cannot send confirmation mail to more than the daily number of distinct addresses", async () => {
+  const result = openTestDatabase();
+  try {
+    const transport = new LogEmailTransport(() => {});
+    for (let index = 0; index < 5; index += 1) {
+      await requestEmailVerification(result.db, transport, { walletAddress: WALLET, email: `a${index}@example.com`, now: NOW + index });
+    }
+    await assert.rejects(
+      requestEmailVerification(result.db, transport, { walletAddress: WALLET, email: "a5@example.com", now: NOW + 10 }),
+      EmailRateLimitError,
+    );
+    assert.equal(transport.sent.length, 5);
+    // An address already used today may still be re-sent after its cooldown.
+    await requestEmailVerification(result.db, transport, { walletAddress: WALLET, email: "a0@example.com", now: NOW + 120 });
+    // Another wallet has its own allowance, and the cap lifts after a day.
+    await requestEmailVerification(result.db, transport, { walletAddress: "GOTHERWALLET", email: "a5@example.com", now: NOW + 10 });
+    await requestEmailVerification(result.db, transport, { walletAddress: WALLET, email: "a5@example.com", now: NOW + 121 + 24 * 60 * 60 });
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("the email webhook route refuses every request without a configured secret and checks it otherwise", async () => {
+  const result = openTestDatabase();
+  const original = config.emailWebhookSecret;
+  try {
+    await verifyAddress(result.db, "bounce@example.com");
+    const app = createApp(result.db, { emailTransport: new LogEmailTransport(() => {}) });
+    const post = (headers: Record<string, string>) =>
+      app.request("/webhooks/email/bounce", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ type: "bounce", email: "bounce@example.com" }),
+      });
+
+    config.emailWebhookSecret = "";
+    assert.equal((await post({})).status, 503);
+    assert.equal((await post({ "x-pactly-webhook-secret": "" })).status, 503);
+    assert.notEqual(await getVerifiedEmail(result.db, WALLET), undefined, "the address is still enabled");
+
+    config.emailWebhookSecret = "hook-secret";
+    assert.equal((await post({})).status, 401);
+    assert.equal((await post({ "x-pactly-webhook-secret": "wrong" })).status, 401);
+    assert.equal((await post({ "x-pactly-webhook-secret": "hook-secreT" })).status, 401);
+    assert.notEqual(await getVerifiedEmail(result.db, WALLET), undefined);
+
+    assert.equal((await post({ "x-pactly-webhook-secret": "hook-secret" })).status, 200);
+    assert.equal(await getVerifiedEmail(result.db, WALLET), undefined);
+  } finally {
+    config.emailWebhookSecret = original;
+    closeDatabase(result);
+  }
+});
+
+test("a failing mail transport does not turn a completed decline into an error", async () => {
+  const result = openTestDatabase();
+  try {
+    const providerWalletAddress = Keypair.random().publicKey();
+    const providerProfileId = await seedProviderProfile(result, { walletAddress: providerWalletAddress });
+    const bookingId = await seedBooking(result, { providerProfileId });
+    const setup = new LogEmailTransport(() => {});
+    await requestEmailVerification(result.db, setup, { walletAddress: providerWalletAddress, email: "shop@example.com", now: NOW });
+    await confirmEmailAddress(result.db, tokenFromVerification(setup), NOW + 5);
+
+    let attempts = 0;
+    const app = createApp(result.db, {
+      emailTransport: {
+        send: async () => {
+          attempts += 1;
+          throw new Error("mail provider is down");
+        },
+      },
+    });
+    const response = await app.request(`/bookings/${bookingId}/decline`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${await sessionJwt(providerWalletAddress)}`,
+        "x-pactly-assertion": await sessionAssertion(providerWalletAddress),
+        "content-type": "application/json",
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(attempts, 1);
+    assert.notEqual((await getBookingById(result.db, bookingId))?.declinedAt, null);
+  } finally {
+    closeDatabase(result);
+  }
 });

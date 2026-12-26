@@ -11,6 +11,9 @@ type IntakeAnswer = T.IntakeAnswer;
 type AdminDisputesResponse = T.AdminDisputesResponse;
 type BalancePaymentBuildResponse = T.BalancePaymentBuildResponse;
 type BalancePaymentSubmitResponse = T.BalancePaymentSubmitResponse;
+type BalanceSwapBuildResponse = T.BalanceSwapBuildResponse;
+type BalanceSwapConvertibleAssetsResponse = T.BalanceSwapConvertibleAssetsResponse;
+type BalanceSwapSubmitResponse = T.BalanceSwapSubmitResponse;
 type BookingView = T.BookingView;
 type CategoriesResponse = T.CategoriesResponse;
 type CloseProviderDateResponse = T.CloseProviderDateResponse;
@@ -144,6 +147,27 @@ export function submitBalancePayment(bookingId: string, signedXdr: string, sessi
   return apiPost<BalancePaymentSubmitResponse>(`/bookings/${bookingId}/balance/submit`, { signedXdr }, session.token);
 }
 
+/** Issue #257: quotes a strict-receive path payment that converts an asset
+ * the client holds into USDC equal to the booking's missing balance. The
+ * caller drives this build -> sign -> submit pair, just like
+ * `buildBalancePayment`/`submitBalancePayment`. */
+export function listBalanceSwapAssets(bookingId: string, session: Session): Promise<BalanceSwapConvertibleAssetsResponse> {
+  return apiGet<BalanceSwapConvertibleAssetsResponse>(`/bookings/${bookingId}/balance/swap/convertible-assets`, session.token);
+}
+
+export function buildBalanceSwap(
+  bookingId: string,
+  sourceAssets: Array<{ code: string; issuer: string }>,
+  session: Session,
+  assertionToken: string,
+): Promise<BalanceSwapBuildResponse> {
+  return apiPost<BalanceSwapBuildResponse>(`/bookings/${bookingId}/balance/swap`, { sourceAssets }, session.token, { assertionToken });
+}
+
+export function submitBalanceSwap(bookingId: string, signedXdr: string, session: Session): Promise<BalanceSwapSubmitResponse> {
+  return apiPost<BalanceSwapSubmitResponse>(`/bookings/${bookingId}/balance/swap/submit`, { signedXdr }, session.token);
+}
+
 /** The shop declines an unlocked hold on its own slot. */
 /** The opener takes back an unresolved dispute, leaving the deposit where
  * it was. A dispute that was already resolved is refused by the server. */
@@ -253,6 +277,18 @@ export function submitLocalDepositTrustline(
   return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local/trustline`, { signedXdr, quote }, session.token);
 }
 
+export function openInteractiveLocalDeposit(
+  bookingId: string,
+  session: Session,
+  quote?: QuoteResponse,
+): Promise<OpenLocalDepositResponse> {
+  return apiPost<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/interactive`,
+    quote ? { quote } : {},
+    session.token,
+  );
+}
+
 export function getLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
   return apiGet<LocalDepositView>(`/bookings/${bookingId}/deposit/local`, session.token);
 }
@@ -260,4 +296,3 @@ export function getLocalDeposit(bookingId: string, session: Session): Promise<Lo
 export function simulateLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
   return apiPost<LocalDepositView>(`/bookings/${bookingId}/deposit/local/simulate`, {}, session.token);
 }
-

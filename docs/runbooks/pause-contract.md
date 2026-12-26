@@ -1,0 +1,3 @@
+# Pause contract bookings
+
+**Symptom:** new escrow bookings must stop during an incident. **Check:** confirm the target is the Pactly escrow contract on the intended network and that the caller is its administrator. **Safe action:** request explicit administrator approval, then use the contract's pause operation through the approved wallet workflow; verify the resulting transaction and confirm a new booking is refused. **Do not:** use a mainnet wallet for testnet or assume pause cancels existing bookings. Tell providers, clients, and the deployment operator; resume only after incident approval.

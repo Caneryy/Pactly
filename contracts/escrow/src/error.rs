@@ -1,10 +1,10 @@
 //! Foreseeable failures of the escrow contract.
 //!
-//! Discriminants are explicit and stable. Pactly owns 1–9, 16–19 and 100–103;
+//! Discriminants are explicit and stable. Pactly owns 1–9, 16–21 and 100–103;
 //! 10–15 are reserved for Stellar Asset Contract failures and must never be
-//! reused here. The next new escrow code must be outside both these ranges and
-//! the reserved token range. `backend/src/chain/errors.ts` mirrors this enum
-//! and `backend/test/chain-errors.test.ts` verifies parity.
+//! reused here. The next new escrow code must be outside these ranges and the
+//! reserved token range. `backend/src/chain/errors.ts` mirrors this enum and
+//! `backend/test/chain-errors.test.ts` verifies parity.
 
 use soroban_sdk::contracterror;
 
@@ -51,13 +51,21 @@ pub enum Error {
     /// allows. Distinct from [`Self::InvalidState`]: the booking is still
     /// `Locked`, it simply cannot move again.
     RescheduleLimitReached = 19,
-    /// `get_bookings` was asked for more ids than [`crate::MAX_GET_BOOKINGS`].
-    /// The call is rejected rather than truncated, so a caller never mistakes a
-    /// partial batch for a complete one.
+    /// A batch call was given more entries than the contract accepts:
+    /// `get_bookings` past [`crate::MAX_GET_BOOKINGS`] or `create_bookings` past
+    /// [`crate::MAX_CREATE_BOOKINGS`]. The call is rejected rather than
+    /// truncated, so a caller never mistakes a partial batch for a complete one.
     ///
     /// Discriminant 103, clear of the Stellar asset contract's own codes
     /// (10 and up), which `try_create_booking` would otherwise decode as ours.
     BatchTooLarge = 103,
+    /// `create_bookings` named the same booking id more than once in one list.
+    /// A batch is all-or-nothing, so a repeated id would otherwise report
+    /// `BookingExists` or silently overwrite the earlier item.
+    DuplicateBookingId = 20,
+    /// `create_bookings` received an empty list. An empty batch is an error,
+    /// not a successful no-op: the caller asked to lock nothing.
+    EmptyBookingList = 21,
     // Codes 10-15 remain reserved for Stellar Asset Contract errors.
     /// No administrator proposal exists to accept or cancel.
     NoPendingAdmin = 100,

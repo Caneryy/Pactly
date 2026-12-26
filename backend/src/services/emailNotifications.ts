@@ -25,6 +25,8 @@ import { LogEmailTransport } from "./emailTransport.js";
 
 export const EMAIL_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 export const EMAIL_RESEND_COOLDOWN_SECONDS = 60;
+/** The most distinct addresses one wallet may send a confirmation to in 24 hours. */
+export const EMAIL_DISTINCT_ADDRESSES_PER_DAY = 5;
 
 export type EmailTemplateKind =
   | "email-verification"
@@ -301,6 +303,16 @@ export async function requestEmailVerification(
   const existing = existingRows[0];
   if (existing?.lastSentAt && now - existing.lastSentAt < EMAIL_RESEND_COOLDOWN_SECONDS) {
     throw new EmailRateLimitError();
+  }
+  const recentRows = await db
+    .select({ id: emailAddresses.id, lastSentAt: emailAddresses.lastSentAt })
+    .from(emailAddresses)
+    .where(eq(emailAddresses.walletAddress, input.walletAddress));
+  const recentOthers = recentRows.filter(
+    (row) => row.id !== existing?.id && row.lastSentAt !== null && now - row.lastSentAt < 24 * 60 * 60,
+  );
+  if (recentOthers.length >= EMAIL_DISTINCT_ADDRESSES_PER_DAY) {
+    throw new EmailRateLimitError("Too many confirmation emails were requested today. Try again tomorrow.");
   }
   const token = randomBytes(24).toString("hex");
   const expiresAt = now + EMAIL_TOKEN_TTL_SECONDS;

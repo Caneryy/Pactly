@@ -96,7 +96,7 @@ function previewDeposit(priceSmallestUnit: string | undefined, depositRateBps: n
  * panel (EXPERIENCE.md "Availability & rules"). Desktop-first per Epic 3
  * context; the grid still respects the 44px touch target floor. */
 export function AvailabilityPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
   const pageRef = useRef<HTMLDivElement | null>(null);
 
   const profileQuery = useOwnProviderProfile(session);

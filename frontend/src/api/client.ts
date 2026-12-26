@@ -122,7 +122,7 @@ export interface ApiRequestOptions {
   idempotencyKey?: string;
 }
 
-const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
+const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit|swap(?:\/submit)?))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
 const retryKeys = new Map<string, string>();
 
 export function apiGet<T>(path: string, token?: string): Promise<T> {
@@ -156,6 +156,10 @@ export function apiPost<T>(path: string, body: unknown, token?: string, options:
 
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
   return request<T>(path, (t) => ({ method: "PUT", headers: authHeaders(t), body: JSON.stringify(body) }), token);
+}
+
+export function apiPatch<T>(path: string, body: unknown, token?: string): Promise<T> {
+  return request<T>(path, (t) => ({ method: "PATCH", headers: authHeaders(t), body: JSON.stringify(body) }), token);
 }
 
 export function apiDelete<T>(path: string, token?: string): Promise<T> {
