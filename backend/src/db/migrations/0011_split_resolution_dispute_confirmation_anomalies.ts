@@ -20,6 +20,26 @@ import type { Database } from "better-sqlite3";
 import type { Migration } from "./index.js";
 import { hasColumn } from "./baseline.js";
 
+/** Issues #246/#248: indexes these tables add on top of the baseline ones. */
+export const ANOMALY_INDEXES: ReadonlyArray<{ name: string; sql: string; unique?: true }> = [
+  // Issue #248: one anomaly row per escrow and kind.
+  { name: "idx_escrow_anomalies_contract_kind", sql: "ON escrow_anomalies(contract_id, kind)", unique: true },
+  { name: "idx_escrow_anomalies_open", sql: "ON escrow_anomalies(resolved_at, last_seen_at)" },
+  // Issue #246: one persisted report per slot conflict pair.
+  {
+    name: "idx_slot_conflict_reports_pair",
+    sql: "ON slot_conflict_reports(slot_id, booking_id_a, booking_id_b)",
+    unique: true,
+  },
+];
+
+/** Also run on every open, like the baseline's own index self-heal. */
+export function ensureAnomalyIndexes(sqlite: Database): void {
+  for (const index of ANOMALY_INDEXES) {
+    sqlite.exec(`CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${index.name} ${index.sql}`);
+  }
+}
+
 function hasTable(sqlite: Database, table: string): boolean {
   const row = sqlite
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
@@ -28,7 +48,7 @@ function hasTable(sqlite: Database, table: string): boolean {
 }
 
 export const migration: Migration = {
-  version: 2,
+  version: 11,
   up(sqlite: Database): void {
     // A very old fixture can be stamped at version 1 without a table a later
     // story introduced; every step below is guarded on its table existing.
@@ -63,10 +83,6 @@ export const migration: Migration = {
         acknowledged_by TEXT,
         note TEXT
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_escrow_anomalies_contract_kind
-        ON escrow_anomalies(contract_id, kind);
-      CREATE INDEX IF NOT EXISTS idx_escrow_anomalies_open
-        ON escrow_anomalies(resolved_at, last_seen_at);
 
       CREATE TABLE IF NOT EXISTS slot_conflict_reports (
         id TEXT PRIMARY KEY,
@@ -76,9 +92,8 @@ export const migration: Migration = {
         first_seen_at INTEGER NOT NULL,
         last_seen_at INTEGER NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_slot_conflict_reports_pair
-        ON slot_conflict_reports(slot_id, booking_id_a, booking_id_b);
     `);
+    ensureAnomalyIndexes(sqlite);
 
     // Issue #247: confirm the openings the chain already backed, and mark
     // every other one unconfirmed. Rows are kept, never deleted.

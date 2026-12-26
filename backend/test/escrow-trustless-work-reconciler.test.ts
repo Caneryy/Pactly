@@ -18,6 +18,7 @@ import "./testConfigEnv.js";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { expireHolds, withdrawDispute } from "../src/services/booking.js";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import {
   TrustlessWorkNetworkError,
@@ -43,6 +44,7 @@ import {
 import {
   claimEscrowReconcileSync,
   getBookingById,
+  getReconcilableBookings,
   recordEscrowReconciledAtSync,
   updateEscrowContractId,
   updateEscrowState,
@@ -440,6 +442,20 @@ test("a chain-confirmed dispute writes the opening and the provider cancellation
     assert.ok(opening?.confirmedAt, "the opening is confirmed by the chain evidence");
     const booking = await getBooking(result.db, seed.bookingId);
     assert.ok(booking?.providerCancellationCountedAt, "the provider cancellation count is raised from chain evidence");
+
+    // A confirmed dispute is no longer pending: the stale-pending sweep must
+    // not wipe its transaction, and it cannot be withdrawn as if unconfirmed.
+    assert.equal(booking?.pendingDisputeReason, null);
+    assert.equal(booking?.pendingDisputeOpenerWallet, null);
+    expireHolds(result.db, Math.floor(Date.now() / 1000) + 24 * 60 * 60, () => {});
+    const swept = await getBooking(result.db, seed.bookingId);
+    assert.equal(swept?.escrowDisputeTxHash, "pending-hash", "the sweep leaves a confirmed dispute alone");
+    assert.equal(swept?.escrowDisputeSubmittedAt, 100);
+    const withdrawn = await withdrawDispute(result.db, seed.bookingId, seed.clientAddress);
+    assert.equal(withdrawn.withdrawnAt, null, "a chain-confirmed dispute is not withdrawn locally");
+    const after = await getBooking(result.db, seed.bookingId);
+    assert.equal(after?.escrowDisputeTxHash, "pending-hash");
+    assert.equal((await getEscrowDisputeOpening(result.db, seed.bookingId))?.withdrawnAt ?? null, null);
   } finally {
     closeDatabase(result);
   }
@@ -1155,7 +1171,7 @@ test("runReconcilerOnce with no reconcilable bookings does nothing and never cal
         throw new Error("listEscrows should not have been called");
       },
     });
-    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0, skippedBackoff: 0 });
+    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0, skippedBackoff: 0, remaining: 0 });
   } finally {
     closeDatabase(result);
   }
@@ -1234,6 +1250,29 @@ test("a successful targeted reconcile records its timestamp and is limited to on
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now), true);
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now + 14), false);
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now + 15), true);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("five periodic ticks fairly visit 500 bookings once with a 100-booking budget", async () => {
+  const result = openTestDatabase();
+  try {
+    const candidates: Array<{ bookingId: string; contractId: string }> = [];
+    for (let index = 0; index < 500; index += 1) candidates.push(await seedReconcilableBooking(result));
+    const visited = new Set<string>();
+    for (let tick = 0; tick < 5; tick += 1) {
+      const batch = await getReconcilableBookings(result.db);
+      assert.equal(batch.length, 100);
+      for (const { booking } of batch) {
+        assert.ok(!visited.has(booking.id), `booking ${booking.id} must not be revisited before its peers`);
+        visited.add(booking.id);
+        const item = candidates.find(({ bookingId }) => bookingId === booking.id)!;
+        recordEscrowReconciledAtSync(result.db, item.bookingId, item.contractId, 1000 + tick);
+      }
+    }
+    assert.equal(visited.size, 500);
+    assert.equal((await getReconcilableBookings(result.db)).length, 100);
   } finally {
     closeDatabase(result);
   }

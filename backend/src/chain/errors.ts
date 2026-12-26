@@ -31,10 +31,12 @@ export const CONTRACT_ERRORS = [
   { code: 17, condition: "InvalidResolutionAmounts", description: "the resolution must distribute the full deposit with non-negative amounts" },
   { code: 18, condition: "DeadlinePassed", description: "the booking's current cancellation deadline has already passed" },
   { code: 19, condition: "RescheduleLimitReached", description: "the booking has already been rescheduled as many times as the contract allows" },
+  { code: 20, condition: "DuplicateBookingId", description: "the same booking id appears more than once in one batch" },
+  { code: 21, condition: "EmptyBookingList", description: "a batch call was given an empty booking list" },
   { code: 100, condition: "NoPendingAdmin", description: "there is no pending administrator proposal" },
   { code: 101, condition: "InvalidAdmin", description: "the proposed administrator is not a valid replacement" },
   { code: 102, condition: "Paused", description: "new escrow bookings are paused" },
-  { code: 103, condition: "BatchTooLarge", description: "too many booking ids were requested in one call" },
+  { code: 103, condition: "BatchTooLarge", description: "too many bookings were requested in one call" },
 ] as const;
 
 export const CONTRACT_ERROR_CONDITIONS = CONTRACT_ERRORS.map((entry) => entry.condition);
