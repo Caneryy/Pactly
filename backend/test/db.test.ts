@@ -1185,6 +1185,7 @@ test("an old-fixture database already stamped at version 1 is self-healed, not r
     assert.ok(hasColumn(sqlite, "bookings", "swap_quote_path"), "pending swap-path migration added its column");
     assert.ok(hasColumn(sqlite, "bookings", "swap_max_send_amount"));
     assert.ok(hasColumn(sqlite, "bookings", "swap_expires_at"));
+    assert.ok(hasColumn(sqlite, "bookings", "swap_built_hash"));
   } finally {
     sqlite.close();
   }

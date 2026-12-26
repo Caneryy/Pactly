@@ -158,6 +158,9 @@ export interface Config {
   backendPort: number;
   stellarNetworkPassphrase: string;
   sorobanRpcUrl: string;
+  /** Horizon server for account, trustline and path-finding reads. Falls
+   * back to the network's public Horizon when `HORIZON_URL` is unset. */
+  horizonUrl: string;
   anchorHomeDomain: string;
   /** The domain Pactly's own SEP-10-shaped challenge is issued under (AD-5)
    * -- never the anchor's home domain, which is `anchorHomeDomain` above. */
@@ -271,10 +274,15 @@ export interface Config {
 function loadConfig(): Config {
   const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
+  const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
+  const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
+    ? "https://horizon.stellar.org"
+    : "https://horizon-testnet.stellar.org";
   return {
     backendPort: port("BACKEND_PORT"),
-    stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
+    stellarNetworkPassphrase,
     sorobanRpcUrl: required("SOROBAN_RPC_URL"),
+    horizonUrl: optional("HORIZON_URL", defaultHorizonUrl),
     anchorHomeDomain: required("ANCHOR_HOME_DOMAIN"),
     pactlyHomeDomain: required("PACTLY_HOME_DOMAIN"),
     pactlyAuthSigningSecret: secret("PACTLY_AUTH_SIGNING_SECRET", 32),

@@ -12,8 +12,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
-import { Account, Asset } from "@stellar/stellar-sdk";
-import type { SwapPathFinder } from "./payments/swap.js";
+import { Account, Asset, StrKey } from "@stellar/stellar-sdk";
+import type { HorizonAccountBalances, SwapPathFinder } from "./payments/swap.js";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
 import type { Context, Next } from "hono";
@@ -153,6 +153,9 @@ import {
   submitSignedTransaction,
   getProviderDepositWeekTotals,
   buildSwapPayment,
+  listConvertibleSwapAssets,
+  submitSwapPayment,
+  SwapQuoteExpiredError,
   type BuildBalancePaymentDeps,
   type BuildSwapPaymentDeps,
 } from "./services/booking.js";
@@ -432,9 +435,13 @@ export interface CreateAppOptions {
    * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
    * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
   submitBalancePaymentDeps?: SubmitPaymentDeps;
-  /** Issue #257: overrides the strict-receive path finder for the balance
-   * swap route -- defaults to a real Horizon lookup. A test injects a fake
-   * finder so it never reaches the anchor. */
+  /** Issue #257: overrides the submit/poll seam for
+   * `POST /bookings/:id/balance/swap/submit`; falls back to
+   * `submitBalancePaymentDeps`. */
+  submitSwapDeps?: SubmitPaymentDeps;
+  /** Issue #257: overrides the network seams of the balance swap routes --
+   * defaults to real Horizon/Soroban reads. A test injects fakes so it never
+   * reaches the anchor. */
   swapDeps?: {
     findSwapPath?: SwapPathFinder;
     /** Overrides how the USDC asset is resolved -- defaults to the real
@@ -443,6 +450,11 @@ export interface CreateAppOptions {
     /** Overrides how the source account (and its sequence number) is loaded
      * -- defaults to the real Soroban RPC call. */
     getAccount?: (publicKey: string) => Promise<Account>;
+    /** Overrides the client's Horizon account-balance read -- defaults to
+     * `config.horizonUrl`. */
+    loadAccount?: (publicKey: string) => Promise<HorizonAccountBalances>;
+    slippageBps?: number;
+    ttlSeconds?: number;
   };
   /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
    * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
@@ -512,6 +524,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const submitSwapDeps = options.submitSwapDeps ?? options.submitBalancePaymentDeps ?? {};
   const swapDeps = options.swapDeps ?? {};
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
@@ -3033,51 +3046,164 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
+  /** Validates the user-supplied swap source assets before `new Asset(...)`
+   * is ever called: a malformed code or issuer is a controlled 400, never an
+   * unhandled 500. Native XLM is always included and de-duplicated. */
+  function parseSwapSourceAssets(raw: unknown): { assets?: Asset[]; error?: string } {
+    if (raw === undefined) {
+      return { assets: [Asset.native()] };
+    }
+    if (!Array.isArray(raw)) {
+      return { error: "sourceAssets must be an array of { code, issuer } objects." };
+    }
+    const assets: Asset[] = [Asset.native()];
+    const seen = new Set<string>(["native"]);
+    for (const entry of raw) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return { error: "Each source asset must be an object with a code and issuer." };
+      }
+      const code = (entry as { code?: unknown }).code;
+      const issuer = (entry as { issuer?: unknown }).issuer;
+      if (typeof code !== "string" || !/^[A-Za-z0-9]{1,12}$/.test(code.trim())) {
+        return { error: "Each source asset code must be 1-12 letters or digits." };
+      }
+      const trimmedCode = code.trim();
+      if (trimmedCode === "XLM") continue;
+      if (typeof issuer !== "string" || !StrKey.isValidEd25519PublicKey(issuer.trim())) {
+        return { error: `Source asset "${trimmedCode}" has an invalid issuer.` };
+      }
+      let asset: Asset;
+      try {
+        asset = new Asset(trimmedCode, issuer.trim());
+      } catch {
+        return { error: `Source asset "${trimmedCode}" is not a valid Stellar asset.` };
+      }
+      const key = `${asset.code}:${asset.issuer}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        assets.push(asset);
+      }
+    }
+    return { assets };
+  }
+
+  function swapErrorResponse(c: Context<{ Variables: Variables }>, error: unknown) {
+    if (error instanceof BookingNotFoundError) {
+      return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+    }
+    if (error instanceof NothingToPayError) {
+      return c.json({ code: "NOTHING_TO_PAY", message: error.message }, 409);
+    }
+    if (error instanceof BookingEscrowStateError) {
+      return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
+    }
+    if (error instanceof SwapQuoteExpiredError) {
+      return c.json({ code: "SWAP_QUOTE_EXPIRED", message: error.message }, 409);
+    }
+    if (error instanceof XdrMismatchError) {
+      return c.json({ code: "XDR_MISMATCH", message: error.message }, 409);
+    }
+    if (error instanceof BalanceAlreadySettledError) {
+      return c.json({ code: "BALANCE_ALREADY_SETTLED", message: error.message }, 409);
+    }
+    if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
+      const response = paymentErrorResponse(error);
+      return c.json({ code: response.code, message: response.message }, response.status);
+    }
+    return undefined;
+  }
+
   /** Issue #257: quotes and builds a self-directed strict-receive path
    * payment that converts an asset the client holds into USDC equal to the
    * booking's missing balance. Body: `{ sourceAssets: [{ code, issuer }] }`
    * naming the assets the client's account may send (native XLM is always
    * included). Returns the quoted path, slippage-padded max send amount,
-   * expiry, and the unsigned XDR the client signs before submitting.
+   * expiry, and the unsigned XDR the client signs before submitting. A fresh
+   * passkey assertion (`requireFreshAssertion`) and idempotency key protect
+   * the money action.
    */
-  app.post("/bookings/:id/balance/swap", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/swap", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
     }
     try {
       const body = await c.req.json().catch(() => undefined);
-      const rawSourceAssets = Array.isArray(body?.sourceAssets) ? body.sourceAssets : [];
-      const sourceAssets: Asset[] = [Asset.native()];
-      for (const entry of rawSourceAssets) {
-        if (typeof entry?.code === "string" && typeof entry.issuer === "string") {
-          sourceAssets.push(new Asset(entry.code, entry.issuer));
-        }
+      const parsed = parseSwapSourceAssets(body?.sourceAssets);
+      if (parsed.error || !parsed.assets) {
+        return c.json({ code: "INVALID_ASSET", message: parsed.error ?? "Invalid source assets." }, 400);
       }
       const result = await buildSwapPayment(db, bookingId, c.get("walletAddress"), {
-        sourceAssets,
+        sourceAssets: parsed.assets,
         findSwapPath: swapDeps.findSwapPath,
         resolveUsdcAsset: swapDeps.resolveUsdcAsset ?? resolveUsdcAsset,
         getAccount: swapDeps.getAccount,
+        loadAccount: swapDeps.loadAccount,
+        slippageBps: swapDeps.slippageBps,
+        ttlSeconds: swapDeps.ttlSeconds,
       });
       return c.json({
         quote: result.quote,
         unsignedXdr: result.unsignedXdr,
       });
     } catch (error) {
-      if (error instanceof BookingNotFoundError) {
-        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      const mapped = swapErrorResponse(c, error);
+      if (mapped) return mapped;
+      if (error instanceof TypeError) {
+        return c.json({ code: "invalid_request", message: error.message }, 400);
       }
-      if (error instanceof NothingToPayError) {
-        return c.json({ code: "NOTHING_TO_PAY", message: error.message }, 409);
+      throw error;
+    }
+  });
+
+  /** Issue #257: lists the spendable assets on the client's account that can
+   * be converted into the booking's missing USDC balance, with the amount
+   * each would need. Native XLM keeps the minimum reserve back and open
+   * offers' selling liabilities are deducted; the destination USDC and
+   * assets with nothing spendable are omitted. */
+  app.get("/bookings/:id/balance/swap/convertible-assets", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const result = await listConvertibleSwapAssets(db, bookingId, c.get("walletAddress"), {
+        findSwapPath: swapDeps.findSwapPath,
+        resolveUsdcAsset: swapDeps.resolveUsdcAsset ?? resolveUsdcAsset,
+        loadAccount: swapDeps.loadAccount,
+        slippageBps: swapDeps.slippageBps,
+        ttlSeconds: swapDeps.ttlSeconds,
+      });
+      return c.json(result);
+    } catch (error) {
+      const mapped = swapErrorResponse(c, error);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  /** Issue #257: relays the client's signed strict-receive swap envelope
+   * through the same pipeline as `balance/submit`. The stored quote must not
+   * be expired (`409 SWAP_QUOTE_EXPIRED`) and the envelope hash must match
+   * the built swap. A failed path moves no funds and clears the stale quote
+   * so the client can request a new one. */
+  app.post("/bookings/:id/balance/swap/submit", requirePactlyAuth, idempotency, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const body = await c.req.json().catch(() => undefined);
+      const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : undefined;
+      if (!signedXdr) {
+        return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
       }
-      if (error instanceof BookingEscrowStateError) {
-        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
-      }
-      if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
-        const response = paymentErrorResponse(error);
-        return c.json({ code: response.code, message: response.message }, response.status);
-      }
+      const result = await submitSwapPayment(db, bookingId, c.get("walletAddress"), signedXdr, submitSwapDeps);
+      return c.json(result);
+    } catch (error) {
+      const mapped = swapErrorResponse(c, error);
+      if (mapped) return mapped;
       throw error;
     }
   });

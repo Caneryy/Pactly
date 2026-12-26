@@ -14,7 +14,8 @@
  * the source asset and receives USDC into their own account) with a
  * slippage-adjusted `sendMax`. Every amount is an integer string in
  * smallest units end to end (AD-7), matching `payments/stellar.ts`'s own
- * discipline.
+ * discipline. Horizon's decimal amounts are converted at the boundary; a
+ * malformed decimal is skipped, never parsed with an unguarded `BigInt()`.
  *
  * Like every other module in this workspace, every network access is an
  * injectable, overridable function defaulting to the real implementation --
@@ -34,20 +35,29 @@ const DEFAULT_SLIPPAGE_BPS = 50;
 /** The unsigned payment's own timeout -- 5 minutes, per the spec's own
  * "Always" rule (mirrors `payments/stellar.ts`'s own ceiling). */
 const PAYMENT_TIMEOUT_SECONDS = 5 * 60;
+/** Stellar's base reserve per ledger-entry slot: 0.5 XLM in stroops. */
+export const BASE_RESERVE_STROOPS = 5_000_000n;
 
 /** A discovered strict-receive path: what the source will be debited (at
  * most), what the destination receives (exactly), and the offers between
  * them. */
 export interface DiscoveredPath {
   /** Integer string, smallest units -- the most the source account is
-   * debited for this path (Horizon's own `source_amount`). */
+   * debited for this path (Horizon's own `source_amount`, converted from
+   * its decimal string). */
   sourceAmount: string;
   /** Integer string, smallest units -- the exact destination amount the
-   * path delivers (Horizon's own `destination_amount`). */
+   * path delivers (Horizon's own `destination_amount`, converted from its
+   * decimal string). */
   destinationAmount: string;
   /** The intermediate conversion assets (excluding source and destination),
    * in order. */
   path: Asset[];
+  /** The asset the source account sends for this path (Horizon's own
+   * `source_asset_*` fields). Optional so a hand-written test fixture that
+   * only lists one source asset keeps working; when multiple source assets
+   * are searched the record must name its own source asset. */
+  sourceAsset?: Asset;
 }
 
 /** The quoted swap a client can act on: the path to convert an asset they
@@ -60,6 +70,9 @@ export interface SwapQuote {
   /** Integer string, smallest units (AD-7) -- the exact USDC the path
    * delivers, equal to the booking's missing balance. */
   destinationAmount: string;
+  /** Integer string, smallest units (AD-7) -- the exact source amount
+   * Horizon quoted before slippage padding. */
+  sourceAmount: string;
   /** Integer string, smallest units (AD-7) -- the most the client is
    * debited, `sourceAmount` padded by the slippage ceiling. A path is
    * "stale" once the market could have moved more than this. */
@@ -100,35 +113,99 @@ export interface SwapPathFinder {
   ): Promise<StrictReceivePathResponse>;
 }
 
-function defaultPathFinder(): SwapPathFinder {
-  const server = new Horizon.Server(config.sorobanRpcUrl);
-  return async (request) => {
-    const builder = server.strictReceivePaths(
-      request.sourceAssets,
-      request.destinationAsset,
-      request.destinationAmount,
-    );
-    const page = await builder.call();
-    return {
-      records: page.records.map((record) => ({
-        sourceAmount: record.source_amount,
-        destinationAmount: record.destination_amount,
-        path: record.path.map((hop) =>
-          hop.asset_type === "native" ? Asset.native() : new Asset(hop.asset_code, hop.asset_issuer),
-        ),
-      })),
-    };
-  };
+/** A Horizon path-search record, structurally -- only the fields this
+ * module reads. Amounts arrive as decimal strings. */
+interface HorizonPathRecord {
+  source_asset_type?: string;
+  source_asset_code?: string;
+  source_asset_issuer?: string;
+  source_amount?: unknown;
+  destination_amount?: unknown;
+  path?: Array<{ asset_type?: string; asset_code?: string; asset_issuer?: string }>;
 }
 
-function defaultGetAccount(publicKey: string): Promise<Account> {
-  return new rpc.Server(config.sorobanRpcUrl).getAccount(publicKey);
+/** One Horizon balance line, structurally. */
+export interface HorizonAccountBalance {
+  asset_type?: string;
+  balance?: string;
+  asset_code?: string;
+  asset_issuer?: string;
+  selling_liabilities?: string;
+  buying_liabilities?: string;
+}
+
+/** The parts of a Horizon account response the spendable-balance
+ * calculation reads. */
+export interface HorizonAccountBalances {
+  subentry_count?: number;
+  num_sponsoring?: number;
+  num_sponsored?: number;
+  balances?: HorizonAccountBalance[];
+}
+
+/** One asset the account holds, with the amount it can safely spend. */
+export interface SpendableAssetBalance {
+  asset: Asset;
+  /** Total balance in smallest units (AD-7 integer string). */
+  total: string;
+  /** Amount free to send after reserve and open-offer (selling) liabilities
+   * are kept back, in smallest units. Never negative. */
+  available: string;
+}
+
+/** A stable map key for an asset: `native` or `CODE:ISSUER`. */
+export function assetKey(asset: Asset): string {
+  return asset.isNative() ? "native" : `${asset.code}:${asset.issuer}`;
+}
+
+function sameAsset(a: Asset, b: Asset): boolean {
+  return assetKey(a) === assetKey(b);
+}
+
+function assetFromHorizonParts(
+  type: string | undefined,
+  code: string | undefined,
+  issuer: string | undefined,
+): Asset | undefined {
+  if (type === "native") {
+    return Asset.native();
+  }
+  if (typeof code !== "string" || code.trim() === "" || typeof issuer !== "string" || issuer.trim() === "") {
+    return undefined;
+  }
+  try {
+    return new Asset(code.trim(), issuer.trim());
+  } catch {
+    return undefined;
+  }
+}
+
+/** Converts a Horizon decimal amount string into an AD-7 integer string.
+ * Returns `undefined` for anything malformed or with more than seven
+ * decimal places -- never throws, so malformed network data cannot become a
+ * `BigInt()` syntax error. */
+export function decimalToSmallestUnit(decimal: unknown): string | undefined {
+  if (typeof decimal !== "string") {
+    return undefined;
+  }
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(decimal.trim());
+  if (!match) {
+    return undefined;
+  }
+  const fraction = match[2] ?? "";
+  if (fraction.length > SMALLEST_UNIT_DECIMALS) {
+    return undefined;
+  }
+  const whole = BigInt(match[1] as string);
+  const units = whole * 10n ** BigInt(SMALLEST_UNIT_DECIMALS) + BigInt(fraction.padEnd(SMALLEST_UNIT_DECIMALS, "0"));
+  return units.toString();
 }
 
 /** Converts an AD-7 integer smallest-unit string into Stellar's decimal
  * amount, exact string arithmetic (never a float). Mirrors
- * `payments/stellar.ts`'s own `smallestUnitToStellarAmount`. */
-function swapSmallestUnitToStellarAmount(amount: string): string {
+ * `payments/stellar.ts`'s own `smallestUnitToStellarAmount`. Throws
+ * `TypeError` on a non-integer amount -- a data-integrity failure. */
+export function smallestUnitToStellarAmount(amount: string): string {
   if (!/^\d+$/.test(amount)) {
     throw new TypeError(`amount must be a non-negative integer string, got "${amount}"`);
   }
@@ -139,15 +216,149 @@ function swapSmallestUnitToStellarAmount(amount: string): string {
   return `${whole}.${fraction}`;
 }
 
+/** Parses an integer amount string into a BigInt, or `undefined` when it is
+ * not a non-negative integer string. Never throws. */
+function parseIntegerAmount(value: unknown): bigint | undefined {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    return undefined;
+  }
+  return BigInt(value);
+}
+
+/** The Horizon server URL the default path finder uses: `config.horizonUrl`,
+ * never `config.sorobanRpcUrl` (which is an RPC endpoint, not Horizon). */
+export function defaultPathFinderHorizonUrl(): string {
+  return config.horizonUrl;
+}
+
+/** Loads a Horizon account's balances via the configured Horizon server. */
+export function defaultLoadHorizonAccount(publicKey: string): Promise<HorizonAccountBalances> {
+  return new Horizon.Server(config.horizonUrl).loadAccount(publicKey);
+}
+
+export function defaultPathFinder(deps: { server?: Pick<Horizon.Server, "strictReceivePaths"> } = {}): SwapPathFinder {
+  const server = deps.server ?? new Horizon.Server(config.horizonUrl);
+  return async (request) => {
+    // Horizon expects decimal units, not the integer smallest-unit string
+    // used everywhere inside Pactly.
+    const destinationAmount = smallestUnitToStellarAmount(request.destinationAmount);
+    const builder = server.strictReceivePaths(
+      request.sourceAssets,
+      request.destinationAsset,
+      destinationAmount,
+    );
+    const page = await builder.call();
+    const rawRecords = (page as unknown as { records?: unknown[] }).records;
+    if (!Array.isArray(rawRecords)) {
+      return { records: [] };
+    }
+    const records: DiscoveredPath[] = [];
+    for (const rawRecord of rawRecords) {
+      const record = rawRecord as HorizonPathRecord;
+      const sourceAmount = decimalToSmallestUnit(record.source_amount);
+      const recordDestinationAmount = decimalToSmallestUnit(record.destination_amount);
+      if (sourceAmount === undefined || recordDestinationAmount === undefined) {
+        // Malformed network data: skip this record instead of throwing
+        // `BigInt()` syntax errors at the route.
+        continue;
+      }
+      const path: Asset[] = [];
+      let valid = true;
+      for (const hop of record.path ?? []) {
+        const asset = assetFromHorizonParts(hop.asset_type, hop.asset_code, hop.asset_issuer);
+        if (!asset) {
+          valid = false;
+          break;
+        }
+        path.push(asset);
+      }
+      if (!valid) {
+        continue;
+      }
+      const sourceAsset = assetFromHorizonParts(
+        record.source_asset_type,
+        record.source_asset_code,
+        record.source_asset_issuer,
+      );
+      records.push({
+        sourceAmount,
+        destinationAmount: recordDestinationAmount,
+        path,
+        ...(sourceAsset ? { sourceAsset } : {}),
+      });
+    }
+    return { records };
+  };
+}
+
+function defaultGetAccount(publicKey: string): Promise<Account> {
+  return new rpc.Server(config.sorobanRpcUrl).getAccount(publicKey);
+}
+
 /** Rounds an integer string up by `slippageBps` basis points, exact
  * integer arithmetic. `maxSendAmount = ceil(sourceAmount * (1 + bps/10000))`. */
 export function applySlippage(sourceAmount: string, slippageBps: number): string {
-  const value = BigInt(sourceAmount);
+  const value = parseIntegerAmount(sourceAmount);
+  if (value === undefined) {
+    throw new TypeError(`amount must be a non-negative integer string, got "${sourceAmount}"`);
+  }
   const numerator = value * BigInt(10_000 + slippageBps);
   const denominator = 10_000n;
   // ceil division: (numerator + denominator - 1) / denominator
   const rounded = (numerator + denominator - 1n) / denominator;
   return rounded.toString();
+}
+
+/** The native XLM minimum reserve an account must keep: `(2 + subentries +
+ * sponsoring - sponsored) * base reserve`, clamped at zero. Sponsored
+ * accounts can therefore keep zero XLM. Open offers count as subentries and
+ * raise the reserve. */
+export function minimumNativeReserveStroops(account: HorizonAccountBalances): bigint {
+  const subentries =
+    BigInt(account.subentry_count ?? 0) +
+    BigInt(account.num_sponsoring ?? 0) -
+    BigInt(account.num_sponsored ?? 0);
+  const slots = 2n + subentries;
+  return (slots > 0n ? slots : 0n) * BASE_RESERVE_STROOPS;
+}
+
+/** Reads a Horizon account and returns each held asset's total balance and
+ * the amount that can actually be sent: native XLM keeps its minimum reserve
+ * back; every asset subtracts open-offer `selling_liabilities`. The
+ * balance kept for the minimum reserve is never offered for conversion. */
+export function spendableBalances(account: HorizonAccountBalances): SpendableAssetBalance[] {
+  const result: SpendableAssetBalance[] = [];
+  const minReserve = minimumNativeReserveStroops(account);
+  for (const line of account.balances ?? []) {
+    const isNative = line.asset_type === "native" || (!line.asset_code && !line.asset_issuer);
+    const total = decimalToSmallestUnit(line.balance ?? "0");
+    if (total === undefined) {
+      continue;
+    }
+    const sellingLiabilities = decimalToSmallestUnit(line.selling_liabilities ?? "0");
+    if (sellingLiabilities === undefined) {
+      continue;
+    }
+    let asset: Asset;
+    if (isNative) {
+      asset = Asset.native();
+    } else {
+      const parsed = assetFromHorizonParts(undefined, line.asset_code, line.asset_issuer);
+      if (!parsed) {
+        continue;
+      }
+      asset = parsed;
+    }
+    const totalUnits = BigInt(total);
+    const lockedUnits = BigInt(sellingLiabilities) + (isNative ? minReserve : 0n);
+    const availableUnits = totalUnits > lockedUnits ? totalUnits - lockedUnits : 0n;
+    result.push({
+      asset,
+      total: totalUnits.toString(),
+      available: availableUnits.toString(),
+    });
+  }
+  return result;
 }
 
 /** Builds the unsigned strict-receive path payment transaction: one
@@ -184,8 +395,8 @@ export async function buildSwapTransaction(
   // Validate amounts before touching the network -- a malformed amount is a
   // data-integrity failure that retrying would never help (mirrors
   // `payments/stellar.ts`'s own ordering).
-  const sendMax = swapSmallestUnitToStellarAmount(input.quote.maxSendAmount);
-  const destAmount = swapSmallestUnitToStellarAmount(input.destAmount);
+  const sendMax = smallestUnitToStellarAmount(input.quote.maxSendAmount);
+  const destAmount = smallestUnitToStellarAmount(input.destAmount);
   const sourceAccount = await getAccount(input.sourceAddress);
 
   const builder = new TransactionBuilder(sourceAccount, { fee: BASE_FEE, networkPassphrase: config.stellarNetworkPassphrase })
@@ -211,12 +422,22 @@ export async function buildSwapTransaction(
 
 /** Picks the best discovered path: the lowest `sourceAmount` that still
  * delivers `destinationAmount`, favouring shorter paths on ties. Returns
- * `undefined` when no path exists (the anchor has no route for this pair). */
+ * `undefined` when no path exists (the anchor has no route for this pair).
+ * Malformed amounts are ignored, never passed to `BigInt()`. */
 export function pickBestPath(paths: DiscoveredPath[], destinationAmount: string): DiscoveredPath | undefined {
   if (paths.length === 0) {
     return undefined;
   }
-  const byAmount = [...paths].sort((a, b) => {
+  const valid = paths.filter((path) => {
+    const source = parseIntegerAmount(path.sourceAmount);
+    const destination = parseIntegerAmount(path.destinationAmount);
+    const expected = parseIntegerAmount(destinationAmount);
+    return source !== undefined && destination !== undefined && expected !== undefined && destination === expected;
+  });
+  if (valid.length === 0) {
+    return undefined;
+  }
+  const byAmount = [...valid].sort((a, b) => {
     const aAmount = BigInt(a.sourceAmount);
     const bAmount = BigInt(b.sourceAmount);
     if (aAmount < bAmount) return -1;
@@ -227,22 +448,42 @@ export function pickBestPath(paths: DiscoveredPath[], destinationAmount: string)
   return byAmount[0];
 }
 
+function resolvePathSourceAsset(path: DiscoveredPath, sourceAssets: Asset[]): Asset | undefined {
+  if (path.sourceAsset) {
+    return sourceAssets.find((asset) => sameAsset(asset, path.sourceAsset!)) ?? path.sourceAsset;
+  }
+  if (sourceAssets.length === 1) {
+    return sourceAssets[0];
+  }
+  return undefined;
+}
+
 /** Quotes a swap: discovers convertibles via strict-receive path search and
  * pads the chosen path's `sourceAmount` by the slippage ceiling into
- * `maxSendAmount`. Rejects clearly unusable paths (a zero or negative
- * source amount never replaces a usable one). */
+ * `maxSendAmount`. The source asset is the one the chosen path was quoted
+ * for -- never hardcoded to `sourceAssets[0]`. When `availableBalances` is
+ * supplied, paths whose slippage-padded send amount exceeds the spendable
+ * (reserve/open-offer adjusted) balance are dropped. Rejects clearly
+ * unusable paths (a zero or negative source amount, a wrong destination
+ * amount, or a malformed amount never replaces a usable one). */
 export async function quoteSwap(
   finder: SwapPathFinder,
   request: {
     sourceAssets: Asset[];
     destinationAsset: Asset;
     destinationAmount: string;
+    /** Optional spendable balance per asset key (see {@link assetKey}). */
+    availableBalances?: Record<string, string>;
   },
   options: SwapQuoteOptions = {},
 ): Promise<SwapQuote | undefined> {
   const slippageBps = options.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
   const ttlSeconds = options.ttlSeconds ?? PAYMENT_TIMEOUT_SECONDS;
   const nowSeconds = Math.floor(Date.now() / 1000);
+  const expectedDestination = parseIntegerAmount(request.destinationAmount);
+  if (expectedDestination === undefined || expectedDestination <= 0n) {
+    return undefined;
+  }
 
   let response: StrictReceivePathResponse;
   try {
@@ -253,8 +494,32 @@ export async function quoteSwap(
   }
 
   const usable = response.records.filter((path) => {
-    const amount = BigInt(path.sourceAmount);
-    return amount > 0n && path.destinationAmount === request.destinationAmount;
+    const sourceAmount = parseIntegerAmount(path.sourceAmount);
+    const destinationAmount = parseIntegerAmount(path.destinationAmount);
+    if (sourceAmount === undefined || destinationAmount === undefined) {
+      return false;
+    }
+    if (sourceAmount <= 0n || destinationAmount !== expectedDestination) {
+      return false;
+    }
+    const sourceAsset = resolvePathSourceAsset(path, request.sourceAssets);
+    if (!sourceAsset) {
+      return false;
+    }
+    if (request.availableBalances) {
+      const available = request.availableBalances[assetKey(sourceAsset)];
+      if (available !== undefined) {
+        const availableUnits = parseIntegerAmount(available);
+        if (availableUnits === undefined) {
+          return false;
+        }
+        const maxSend = BigInt(applySlippage(sourceAmount.toString(), slippageBps));
+        if (maxSend > availableUnits) {
+          return false;
+        }
+      }
+    }
+    return true;
   });
   if (usable.length === 0) {
     return undefined;
@@ -264,15 +529,20 @@ export async function quoteSwap(
   if (!best) {
     return undefined;
   }
+  const sourceAsset = resolvePathSourceAsset(best, request.sourceAssets);
+  if (!sourceAsset) {
+    return undefined;
+  }
 
   return {
-    sourceAsset: request.sourceAssets[0] ?? request.destinationAsset,
+    sourceAsset,
     destinationAsset: request.destinationAsset,
     destinationAmount: best.destinationAmount,
+    sourceAmount: best.sourceAmount,
     maxSendAmount: applySlippage(best.sourceAmount, slippageBps),
     path: best.path,
     expiresAt: nowSeconds + ttlSeconds,
   };
 }
 
-export { defaultGetAccount, defaultPathFinder };
+export { defaultGetAccount };

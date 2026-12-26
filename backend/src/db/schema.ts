@@ -590,6 +590,9 @@ export const bookings = sqliteTable("bookings", {
   /** Issue #257: epoch seconds after which the quoted swap expires and must
    * be re-quoted. */
   swapExpiresAt: integer("swap_expires_at"),
+  /** Issue #257: hash of the unsigned swap envelope this backend built, so
+   * the submit route only relays that exact envelope. */
+  swapBuiltHash: text("swap_built_hash"),
 
   createdAt: integer("created_at").notNull(),
 }, (table) => [

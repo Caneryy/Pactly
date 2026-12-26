@@ -8,11 +8,11 @@
  * and the payment tx hash once paid (the spec's own "Lists" row).
  */
 import "./testConfigEnv.js";
-import { sessionJwt } from "./helpers.js";
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Account, Asset, Keypair, rpc } from "@stellar/stellar-sdk";
-import type { SwapPathFinder } from "../src/payments/swap.js";
+import type { HorizonAccountBalances, SwapPathFinder } from "../src/payments/swap.js";
 
 import { createApp } from "../src/app.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
@@ -27,10 +27,48 @@ const getAccountStub = async (publicKey: string) => new Account(publicKey, "0");
 
 /** A strict-receive path finder that always returns one path converting the
  * client's held asset into exactly the requested USDC amount. */
-function makeSwapFinder(sourceAmount: string): SwapPathFinder {
+function makeSwapFinder(sourceAmount: string, options: { sourceAsset?: Asset } = {}): SwapPathFinder {
   return async (request) => ({
-    records: [{ sourceAmount, destinationAmount: request.destinationAmount, path: [] }],
+    records: [{
+      sourceAmount,
+      destinationAmount: request.destinationAmount,
+      path: [],
+      ...(options.sourceAsset ? { sourceAsset: options.sourceAsset } : {}),
+    }],
   });
+}
+
+const EUR_ISSUER = Keypair.random().publicKey();
+const EUR = new Asset("EUR", EUR_ISSUER);
+
+/** Horizon account fixture for the swap routes: plenty of native XLM plus an
+ * issued asset with an open-offer selling liability. */
+const SWAP_ACCOUNT: HorizonAccountBalances = {
+  subentry_count: 1,
+  balances: [
+    { asset_type: "native", balance: "10000.0000000", selling_liabilities: "0.5000000" },
+    { asset_type: "credit_alphanum4", asset_code: "EUR", asset_issuer: EUR_ISSUER, balance: "500.0000000", selling_liabilities: "50.0000000" },
+  ],
+};
+
+type SwapDepsOption = NonNullable<NonNullable<Parameters<typeof createApp>[1]>["swapDeps"]>;
+
+function swapDeps(overrides: Partial<SwapDepsOption> = {}): SwapDepsOption {
+  return {
+    findSwapPath: makeSwapFinder("20000000000"),
+    resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset,
+    getAccount: getAccountStub,
+    loadAccount: async () => SWAP_ACCOUNT,
+    ...overrides,
+  };
+}
+
+async function swapHeaders(walletAddress: string, extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  return {
+    ...await authHeader(walletAddress),
+    "x-pactly-assertion": await sessionAssertion(walletAddress),
+    ...extra,
+  };
 }
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
@@ -463,29 +501,243 @@ test("POST /bookings/:id/balance/swap returns 200 with the quoted path and an un
   const result = openTestDatabase();
   try {
     const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
-    const app = createApp(result.db, {
-      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
-    });
+    const app = createApp(result.db, { swapDeps: swapDeps() });
     const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
       method: "POST",
-      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      headers: await swapHeaders(clientWalletAddress),
       body: JSON.stringify({ sourceAssets: [] }),
     });
     assert.equal(response.status, 200);
     const body = (await response.json()) as {
-      quote: { maxSendAmount: string; destinationAmount: string; expiresAt: number };
+      quote: { maxSendAmount: string; sourceAmount: string; destinationAmount: string; expiresAt: number };
       unsignedXdr: string;
     };
     assert.ok(body.unsignedXdr.length > 0);
     assert.match(body.quote.destinationAmount, /^\d+$/, "quoted destination amount is a positive integer string");
     assert.ok(BigInt(body.quote.destinationAmount) > 0n, "quoted destination amount is positive");
-    assert.ok(body.quote.maxSendAmount.length > 0);
+    assert.equal(body.quote.sourceAmount, "20000000000");
+    assert.equal(body.quote.maxSendAmount, "20100000000");
     assert.ok(typeof body.quote.expiresAt === "number");
 
-    // The stored quote survives on the booking for the client to review.
+    // The stored quote and built-envelope hash survive on the booking.
     const row = await getBookingById(result.db, bookingId);
     assert.ok(row?.swapMaxSendAmount);
     assert.ok(row?.swapExpiresAt);
+    assert.ok(row?.swapBuiltHash);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap requires a fresh passkey assertion", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const headers = await authHeader(clientWalletAddress);
+    const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(response.status, 403);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "ASSERTION_REQUIRED");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap validates user asset input as a controlled 400, never a 500", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const headers = await swapHeaders(clientWalletAddress);
+    for (const bad of [
+      [{ code: "EUR", issuer: "not-a-stellar-address" }],
+      [{ code: "TOOLONGASSETCODE", issuer: EUR_ISSUER }],
+      ["EUR"],
+    ]) {
+      const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sourceAssets: bad }),
+      });
+      assert.equal(response.status, 400, `expected 400 for ${JSON.stringify(bad)}`);
+      const body = (await response.json()) as { code: string };
+      assert.equal(body.code, "INVALID_ASSET");
+    }
+    const notArray = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: "EUR" }),
+    });
+    assert.equal(notArray.status, 400);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a repeated balance swap key replays the envelope without rebuilding", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    let accountLoads = 0;
+    let finderCalls = 0;
+    const app = createApp(result.db, {
+      swapDeps: swapDeps({
+        findSwapPath: async (request) => {
+          finderCalls += 1;
+          return { records: [{ sourceAmount: "20000000000", destinationAmount: request.destinationAmount, path: [] }] };
+        },
+        getAccount: async (publicKey: string) => new Account(publicKey, String(++accountLoads)),
+      }),
+    });
+    const path = `/bookings/${bookingId}/balance/swap`;
+    const send = async () => app.request(path, {
+      method: "POST",
+      headers: await swapHeaders(clientWalletAddress, { "Idempotency-Key": "balance-swap-action" }),
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    const first = await send();
+    const firstBody = await first.text();
+    assert.equal(first.status, 200);
+    const replay = await send();
+    assert.equal(replay.status, 200);
+    assert.equal(await replay.text(), firstBody);
+    assert.equal(accountLoads, 1);
+    assert.equal(finderCalls, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap never offers native XLM locked for the minimum reserve", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: swapDeps({
+        // 3 XLM balance, 2 XLM reserve + 0.5 XLM selling liability -> 0.5 XLM
+        // spendable. Quoting 2 XLM of native XLM cannot be covered.
+        loadAccount: async () => ({
+          subentry_count: 2,
+          balances: [{ asset_type: "native", balance: "3.0000000", selling_liabilities: "0.5000000" }],
+        }),
+      }),
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers: await swapHeaders(clientWalletAddress),
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, "PAYMENT_UNAVAILABLE");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /bookings/:id/balance/swap/convertible-assets lists spendable assets with the amount needed", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: swapDeps({
+        findSwapPath: async (request) => ({
+          records: [{
+            // 20 EUR needed for the 100 USDC balance, quoted for the asset
+            // being searched.
+            sourceAmount: "200000000",
+            destinationAmount: request.destinationAmount,
+            path: [],
+            sourceAsset: request.sourceAssets[0],
+          }],
+        }),
+      }),
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap/convertible-assets`, {
+      headers: await authHeader(clientWalletAddress),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      destinationAsset: { code: string; issuer: string };
+      destinationAmount: string;
+      assets: Array<{
+        asset: { code: string; issuer: string | null; native: boolean };
+        availableBalance: string;
+        requiredAmount: string;
+        maxSendAmount: string;
+      }>;
+    };
+    assert.equal(body.destinationAsset.code, "USDC");
+    assert.equal(body.destinationAsset.issuer, FAKE_USDC.issuer);
+    assert.ok(BigInt(body.destinationAmount) > 0n);
+    const nativeEntry = body.assets.find((entry) => entry.asset.code === "XLM");
+    const eurEntry = body.assets.find((entry) => entry.asset.code === EUR.code);
+    assert.ok(nativeEntry, "native XLM with spendable balance is listed");
+    assert.equal(nativeEntry!.asset.native, true);
+    assert.equal(nativeEntry!.availableBalance, "99980000000", "10,000 XLM - 1.5 XLM reserve - 0.5 XLM open offer");
+    assert.ok(eurEntry, "issued EUR is listed");
+    assert.equal(eurEntry!.asset.issuer, EUR_ISSUER);
+    assert.equal(eurEntry!.availableBalance, "4500000000", "500 EUR - 50 EUR open offer");
+    assert.equal(eurEntry!.requiredAmount, "200000000");
+    assert.equal(eurEntry!.maxSendAmount, "201000000");
+    assert.ok(!body.assets.some((entry) => entry.asset.code === "USDC"), "the destination USDC is never a source asset");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /bookings/:id/balance/swap/convertible-assets excludes reserve-locked native XLM and the sponsored zero-XLM case", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: swapDeps({
+        loadAccount: async () => ({
+          subentry_count: 1,
+          num_sponsored: 1,
+          balances: [
+            // 2 XLM balance with a 2 XLM minimum reserve -> zero spendable.
+            { asset_type: "native", balance: "2.0000000" },
+            { asset_type: "credit_alphanum4", asset_code: "EUR", asset_issuer: EUR_ISSUER, balance: "100.0000000" },
+          ],
+        }),
+        findSwapPath: async (request) => ({
+          records: [{
+            sourceAmount: "20000000",
+            destinationAmount: request.destinationAmount,
+            path: [],
+            sourceAsset: request.sourceAssets[0],
+          }],
+        }),
+      }),
+    });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap/convertible-assets`, {
+      headers: await authHeader(clientWalletAddress),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { assets: Array<{ asset: { code: string; native: boolean } }> };
+    assert.ok(!body.assets.some((entry) => entry.asset.code === "XLM"), "reserve-locked XLM is never offered");
+    assert.ok(body.assets.some((entry) => entry.asset.code === "EUR"));
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("GET /bookings/:id/balance/swap/convertible-assets returns 404 for a non-owner", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const missing = await app.request(`/bookings/${bookingId}/balance/swap/convertible-assets`, {
+      headers: await authHeader(Keypair.random().publicKey()),
+    });
+    assert.equal(missing.status, 404);
+    assert.equal(((await missing.json()) as { code: string }).code, "BOOKING_NOT_FOUND");
   } finally {
     closeDatabase(result);
   }
@@ -496,11 +748,11 @@ test("POST /bookings/:id/balance/swap gives 503 PAYMENT_UNAVAILABLE when no path
   try {
     const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
     const app = createApp(result.db, {
-      swapDeps: { findSwapPath: async () => ({ records: [] }), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
+      swapDeps: swapDeps({ findSwapPath: async () => ({ records: [] }) }),
     });
     const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
       method: "POST",
-      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      headers: await swapHeaders(clientWalletAddress),
       body: JSON.stringify({ sourceAssets: [] }),
     });
     assert.equal(response.status, 503);
@@ -515,12 +767,11 @@ test("POST /bookings/:id/balance/swap gives 404 for a wallet that is not this bo
   const result = openTestDatabase();
   try {
     const { bookingId } = await seedLockedBooking(result);
-    const app = createApp(result.db, {
-      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
-    });
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const other = Keypair.random().publicKey();
     const response = await app.request(`/bookings/${bookingId}/balance/swap`, {
       method: "POST",
-      headers: { ...await authHeader(Keypair.random().publicKey()), "content-type": "application/json" },
+      headers: await swapHeaders(other),
       body: JSON.stringify({ sourceAssets: [] }),
     });
     assert.equal(response.status, 404);
@@ -540,17 +791,157 @@ test("POST /bookings/:id/balance/swap gives 409 BOOKING_STATE when the booking i
     await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
     const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
     // Never locked -- escrowState stays null.
-    const app = createApp(result.db, {
-      swapDeps: { findSwapPath: makeSwapFinder("20000000000"), resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset, getAccount: getAccountStub },
-    });
+    const app = createApp(result.db, { swapDeps: swapDeps() });
     const response = await app.request(`/bookings/${hold.bookingId}/balance/swap`, {
       method: "POST",
-      headers: { ...await authHeader(clientWalletAddress), "content-type": "application/json" },
+      headers: await swapHeaders(clientWalletAddress),
       body: JSON.stringify({ sourceAssets: [] }),
     });
     assert.equal(response.status, 409);
     const body = (await response.json()) as { code: string };
     assert.equal(body.code, "BOOKING_STATE");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap/submit confirms the swap and marks the balance paid_platform", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: swapDeps(),
+      submitSwapDeps: {
+        sendTransaction: async () => ({ status: "PENDING", hash: "swapcafe" }) as rpc.Api.SendTransactionResponse,
+        waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+      },
+    });
+    const headers = await swapHeaders(clientWalletAddress);
+    const buildResponse = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(buildResponse.status, 200);
+    const { unsignedXdr } = (await buildResponse.json()) as { unsignedXdr: string };
+
+    const submitResponse = await app.request(`/bookings/${bookingId}/balance/swap/submit`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ signedXdr: unsignedXdr }),
+    });
+    assert.equal(submitResponse.status, 200);
+    const submitBody = (await submitResponse.json()) as { txHash: string };
+    assert.equal(submitBody.txHash, "swapcafe");
+
+    const row = await getBookingById(result.db, bookingId);
+    assert.equal(row?.balanceState, "paid_platform");
+    assert.equal(row?.balancePaymentTxHash, "swapcafe");
+    assert.equal(row?.swapBuiltHash, null, "spent quote is cleared");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap/submit fails without moving funds when the path is no longer available and clears the stale quote", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, {
+      swapDeps: swapDeps(),
+      submitSwapDeps: {
+        sendTransaction: async () => ({ status: "PENDING", hash: "swapsdead" }) as rpc.Api.SendTransactionResponse,
+        waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.FAILED }) as rpc.Api.GetTransactionResponse,
+      },
+    });
+    const headers = await swapHeaders(clientWalletAddress);
+    const buildResponse = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    const { unsignedXdr } = (await buildResponse.json()) as { unsignedXdr: string };
+
+    const submitResponse = await app.request(`/bookings/${bookingId}/balance/swap/submit`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ signedXdr: unsignedXdr }),
+    });
+    assert.equal(submitResponse.status, 502);
+    const body = (await submitResponse.json()) as { code: string };
+    assert.equal(body.code, "PAYMENT_FAILED");
+
+    const row = await getBookingById(result.db, bookingId);
+    assert.equal(row?.balanceState, "unpaid", "no funds moved and the balance is still unpaid");
+    assert.equal(row?.swapBuiltHash, null, "stale quote cleared so the client can request a new one");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap/submit refuses an expired quote with 409 SWAP_QUOTE_EXPIRED", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps({ ttlSeconds: -10 }) });
+    const headers = await swapHeaders(clientWalletAddress);
+    const buildResponse = await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    assert.equal(buildResponse.status, 200);
+    const { unsignedXdr } = (await buildResponse.json()) as { unsignedXdr: string };
+
+    const submitResponse = await app.request(`/bookings/${bookingId}/balance/swap/submit`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ signedXdr: unsignedXdr }),
+    });
+    assert.equal(submitResponse.status, 409);
+    assert.equal(((await submitResponse.json()) as { code: string }).code, "SWAP_QUOTE_EXPIRED");
+    const row = await getBookingById(result.db, bookingId);
+    assert.equal(row?.balanceState, "unpaid");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap/submit refuses an envelope that was not the built swap with 409 XDR_MISMATCH", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const headers = await swapHeaders(clientWalletAddress);
+    await app.request(`/bookings/${bookingId}/balance/swap`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sourceAssets: [] }),
+    });
+    const submitResponse = await app.request(`/bookings/${bookingId}/balance/swap/submit`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ signedXdr: "not-the-built-envelope" }),
+    });
+    assert.equal(submitResponse.status, 409);
+    assert.equal(((await submitResponse.json()) as { code: string }).code, "XDR_MISMATCH");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("POST /bookings/:id/balance/swap/submit returns 400 when signedXdr is missing", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    const app = createApp(result.db, { swapDeps: swapDeps() });
+    const response = await app.request(`/bookings/${bookingId}/balance/swap/submit`, {
+      method: "POST",
+      headers: await authHeader(clientWalletAddress),
+      body: JSON.stringify({}),
+    });
+    assert.equal(response.status, 400);
+    assert.equal(((await response.json()) as { code: string }).code, "invalid_request");
   } finally {
     closeDatabase(result);
   }

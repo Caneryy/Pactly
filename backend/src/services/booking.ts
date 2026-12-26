@@ -88,6 +88,7 @@ import {
   setEscrowActionSubmittedAtSync,
   setBalancePaymentBuiltHashSync,
   setSwapQuoteSync,
+  clearSwapQuoteSync,
   setEscrowActionTxHashSync,
   setEscrowFundTxHashSync,
   setPendingDisputeSync,
@@ -139,11 +140,16 @@ import {
   type BuildPaymentDeps,
   type SubmitPaymentDeps,
 } from "../payments/stellar.js";
-import { PaymentUnavailableError } from "../payments/errors.js";
+import { PaymentFailedError, PaymentUnavailableError } from "../payments/errors.js";
 import {
+  assetKey,
   buildSwapTransaction,
+  defaultLoadHorizonAccount,
   defaultPathFinder,
   quoteSwap,
+  spendableBalances,
+  type HorizonAccountBalances,
+  type SpendableAssetBalance,
   type SwapPathFinder,
   type SwapQuote,
 } from "../payments/swap.js";
@@ -1945,6 +1951,15 @@ export class NothingToPayError extends Error {
   }
 }
 
+/** Issue #257: thrown when a stored swap quote expired before its signed
+ * envelope was submitted. No funds moved; the client asks for a new quote. */
+export class SwapQuoteExpiredError extends Error {
+  constructor(message = "This swap quote has expired. Request a new quote to continue.") {
+    super(message);
+    this.name = "SwapQuoteExpiredError";
+  }
+}
+
 /** Review follow-up: a platform payment was confirmed on chain
  * (`submitBalancePaymentTransaction` returned SUCCESS) but
  * {@link markBalancePaidPlatform}'s own guarded write reported `false` --
@@ -2084,7 +2099,7 @@ export async function buildBalancePayment(
 }
 
 /** Issue #257: the assets a client's account may use to fund a swap --
- * native XLM plus every trustline it holds. */
+ * native XLM plus every trustline it holds with a spendable balance. */
 export interface BuildSwapPaymentDeps {
   now?: number;
   /** Overrides how the USDC asset is resolved -- defaults to the real,
@@ -2093,6 +2108,10 @@ export interface BuildSwapPaymentDeps {
   /** Overrides how the source account (and its sequence number) is loaded
    * -- defaults to the real Soroban RPC call. */
   getAccount?: (publicKey: string) => Promise<Account>;
+  /** Overrides how the client's Horizon account balances are loaded -- used
+   * for minimum-reserve and open-offer (selling liability) accounting.
+   * Defaults to the configured Horizon server (`config.horizonUrl`). */
+  loadAccount?: (publicKey: string) => Promise<HorizonAccountBalances>;
   /** The assets the client's account may send (native XLM plus its
    * trustlines). Required so the strict-receive path search knows what to
    * convert. */
@@ -2101,6 +2120,10 @@ export interface BuildSwapPaymentDeps {
    * (`payments/swap.ts`'s `defaultPathFinder`). Injected so tests never
    * reach the network. */
   findSwapPath?: SwapPathFinder;
+  /** Slippage ceiling in basis points. Defaults to the module's 0.5%. */
+  slippageBps?: number;
+  /** Quote validity in seconds. Defaults to five minutes. */
+  ttlSeconds?: number;
 }
 
 export interface BuildSwapPaymentResult {
@@ -2111,18 +2134,68 @@ export interface BuildSwapPaymentResult {
   unsignedXdr: string;
 }
 
+/** An asset the client holds that can be converted into the balance's USDC,
+ * with the amount needed. */
+export interface ConvertibleSwapAsset {
+  asset: { code: string; issuer: string | null; native: boolean };
+  /** Spendable amount on the account, smallest units (reserve and open
+   * offers already deducted). */
+  availableBalance: string;
+  /** Exact source amount Horizon quoted, smallest units. */
+  requiredAmount: string;
+  /** Slippage-padded maximum the client would send, smallest units. */
+  maxSendAmount: string;
+  path: Array<{ code: string; issuer: string | null }>;
+  expiresAt: number;
+}
+
+export interface ListConvertibleSwapAssetsResult {
+  destinationAsset: { code: string; issuer: string };
+  destinationAmount: string;
+  assets: ConvertibleSwapAsset[];
+}
+
+function assetView(asset: Asset): { code: string; issuer: string | null; native: boolean } {
+  return asset.isNative()
+    ? { code: "XLM", issuer: null, native: true }
+    : { code: asset.code, issuer: asset.issuer ?? null, native: false };
+}
+
+function pathAssetView(asset: Asset): { code: string; issuer: string | null } {
+  return asset.isNative() ? { code: "XLM", issuer: null } : { code: asset.code, issuer: asset.issuer ?? null };
+}
+
+/** Loads the client's spendable balances, wrapping Horizon failures as a
+ * retryable {@link PaymentUnavailableError}. */
+async function loadSpendableAssetBalances(
+  clientWalletAddress: string,
+  loadAccount: (publicKey: string) => Promise<HorizonAccountBalances>,
+): Promise<SpendableAssetBalance[]> {
+  let account: HorizonAccountBalances;
+  try {
+    account = await loadAccount(clientWalletAddress);
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not reach Horizon to read the client's account balances: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return spendableBalances(account);
+}
+
 /**
  * `POST /bookings/:id/balance/swap`: quotes and builds a self-directed
  * strict-receive path payment that converts an asset the client holds into
  * USDC equal to the booking's missing balance. The quoted path, max send
- * amount, and expiry are stored on the booking (`swap_quote_path`,
- * `swap_max_send_amount`, `swap_expires_at`) so the client can review them
- * before signing. Refused (typed {@link BookingEscrowStateError}) via
+ * amount, expiry and built-envelope hash are stored on the booking
+ * (`swap_quote_path`, `swap_max_send_amount`, `swap_expires_at`,
+ * `swap_built_hash`) so the client can review them before signing. Spendable
+ * balances keep the native minimum reserve and open-offer selling
+ * liabilities back. Refused (typed {@link BookingEscrowStateError}) via
  * {@link requireBalancePayable} unless the booking is locked with an unpaid
  * balance and a not-yet-started appointment; refused (typed
  * {@link NothingToPayError}) when the balance is `"0"`; refused (typed
- * {@link PaymentUnavailableError}) when Horizon offers no path for the
- * pair. Amounts stay integer strings in smallest units end to end.
+ * {@link PaymentUnavailableError}) when Horizon offers no affordable path
+ * for the pair. Amounts stay integer strings in smallest units end to end.
  */
 export async function buildSwapPayment(
   db: Db,
@@ -2133,6 +2206,7 @@ export async function buildSwapPayment(
   const now = deps.now ?? Math.floor(Date.now() / 1000);
   const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
   const findSwapPath = deps.findSwapPath ?? defaultPathFinder();
+  const loadAccount = deps.loadAccount ?? defaultLoadHorizonAccount;
   const sourceAssets = deps.sourceAssets;
   if (!sourceAssets || sourceAssets.length === 0) {
     throw new PaymentUnavailableError(
@@ -2144,7 +2218,6 @@ export async function buildSwapPayment(
   if (booking.balanceAmount === "0") {
     throw new NothingToPayError();
   }
-  const providerAddress = await requireProviderAddress(db, booking);
 
   let usdc: UsdcAsset;
   try {
@@ -2154,14 +2227,39 @@ export async function buildSwapPayment(
       `Could not resolve the anchor's USDC asset to build the swap payment: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  const destinationAsset = new Asset(usdc.code, usdc.issuer);
+
+  const spendable = await loadSpendableAssetBalances(booking.clientWalletAddress, loadAccount);
+  const availableBalances: Record<string, string> = {};
+  for (const entry of spendable) {
+    availableBalances[assetKey(entry.asset)] = entry.available;
+  }
+  // Only assets the account can actually spend count: the reserve and open
+  // offers are already deducted, so an asset with nothing available is never
+  // offered for conversion.
+  const candidates = sourceAssets.filter((asset) => {
+    if (assetKey(asset) === assetKey(destinationAsset)) return false;
+    const available = availableBalances[assetKey(asset)];
+    return available !== undefined && BigInt(available) > 0n;
+  });
+  if (candidates.length === 0) {
+    throw new PaymentUnavailableError(
+      "Your account has no spendable asset that can be converted into USDC for this balance.",
+    );
+  }
 
   let quote: SwapQuote | undefined;
   try {
-    quote = await quoteSwap(findSwapPath, {
-      sourceAssets,
-      destinationAsset: new Asset(usdc.code, usdc.issuer),
-      destinationAmount: booking.balanceAmount,
-    });
+    quote = await quoteSwap(
+      findSwapPath,
+      {
+        sourceAssets: candidates,
+        destinationAsset,
+        destinationAmount: booking.balanceAmount,
+        availableBalances,
+      },
+      { slippageBps: deps.slippageBps, ttlSeconds: deps.ttlSeconds },
+    );
   } catch (error) {
     if (error instanceof PaymentUnavailableError) {
       throw error;
@@ -2172,7 +2270,7 @@ export async function buildSwapPayment(
   }
   if (!quote) {
     throw new PaymentUnavailableError(
-      `No swap path converts the client's held assets into USDC for the booking's balance of ${booking.balanceAmount}.`,
+      `No swap path converts the client's spendable assets into USDC for the booking's balance of ${booking.balanceAmount}.`,
     );
   }
 
@@ -2199,19 +2297,155 @@ export async function buildSwapPayment(
 
   auditedTransaction(db, (tx) => {
     setSwapQuoteSync(tx, bookingId, {
-      path: JSON.stringify(quote.path.map((asset) => ({ code: asset.code, issuer: asset.issuer }))),
+      path: JSON.stringify({
+        sourceAsset: pathAssetView(quote.sourceAsset),
+        path: quote.path.map(pathAssetView),
+      }),
       maxSendAmount: quote.maxSendAmount,
       expiresAt: quote.expiresAt,
+      builtHash: built.txHash,
     });
     auditBookingStep(
       tx,
       bookingId,
       { wallet: clientWalletAddress, role: "client" },
       "build.balance",
-      { detail: { amount: booking.balanceAmount, asset: usdc.code } },
+      { detail: { amount: booking.balanceAmount, asset: usdc.code, operations: ["pathPaymentStrictReceive"] } },
     );
   });
   return { quote, unsignedXdr: built.unsignedXdr };
+}
+
+/**
+ * `GET /bookings/:id/balance/swap/convertible-assets`: lists the assets on
+ * the client's account that can be converted into the booking's missing USDC
+ * balance, with the amount each would need. Native XLM keeps the account's
+ * minimum reserve back and every asset subtracts open-offer selling
+ * liabilities; assets with nothing spendable (including a sponsored account
+ * with zero XLM) are never offered. A single immutable snapshot is returned;
+ * the build route re-quotes and stores the quote the client signs.
+ */
+export async function listConvertibleSwapAssets(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  deps: Omit<BuildSwapPaymentDeps, "sourceAssets"> = {},
+): Promise<ListConvertibleSwapAssetsResult> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
+  const findSwapPath = deps.findSwapPath ?? defaultPathFinder();
+  const loadAccount = deps.loadAccount ?? defaultLoadHorizonAccount;
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  await requireBalancePayable(db, booking, now, "pay it");
+  if (booking.balanceAmount === "0") {
+    throw new NothingToPayError();
+  }
+
+  let usdc: UsdcAsset;
+  try {
+    usdc = await resolveUsdc();
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not resolve the anchor's USDC asset to list convertible assets: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const destinationAsset = new Asset(usdc.code, usdc.issuer);
+  const spendable = await loadSpendableAssetBalances(booking.clientWalletAddress, loadAccount);
+  const assets: ConvertibleSwapAsset[] = [];
+  for (const entry of spendable) {
+    if (assetKey(entry.asset) === assetKey(destinationAsset)) continue;
+    if (BigInt(entry.available) <= 0n) continue;
+    const availableBalances = { [assetKey(entry.asset)]: entry.available };
+    const quote = await quoteSwap(
+      findSwapPath,
+      {
+        sourceAssets: [entry.asset],
+        destinationAsset,
+        destinationAmount: booking.balanceAmount,
+        availableBalances,
+      },
+      { slippageBps: deps.slippageBps, ttlSeconds: deps.ttlSeconds },
+    );
+    if (!quote) continue;
+    assets.push({
+      asset: assetView(quote.sourceAsset),
+      availableBalance: entry.available,
+      requiredAmount: quote.sourceAmount,
+      maxSendAmount: quote.maxSendAmount,
+      path: quote.path.map(pathAssetView),
+      expiresAt: quote.expiresAt,
+    });
+  }
+  return {
+    destinationAsset: { code: usdc.code, issuer: usdc.issuer },
+    destinationAmount: booking.balanceAmount,
+    assets,
+  };
+}
+
+/**
+ * `POST /bookings/:id/balance/swap/submit`: re-checks the balance-payment
+ * preconditions, that a built swap envelope exists, that its quote has not
+ * expired (typed {@link SwapQuoteExpiredError} -- request a new quote), and
+ * that the signed envelope's hash matches the stored `swap_built_hash`, then
+ * relays it through the same pipeline as `submitBalancePayment`. A `FAILED`
+ * ledger result (a path that is no longer available at submission) moves no
+ * funds, clears the stale quote so the client can request a new one, and
+ * surfaces as {@link PaymentFailedError}. On confirmation the balance moves
+ * to `paid_platform` with the transaction hash.
+ */
+export async function submitSwapPayment(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  signedXdr: string,
+  deps: SubmitPaymentDeps = {},
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<SubmitBalancePaymentResult> {
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  await requireBalancePayable(db, booking, now, "pay it");
+  if (!booking.swapBuiltHash || !booking.swapMaxSendAmount || booking.swapExpiresAt === null) {
+    throw new BookingEscrowStateError(`Booking "${bookingId}" has no built balance swap to submit; call buildSwapPayment first`);
+  }
+  if (booking.swapExpiresAt <= now) {
+    auditedTransaction(db, (tx) => clearSwapQuoteSync(tx, bookingId));
+    throw new SwapQuoteExpiredError();
+  }
+  const hash = computeSignedTransactionHash(signedXdr);
+  if (booking.swapBuiltHash.toLowerCase() !== hash) {
+    throw new XdrMismatchError();
+  }
+  let result: { txHash: string };
+  try {
+    result = await submitBalancePaymentTransaction(signedXdr, deps);
+  } catch (error) {
+    if (error instanceof PaymentFailedError) {
+      // The path moved or vanished before the ledger accepted it: no funds
+      // moved, and the client needs a fresh quote to try again.
+      auditedTransaction(db, (tx) => clearSwapQuoteSync(tx, bookingId));
+    }
+    throw error;
+  }
+  const recorded = auditedTransaction(db, (tx) => {
+    const changed = markBalancePaidPlatformSync(tx, bookingId, result.txHash);
+    clearSwapQuoteSync(tx, bookingId);
+    auditBookingStep(
+      tx,
+      bookingId,
+      { wallet: clientWalletAddress, role: "client" },
+      changed ? "balance.paid-platform" : "balance.paid-unrecorded",
+      { txHash: result.txHash, detail: { amount: booking.balanceAmount, asset: "swap" } },
+    );
+    return changed;
+  });
+  if (!recorded) {
+    console.error(
+      `[balance-swap] booking ${bookingId} confirmed on chain (tx ${result.txHash}) but could not be recorded -- ` +
+        "balance_state was no longer \"unpaid\" by the time the write ran",
+    );
+    throw new BalanceAlreadySettledError(bookingId, result.txHash);
+  }
+  return result;
 }
 
 export interface SubmitBalancePaymentResult {

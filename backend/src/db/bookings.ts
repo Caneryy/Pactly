@@ -882,13 +882,28 @@ export function setBalancePaymentBuiltHashSync(db: DbOrTx, id: string, hash: str
 export function setSwapQuoteSync(
   db: DbOrTx,
   id: string,
-  quote: { path: string; maxSendAmount: string; expiresAt: number },
+  quote: { path: string; maxSendAmount: string; expiresAt: number; builtHash: string },
 ): void {
   db.update(bookings)
     .set({
       swapQuotePath: quote.path,
       swapMaxSendAmount: quote.maxSendAmount,
       swapExpiresAt: quote.expiresAt,
+      swapBuiltHash: quote.builtHash,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #257: clears a stale or spent swap quote so the client must request
+ * a fresh quote before signing anything else. */
+export function clearSwapQuoteSync(db: DbOrTx, id: string): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
     })
     .where(eq(bookings.id, id))
     .run();
@@ -911,7 +926,15 @@ export function setSwapQuoteSync(
 export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: string): boolean {
   const result = db
     .update(bookings)
-    .set({ balanceState: "paid_platform", balancePaymentTxHash: txHash, balancePaymentBuiltHash: null })
+    .set({
+      balanceState: "paid_platform",
+      balancePaymentTxHash: txHash,
+      balancePaymentBuiltHash: null,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
   return result.changes > 0;
@@ -932,7 +955,14 @@ export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: stri
 export function markBalancePaidCashIfUnpaidSync(db: DbOrTx, id: string): boolean {
   const result = db
     .update(bookings)
-    .set({ balanceState: "paid_cash", balancePaymentBuiltHash: null })
+    .set({
+      balanceState: "paid_cash",
+      balancePaymentBuiltHash: null,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
   return result.changes > 0;
