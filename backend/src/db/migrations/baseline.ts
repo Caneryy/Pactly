@@ -597,6 +597,9 @@ function addMissingColumns(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_id")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_id TEXT`);
   }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_rail")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_rail TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_status")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_status TEXT`);
   }

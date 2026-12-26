@@ -556,6 +556,11 @@ export const bookings = sqliteTable("bookings", {
    * client opens a local-currency deposit.
    */
   anchorDepositId: text("anchor_deposit_id"),
+  /** Issue #254: which rail opened this deposit -- `"sep6"` (Pactly shows
+   * bank details) or `"sep24"` (the anchor hosts an interactive page).
+   * `null` on rows created before the interactive rail existed; those are
+   * treated as SEP-6. */
+  anchorDepositRail: text("anchor_deposit_rail"),
   anchorDepositStatus: text("anchor_deposit_status"),
   anchorDepositMoreInfoUrl: text("anchor_deposit_more_info_url"),
   anchorDepositBankDetails: text("anchor_deposit_bank_details"),

@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 
-import { ANCHOR_HOME_DOMAIN, RPC_URL, WALLET_INDEXER_URL } from "./src/wallet/endpoints";
+import { ANCHOR_HOME_DOMAIN, ANCHOR_INTERACTIVE_DOMAIN, RPC_URL, WALLET_INDEXER_URL } from "./src/wallet/endpoints";
 
 export const VERCEL_CONFIG_PATH = fileURLToPath(new URL("../vercel.json", import.meta.url));
 
@@ -18,6 +18,8 @@ export interface PolicyInput {
   indexerUrl?: string;
   /** A bare domain, as in the backend's `ANCHOR_HOME_DOMAIN`. */
   anchorHomeDomain?: string;
+  /** Issue #254: the SEP-24 interactive page's host, when it differs. */
+  anchorInteractiveDomain?: string;
   /** `'sha256-…'` sources for inline scripts the build produces. */
   scriptHashes?: string[];
 }
@@ -26,6 +28,7 @@ export function buildPolicy(input: PolicyInput = {}): string {
   const hosts = [
     input.rpcUrl ?? RPC_URL,
     `https://${input.anchorHomeDomain ?? ANCHOR_HOME_DOMAIN}`,
+    `https://${input.anchorInteractiveDomain ?? ANCHOR_INTERACTIVE_DOMAIN}`,
     input.indexerUrl ?? WALLET_INDEXER_URL,
   ].map((url) => new URL(url).origin);
   return [
@@ -99,7 +102,11 @@ export function cspGuard(): Plugin {
         );
         if (pages.length === 0) this.error("[csp] the build produced no HTML page to check");
         const anchorHomeDomain = process.env.ANCHOR_HOME_DOMAIN?.trim() || undefined;
-        const problems = policyProblems(deployedPolicy(readFileSync(VERCEL_CONFIG_PATH, "utf8")), pages, { anchorHomeDomain });
+        const anchorInteractiveDomain = process.env.ANCHOR_INTERACTIVE_DOMAIN?.trim() || undefined;
+        const problems = policyProblems(deployedPolicy(readFileSync(VERCEL_CONFIG_PATH, "utf8")), pages, {
+          anchorHomeDomain,
+          anchorInteractiveDomain,
+        });
         if (problems.length > 0) this.error(`[csp] ${problems.join("\n[csp] ")}`);
       },
     },
