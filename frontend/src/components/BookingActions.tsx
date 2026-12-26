@@ -226,6 +226,9 @@ export function BalanceSwapPanel({
           <p>
             You send at most {smallestUnitToDecimalInput(preview.quote.maxSendAmount)} {preview.quote.sourceAsset.code} and receive the full balance of {balanceLabel} in USDC.
           </p>
+          <p>
+            The USDC arrives in your own account. Use Pay balance afterwards to pay the shop.
+          </p>
           {preview.quote.path.length > 0 && (
             <p>
               Route: {preview.quote.sourceAsset.code} → {preview.quote.path.map((hop) => hop.code).join(" → ")} → {preview.quote.destinationAsset.code}
@@ -570,7 +573,7 @@ export function BookingActions({
         setSwapPreview(undefined);
         setSwapPanelOpen(false);
         setSwapAssets(undefined);
-        setNotice({ text: "Balance paid by swap." });
+        setNotice({ text: "Swap complete. You now hold the USDC -- pay the balance to finish." });
         onActionSubmitted?.();
       } else if (result.failure.failureClass === "session-expired") {
         onUnauthorized?.();

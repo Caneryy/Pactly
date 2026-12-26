@@ -938,7 +938,7 @@ test("POST /bookings/:id/balance/swap gives 409 BOOKING_STATE when the booking i
   }
 });
 
-test("POST /bookings/:id/balance/swap/submit confirms the swap and marks the balance paid_platform", async () => {
+test("POST /bookings/:id/balance/swap/submit confirms the swap and leaves the balance unpaid", async () => {
   const result = openTestDatabase();
   try {
     const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
@@ -968,8 +968,9 @@ test("POST /bookings/:id/balance/swap/submit confirms the swap and marks the bal
     assert.equal(submitBody.txHash, "swapcafe");
 
     const row = await getBookingById(result.db, bookingId);
-    assert.equal(row?.balanceState, "paid_platform");
-    assert.equal(row?.balancePaymentTxHash, "swapcafe");
+    // The swap pays the client's own account, so the provider is still owed.
+    assert.equal(row?.balanceState, "unpaid");
+    assert.equal(row?.balancePaymentTxHash, null);
     assert.equal(row?.swapBuiltHash, null, "spent quote is cleared");
   } finally {
     closeDatabase(result);

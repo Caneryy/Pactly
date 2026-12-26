@@ -2465,8 +2465,9 @@ export async function listConvertibleSwapAssets(
  * relays it through the same pipeline as `submitBalancePayment`. A `FAILED`
  * ledger result (a path that is no longer available at submission) moves no
  * funds, clears the stale quote so the client can request a new one, and
- * surfaces as {@link PaymentFailedError}. On confirmation the balance moves
- * to `paid_platform` with the transaction hash.
+ * surfaces as {@link PaymentFailedError}. A confirmed swap only converts the
+ * client's own asset into USDC on the client's own account: the balance
+ * stays `unpaid` and is paid to the provider by the normal balance payment.
  */
 export async function submitSwapPayment(
   db: Db,
@@ -2500,25 +2501,19 @@ export async function submitSwapPayment(
     }
     throw error;
   }
-  const recorded = auditedTransaction(db, (tx) => {
-    const changed = markBalancePaidPlatformSync(tx, bookingId, result.txHash);
+  // The swap pays the client's own account, never the provider: it only
+  // leaves the client holding the USDC. The balance stays "unpaid" until the
+  // normal balance payment to the provider is confirmed.
+  auditedTransaction(db, (tx) => {
     clearSwapQuoteSync(tx, bookingId);
     auditBookingStep(
       tx,
       bookingId,
       { wallet: clientWalletAddress, role: "client" },
-      changed ? "balance.paid-platform" : "balance.paid-unrecorded",
-      { txHash: result.txHash, detail: { amount: booking.balanceAmount, asset: "swap" } },
+      "chain.balance-swap",
+      { txHash: result.txHash, detail: { amount: booking.balanceAmount, asset: "swap", operations: ["pathPaymentStrictReceive"] } },
     );
-    return changed;
   });
-  if (!recorded) {
-    console.error(
-      `[balance-swap] booking ${bookingId} confirmed on chain (tx ${result.txHash}) but could not be recorded -- ` +
-        "balance_state was no longer \"unpaid\" by the time the write ran",
-    );
-    throw new BalanceAlreadySettledError(bookingId, result.txHash);
-  }
   return result;
 }
 
