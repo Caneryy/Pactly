@@ -636,11 +636,11 @@ export async function submitLocalDepositIdentity(
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
   await submitCustomerFields({ token, account: walletAddress, fields }, { fetchImpl: deps.fetchImpl });
 
-  // Re-check through ensureSep12Approved inside openAgainstAnchor: only an
-  // ACCEPTED customer opens a deposit; NEEDS_INFO returns the updated form,
-  // and PENDING/PROCESSING/REJECTED/unknown never proceed.
-  const rail = await selectDepositRail(deps.fetchImpl, deps.rail ?? config.anchorDepositRail);
-  return openAgainstAnchor(db, booking, walletAddress, deps, rail);
+  // Resume through the ordinary open path so every guard still applies: an
+  // already-open transfer is returned rather than replaced, limits and the
+  // trustline are checked, and only an ACCEPTED customer opens a deposit
+  // (NEEDS_INFO returns the updated form; anything else never proceeds).
+  return openLocalDeposit(db, bookingId, walletAddress, deps);
 }
 
 export async function submitLocalDepositTrustline(

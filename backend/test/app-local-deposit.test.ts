@@ -897,6 +897,61 @@ test("POST /bookings/:id/deposit/local/identity pauses when NEEDS_INFO, then res
   }
 });
 
+test("POST /bookings/:id/deposit/local/identity never opens a second transfer or skips the trustline check", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12CustomerStatus: "NEEDS_INFO",
+      sep12CustomerFields: [{ id: "full_name", type: "text", description: "Full name", required: true }],
+      sep12CustomerExisting: {},
+      sep12SubmitCalls: [],
+    };
+    let trustline = false;
+    const app = createApp(result.db, {
+      localDepositDeps: {
+        fetchImpl: makeRouter(anchorServer, state),
+        hasTrustline: async () => trustline,
+        buildTrustline: { getAccount: async (publicKey) => new Account(publicKey, "0") },
+      },
+    });
+    const submit = async () =>
+      app.request(`/bookings/${hold.bookingId}/deposit/local/identity`, {
+        method: "POST",
+        headers: { ...(await authHeader(client)), "content-type": "application/json" },
+        body: JSON.stringify({ fields: { full_name: "Jane Doe" } }),
+      });
+
+    // No trustline yet: the identity submit must not open a transfer.
+    const noTrustline = await submit();
+    assert.equal(noTrustline.status, 200);
+    assert.equal(((await noTrustline.json()) as { needsTrustline?: boolean }).needsTrustline, true);
+    assert.equal(state.depositCalls, 0);
+
+    // With the trustline the transfer opens once...
+    trustline = true;
+    state.sep12CustomerStatus = "NEEDS_INFO";
+    const first = await submit();
+    assert.equal(first.status, 200);
+    assert.equal(state.depositCalls, 1);
+
+    // ...and a repeated identity submit returns it instead of opening another.
+    state.sep12CustomerStatus = "NEEDS_INFO";
+    const second = await submit();
+    assert.equal(second.status, 200);
+    assert.equal(state.depositCalls, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
 test("POST /bookings/:id/deposit/local/identity returns 404 for a wallet that is not this booking's client", async () => {
   resetCaches();
   const result = openTestDatabase();
