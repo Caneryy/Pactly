@@ -33,6 +33,7 @@ import { outboundFetch } from "../http/outbound.js";
 import { AnchorQuoteUnavailableError, AnchorQuoteUnsupportedError } from "./errors.js";
 import { discoverAnchorSepEndpoints } from "./stellar-toml.js";
 import { resolveUsdcAsset } from "./usdc.js";
+import type { AnchorCacheStore } from "../cache/store.js";
 
 const PRICE_CACHE_TTL_MS = 60_000;
 /** A quote that carries no age of its own is honoured for one minute -- the
@@ -136,12 +137,27 @@ interface Sep38InfoAsset {
  * reached or its `stellar.toml`/`sep38/info` do not parse, and
  * {@link AnchorQuoteUnsupportedError} if the anchor simply does not offer
  * this pair. */
-async function resolveQuoteConfig(fetchImpl: Sep38FetchLike, forceRefresh: boolean): Promise<AnchorQuoteConfig> {
+async function resolveQuoteConfig(
+  fetchImpl: Sep38FetchLike,
+  forceRefresh: boolean,
+  store?: AnchorCacheStore,
+): Promise<AnchorQuoteConfig> {
   if (cachedConfig && !forceRefresh) {
     return cachedConfig;
   }
 
   const homeDomain = config.anchorHomeDomain;
+  const configKey = `sep38:config:${homeDomain}`;
+
+  // Try the DB-backed store first (skip module cache when a store is present).
+  if (store && !forceRefresh) {
+    const lookup = store.lookup(configKey, Date.now());
+    if (lookup && !lookup.stale) {
+      cachedConfig = JSON.parse(lookup.value) as AnchorQuoteConfig;
+      return cachedConfig;
+    }
+  }
+
   let endpoints;
   let usdc;
   try {
@@ -206,15 +222,20 @@ async function resolveQuoteConfig(fetchImpl: Sep38FetchLike, forceRefresh: boole
   }
   const decimals = configuredDecimals ?? DEFAULT_FIAT_DECIMALS;
 
-  cachedConfig = { quoteServer: endpoints.quoteServer, sellAsset, buyAsset, assetCode: usdc.code, currency, decimals };
-  return cachedConfig;
+  const configValue = { quoteServer: endpoints.quoteServer, sellAsset, buyAsset, assetCode: usdc.code, currency, decimals };
+  cachedConfig = configValue;
+  if (store) {
+    store.store(configKey, JSON.stringify(configValue), 10 * 60_000, 24 * 60_000, Date.now());
+  }
+  return configValue;
 }
 
 /** Test-only: clears both the config and price caches so each test starts
  * fresh. */
-export function resetSep38CacheForTests(): void {
+export function resetSep38CacheForTests(store?: AnchorCacheStore): void {
   cachedConfig = undefined;
   priceCache.clear();
+  if (store) store.invalidatePrefix(`sep38:config:`);
 }
 
 /** Renders an integer smallest-unit amount as the plain decimal string
@@ -305,6 +326,8 @@ export interface FetchIndicativePriceOptions {
   /** Bypasses (and, on success, refreshes) both caches -- a test's own
    * concern; the real caller never sets this. */
   forceRefresh?: boolean;
+  /** DB-backed cache store for the resolved quote config. */
+  store?: AnchorCacheStore;
 }
 
 export interface IndicativePrice {
@@ -351,7 +374,7 @@ export async function fetchIndicativePrice(
   const nowMs = options.now ? options.now() : Date.now();
   const amountUnits = BigInt(amount);
 
-  const cfg = await resolveQuoteConfig(fetchImpl, options.forceRefresh ?? false);
+  const cfg = await resolveQuoteConfig(fetchImpl, options.forceRefresh ?? false, options.store);
 
   const cacheRoundingUnit = 10n ** BigInt(SMALLEST_UNIT_DECIMALS - cfg.decimals);
   const roundedAmount = (amountUnits / cacheRoundingUnit) * cacheRoundingUnit;

@@ -9,7 +9,7 @@
  * `db/escrowDisputeResolutions.ts`, which records the *admin's* later
  * decision, never the dispute's own opening.
  */
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
 import { escrowDisputeOpenings, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "./schema.js";
@@ -31,6 +31,9 @@ export interface NewEscrowDisputeOpening {
   evidenceHash?: string;
   /** UTC epoch seconds. */
   openedAt: number;
+  /** Issue #247: UTC epoch seconds when the reconciler confirmed the chain's
+   * `disputed` action. `undefined`/`null` while the opening is pending. */
+  confirmedAt?: number;
 }
 
 /** Records one booking's dispute opening, replacing whichever one (if any)
@@ -42,7 +45,12 @@ export interface NewEscrowDisputeOpening {
  * before this is ever called. Does not overwrite `withdrawnAt` if already set. */
 export function recordEscrowDisputeOpeningSync(db: DbOrTx, values: NewEscrowDisputeOpening): void {
   db.insert(escrowDisputeOpenings)
-    .values({ ...values, suggestedOutcome: values.suggestedOutcome ?? null, withdrawnAt: null })
+    .values({
+      ...values,
+      suggestedOutcome: values.suggestedOutcome ?? null,
+      withdrawnAt: null,
+      confirmedAt: values.confirmedAt ?? null,
+    })
     .onConflictDoUpdate({
       target: escrowDisputeOpenings.bookingId,
       set: {
@@ -56,6 +64,7 @@ export function recordEscrowDisputeOpeningSync(db: DbOrTx, values: NewEscrowDisp
         evidenceHash: values.evidenceHash ?? null,
         openedAt: values.openedAt,
         withdrawnAt: null,
+        confirmedAt: values.confirmedAt ?? null,
       },
     })
     .run();
@@ -84,4 +93,22 @@ export async function getEscrowDisputeOpeningsForBookings(db: Db, bookingIds: st
   if (bookingIds.length === 0) return new Map();
   const rows = await db.select().from(escrowDisputeOpenings).where(inArray(escrowDisputeOpenings.bookingId, bookingIds));
   return new Map(rows.map((row) => [row.bookingId, row]));
+}
+
+/** Issue #247: marks one already-written opening confirmed once the
+ * reconciler has seen the chain's `disputed` action. Only a row that names
+ * the same contract is touched; `true` when it was still unconfirmed. */
+export function confirmEscrowDisputeOpeningSync(db: DbOrTx, bookingId: string, contractId: string, now: number): boolean {
+  const result = db
+    .update(escrowDisputeOpenings)
+    .set({ confirmedAt: now })
+    .where(
+      and(
+        eq(escrowDisputeOpenings.bookingId, bookingId),
+        eq(escrowDisputeOpenings.contractId, contractId),
+        isNull(escrowDisputeOpenings.confirmedAt),
+      ),
+    )
+    .run();
+  return result.changes > 0;
 }

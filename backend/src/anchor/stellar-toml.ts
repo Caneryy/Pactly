@@ -14,6 +14,7 @@ import { parse } from "smol-toml";
 
 import { outboundFetch } from "../http/outbound.js";
 import { AnchorDiscoveryError } from "./errors.js";
+import type { AnchorCacheStore } from "../cache/store.js";
 
 const STELLAR_TOML_PATH = "/.well-known/stellar.toml";
 
@@ -144,11 +145,28 @@ export function parseSepEndpoints(tomlBody: string, homeDomain: string): AnchorS
 }
 
 /** Fetches and parses `homeDomain`'s `stellar.toml` in one call -- the
- * entry point `../services/auth.ts` uses. */
+ * entry point `../services/auth.ts` uses. Results are cached in the DB
+ * when a store is supplied so a restarted server doesn't re-discover on
+ * every request. */
 export async function discoverAnchorSepEndpoints(
   homeDomain: string,
   fetchImpl: FetchLike = defaultFetch,
+  store?: AnchorCacheStore,
 ): Promise<AnchorSepEndpoints> {
+  const tomlKey = `stellar-toml:${homeDomain}`;
+  const nowMs = Date.now();
+
+  if (store) {
+    const lookup = store.lookup(tomlKey, nowMs);
+    if (lookup && !lookup.stale) {
+      return JSON.parse(lookup.value) as AnchorSepEndpoints;
+    }
+  }
+
   const body = await fetchAnchorToml(homeDomain, fetchImpl);
-  return parseSepEndpoints(body, homeDomain);
+  const endpoints = parseSepEndpoints(body, homeDomain);
+  if (store) {
+    store.store(tomlKey, JSON.stringify(endpoints), 10 * 60_000, 24 * 60_000, nowMs);
+  }
+  return endpoints;
 }

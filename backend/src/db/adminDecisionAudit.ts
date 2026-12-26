@@ -35,7 +35,15 @@ export function insertAdminDecisionAuditSync(db: DbOrTx, values: NewAdminDecisio
     actorWallet: values.adminWallet,
     role: "admin",
     action: `admin.${values.action}`,
-    target: { type: values.action === "resolve-dispute" ? "booking" : "application", id: values.targetId },
+    target: {
+      type:
+        values.action === "resolve-dispute"
+          ? "booking"
+          : values.action === "acknowledge-anomaly"
+            ? "anomaly"
+            : "application",
+      id: values.targetId,
+    },
     detail: { decisionId: id, ...(values.reason === null ? {} : { reasonHash: computeReasonHash(id, values.reason) }) },
     createdAt: values.decidedAt,
   });

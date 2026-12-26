@@ -610,6 +610,11 @@ export const bookings = sqliteTable("bookings", {
    * count -- set when a dispute whose reason is `provider-cancel` is first
    * recorded. A client's cancelling never sets it. */
   providerCancellationCountedAt: integer("provider_cancellation_counted_at"),
+  /** Issue #246: UTC epoch seconds when the reconciler confirmed funding for
+   * this booking while another booking already held its slot. A conflicted
+   * booking is left out of the shop's schedule and listed in the admin
+   * queue instead. `null` for every ordinary booking. */
+  conflictedAt: integer("conflicted_at"),
 
   /**
    * Story: Mark client arrived -- the shop marks when a client walks in for
@@ -958,7 +963,12 @@ export const escrowReconcilerWatermarks = sqliteTable("escrow_reconciler_waterma
   updatedAt: integer("updated_at").notNull(),
 });
 
-export const DISPUTE_OUTCOMES = ["refund-client", "pay-provider"] as const;
+/** Issue #245: `"split"` pays part of the deposit to each side; the two
+ * amounts live on `escrowDisputeResolutions` below and must sum to the
+ * deposit. A split is recorded as the existing `released` escrow state: the
+ * provider received a share, so it follows the released rules everywhere
+ * `TERMINAL_ESCROW_STATES` is used. */
+export const DISPUTE_OUTCOMES = ["refund-client", "pay-provider", "split"] as const;
 export type DisputeOutcome = (typeof DISPUTE_OUTCOMES)[number];
 
 /**
@@ -977,6 +987,10 @@ export const escrowDisputeResolutions = sqliteTable("escrow_dispute_resolutions"
   bookingId: text("booking_id").primaryKey(),
   contractId: text("contract_id").notNull(),
   outcome: text("outcome", { enum: DISPUTE_OUTCOMES }).notNull(),
+  /** Issue #245: the two sides of a `"split"` decision, as integer strings
+   * in smallest units. Both `null` for the two full-amount outcomes. */
+  clientAmount: text("client_amount"),
+  providerAmount: text("provider_amount"),
   /** The unsigned resolve-dispute transaction's own hash -- the hash the
    * signed transaction lands with once submitted, so this row names exactly
    * the allocation Pactly signed. */
@@ -1093,6 +1107,7 @@ export const ADMIN_DECISION_ACTIONS = [
   "reconcile-booking",
   "recheck-submission",
   "release-hold",
+  /** Issue #248: an admin acknowledges an open escrow anomaly with a note. */
   "acknowledge-anomaly",
 ] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
@@ -1116,7 +1131,7 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
 export const AUDIT_ROLES = ["client", "provider", "admin", "server", "system"] as const;
 export type AuditRole = (typeof AUDIT_ROLES)[number];
 
-export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category"] as const;
+export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category", "anomaly"] as const;
 export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
 
 /** Every step that moves money, and every admin action, as one hash chain
@@ -1172,7 +1187,58 @@ export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   /** UTC epoch seconds when the dispute was withdrawn by its opener. Null
    * while the dispute is still open. */
   withdrawnAt: integer("withdrawn_at"),
+  /** Issue #247: UTC epoch seconds when the reconciler saw the `disputed`
+   * lifecycle action on chain. `null` means the opening is not yet
+   * confirmed -- it is only ever written by the reconciler, never by the
+   * submit call. */
+  confirmedAt: integer("confirmed_at"),
 });
+
+/** Issue #248: one row per escrow and anomaly kind, so a mismatch the
+ * reconciler keeps seeing is stored once (with a count, first/last seen and
+ * the ledger sequence) instead of logged every 15 seconds. Resolved rows are
+ * kept with a timestamp, never deleted. */
+export const escrowAnomalies = sqliteTable(
+  "escrow_anomalies",
+  {
+    id: text("id").primaryKey(),
+    bookingId: text("booking_id"),
+    contractId: text("contract_id").notNull(),
+    /** One of `ESCROW_ANOMALY_KINDS` (`../escrow/anomalyKinds.ts`). */
+    kind: text("kind").notNull(),
+    reason: text("reason").notNull(),
+    ledgerSeq: text("ledger_seq"),
+    occurrences: integer("occurrences").notNull().default(1),
+    /** UTC epoch milliseconds. */
+    firstSeenAt: integer("first_seen_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+    resolvedAt: integer("resolved_at"),
+    acknowledgedAt: integer("acknowledged_at"),
+    acknowledgedBy: text("acknowledged_by"),
+    note: text("note"),
+  },
+  (table) => [
+    uniqueIndex("idx_escrow_anomalies_contract_kind").on(table.contractId, table.kind),
+    index("idx_escrow_anomalies_open").on(table.resolvedAt, table.lastSeenAt),
+  ],
+);
+
+/** Issue #246: a persisted report of two bookings sharing one slot, so a
+ * restart neither repeats nor loses the report (replaces the in-memory
+ * `loggedConflictPairs` set). */
+export const slotConflictReports = sqliteTable(
+  "slot_conflict_reports",
+  {
+    id: text("id").primaryKey(),
+    slotId: text("slot_id").notNull(),
+    bookingIdA: text("booking_id_a").notNull(),
+    bookingIdB: text("booking_id_b").notNull(),
+    /** UTC epoch seconds. */
+    firstSeenAt: integer("first_seen_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+  },
+  (table) => [uniqueIndex("idx_slot_conflict_reports_pair").on(table.slotId, table.bookingIdA, table.bookingIdB)],
+);
 
 /**
  * Story: saved shops (#73) - a client's personal list of shops they want to
@@ -1483,3 +1549,17 @@ export const emailNotices = sqliteTable("email_notices", {
   index("idx_email_notices_wallet").on(table.walletAddress),
 ]);
 export type EmailNoticeRow = typeof emailNotices.$inferSelect;
+
+/** Issue #259: keyed cache entries for anchor discovery and price data
+ * (rate, SEP-38 config, SEP-6 limits, stellar.toml, USDC asset). Each row
+ * holds a JSON-serialised value plus its fetch timestamp, freshness period
+ * and max-stale window. Written and read through `backend/src/cache/store.ts`
+ * rather than directly through Drizzle -- declared here so the schema stays
+ * in sync with `migrations.ts`. */
+export const cacheEntries = sqliteTable("cache_entries", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  fetchedAtMs: integer("fetched_at_ms").notNull(),
+  freshForMs: integer("fresh_for_ms").notNull(),
+  maxStaleMs: integer("max_stale_ms").notNull(),
+});

@@ -7,11 +7,13 @@
 import { config } from "../config.js";
 import {
   AmountOutOfRangeError,
+  AnchorKycError,
   AnchorQuoteUnavailableError,
   AnchorUnavailableError,
   AnchorQuoteUnsupportedError,
   QuoteMismatchError,
   QuoteStaleError,
+  Sep12NeedsInfoError,
 } from "../anchor/errors.js";
 import { type AnchorFetchLike } from "../anchor/http.js";
 import {
@@ -29,7 +31,11 @@ import {
   openSep24Deposit,
 } from "../anchor/sep24.js";
 import { discoverAnchorSepEndpoints } from "../anchor/stellar-toml.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  ensureSep12Approved,
+  submitCustomerFields,
+  type Sep12Field,
+} from "../anchor/sep12.js";
 import {
   DEFAULT_QUOTE_MAX_AGE_SECONDS,
   fetchIndicativePrice,
@@ -359,7 +365,8 @@ export async function completeBookingAnchorAuth(
 
 export type OpenLocalDepositResult =
   | { needsTrustline: true; unsignedXdr: string }
-  | ({ needsTrustline?: false } & LocalDepositView);
+  | ({ needsTrustline?: false } & LocalDepositView)
+  | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> };
 
 async function enforceLimits(
   depositAmount: string,
@@ -473,10 +480,22 @@ async function openAgainstAnchor(
   deps: LocalDepositDeps,
   rail: LocalDepositRail,
   confirmedTryAmount?: string,
-): Promise<LocalDepositView> {
+): Promise<LocalDepositView | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> }> {
   const nowMs = deps.now?.() ?? Date.now();
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+
+  // Issue #258: only an ACCEPTED customer may open a deposit. The anchor
+  // client still allows the sandbox's minimal account registration, but
+  // PENDING, PROCESSING, REJECTED and unknown statuses never proceed.
+  try {
+    await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  } catch (error) {
+    if (error instanceof Sep12NeedsInfoError) {
+      return { needsIdentity: true, fields: error.fields, existing: error.existing };
+    }
+    throw error;
+  }
+
   const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
   const localAmount = toConfiguredDecimalPlaces(quote.fiat.amount, quote.fiat.decimals);
   if (rail === "sep24") {
@@ -595,6 +614,33 @@ export async function retryFailedDeposit(
     throw new BookingEscrowStateError("Deposit is not in a failed state and cannot be retried.");
   }
   return startAnchorDeposit(db, booking, walletAddress, deps, nowSeconds);
+}
+
+/** Issue #258: submits SEP-12 identity field values for a deposit and,
+ * once the anchor approves them, proceeds to open the deposit
+ * (automatic resume on approval). If the anchor still needs information,
+ * returns the updated field set so the client can correct and resubmit.
+ */
+export async function submitLocalDepositIdentity(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  fields: Record<string, string>,
+  deps: LocalDepositDeps = {},
+): Promise<OpenLocalDepositResult> {
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const booking = await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
+  if (booking.escrowState !== null) {
+    throw new BookingEscrowStateError("This booking's deposit is already locked.");
+  }
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  await submitCustomerFields({ token, account: walletAddress, fields }, { fetchImpl: deps.fetchImpl });
+
+  // Resume through the ordinary open path so every guard still applies: an
+  // already-open transfer is returned rather than replaced, limits and the
+  // trustline are checked, and only an ACCEPTED customer opens a deposit
+  // (NEEDS_INFO returns the updated form; anything else never proceeds).
+  return openLocalDeposit(db, bookingId, walletAddress, deps);
 }
 
 export async function submitLocalDepositTrustline(

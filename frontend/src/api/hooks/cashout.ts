@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "../client";
+import { apiDelete, apiGet, apiPost, apiPostNeedsIdentity, apiPut, ApiError } from "../client";
 import { queryKeys, STALE_TIMES, pollWhile } from "../keys";
 import { applyMutationInvalidations } from "../mutations";
 import type * as T from "../types";
@@ -34,6 +34,7 @@ type ResolveDisputeResponse = T.ResolveDisputeResponse;
 type SubmitResponse = T.SubmitResponse;
 type SuggestResponse = T.SuggestResponse;
 type AnchorChallengeResponse = T.AnchorChallengeResponse;
+type CustomerIdentityResult = T.CustomerIdentityResult;
 type LocalDepositView = T.LocalDepositView;
 type OpenLocalDepositResponse = T.OpenLocalDepositResponse;
 type AdminApplicationsResponse = T.AdminApplicationsResponse;
@@ -56,6 +57,7 @@ type ProviderProfileEditInput = T.ProviderProfileEditInput;
 type CashOutBalance = T.CashOutBalance;
 type CashOutsResponse = T.CashOutsResponse;
 type StartCashOutResponse = T.StartCashOutResponse;
+type StartCashOutIdentityResult = T.StartCashOutIdentityResult;
 type CashOutView = T.CashOutView;
 type DepositWeekTotals = T.DepositWeekTotals;
 type VerifiedSessionsResponse = T.VerifiedSessionsResponse;
@@ -91,8 +93,8 @@ export function verifyCashOutAnchorChallenge(signedXdr: string, session: Session
   return apiPost<{ ok: true }>("/me/provider/anchor/verify", { signedXdr }, session.token);
 }
 
-export function startCashOut(amount: string, session: Session): Promise<StartCashOutResponse> {
-  return apiPost<StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
+export function startCashOut(amount: string, session: Session): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
+  return apiPostNeedsIdentity<StartCashOutIdentityResult | StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
 }
 
 export function submitCashOut(cashOutId: string, signedXdr: string, session: Session): Promise<CashOutView> {
@@ -101,4 +103,24 @@ export function submitCashOut(cashOutId: string, signedXdr: string, session: Ses
 
 export function getCashOut(cashOutId: string, session: Session): Promise<CashOutView> {
   return apiGet<CashOutView>(`/me/provider/cash-out/${encodeURIComponent(cashOutId)}`, session.token);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields for provider cash-out.
+// ---------------------------------------------------------------------------
+
+export function getCashOutIdentity(session: Session): Promise<CustomerIdentityResult> {
+  return apiGet<CustomerIdentityResult>("/me/provider/cash-out/identity", session.token);
+}
+
+export function submitCashOutIdentity(
+  amount: string,
+  fields: Record<string, string>,
+  session: Session,
+): Promise<StartCashOutIdentityResult | StartCashOutResponse> {
+  return apiPostNeedsIdentity<StartCashOutIdentityResult | StartCashOutResponse>(
+    "/me/provider/cash-out/identity",
+    { amount, fields },
+    session.token,
+  );
 }

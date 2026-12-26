@@ -4,7 +4,8 @@ import { Link } from "react-router";
 import { ScalesIcon } from "@phosphor-icons/react";
 
 import { ApiError } from "../../api/client";
-import { resolveDispute, submitSignedTransaction, useAdminDisputes } from "../../api/hooks";
+import { resolveDispute, submitSignedTransaction, useAdminDisputes, useTryRate } from "../../api/hooks";
+import { splitTryToAmounts } from "../../lib/splitResolution";
 import { PageMasthead } from "../../components/PageMasthead";
 import { displayAnswer } from "../../lib/intakeAnswers";
 import { TryAmount } from "../../components/TryAmount";
@@ -32,6 +33,7 @@ const OPENER_ROLE_LABEL: Record<"client" | "provider", string> = {
 const SUGGESTED_OUTCOME_LABEL: Record<DisputeOutcome, string> = {
   "refund-client": "Refund the client in full",
   "pay-provider": "Pay the full deposit to the provider",
+  split: "Split the deposit between the client and the provider",
 };
 
 /** One open dispute's own row: who opened it (and which role), why, the
@@ -54,6 +56,10 @@ function DisputeRow({
   const [busy, setBusy] = useState<DisputeOutcome | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
   const [hashCopied, setHashCopied] = useState(false);
+  const [showSplit, setShowSplit] = useState(false);
+  const [clientTry, setClientTry] = useState("");
+  const [providerTry, setProviderTry] = useState("");
+  const { rate } = useTryRate();
   const resolvePending = dispute.pendingAction === "resolve";
 
   // Issue #131: an evidence hash is a stored value, never fetched or
@@ -70,7 +76,7 @@ function DisputeRow({
     }
   }
 
-  async function resolve(outcome: DisputeOutcome): Promise<void> {
+  async function resolve(outcome: DisputeOutcome, split?: { clientAmount: string; providerAmount: string }): Promise<void> {
     setBusy(outcome);
     setError(undefined);
     try {
@@ -78,7 +84,7 @@ function DisputeRow({
         action: "resolve dispute",
         assertionScope: () => assertMoneyAction(session),
         build: async (assertionToken) => {
-          const built = await resolveDispute(dispute.bookingId, outcome, session, assertionToken!);
+          const built = await resolveDispute(dispute.bookingId, outcome, session, assertionToken!, split);
           return { unsignedXdr: built.unsignedXdr };
         },
         sign: (unsignedXdr, assertionToken) => signXdr(unsignedXdr, session.walletAddress, assertionToken),
@@ -168,6 +174,48 @@ function DisputeRow({
           </button>
           <button type="button" className="button-primary" disabled={busy !== undefined} onClick={() => void resolve("pay-provider")}>
             {busy === "pay-provider" ? "Signing…" : "Pay the provider"}
+          </button>
+          <button type="button" className="button-ghost" disabled={busy !== undefined} onClick={() => setShowSplit((open) => !open)}>
+            {showSplit ? "Hide split" : "Split the deposit"}
+          </button>
+        </div>
+      )}
+      {!resolvePending && showSplit && (
+        <div className="booking-card__actions">
+          <label>
+            To the client (lira)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={clientTry}
+              onChange={(event) => setClientTry(event.target.value)}
+              aria-label="Amount to the client in lira"
+            />
+          </label>
+          <label>
+            To the provider (lira)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={providerTry}
+              onChange={(event) => setProviderTry(event.target.value)}
+              aria-label="Amount to the provider in lira"
+            />
+          </label>
+          <button
+            type="button"
+            className="button-primary"
+            disabled={busy !== undefined}
+            onClick={() => {
+              const converted = splitTryToAmounts(dispute.amount.amount, clientTry, providerTry, rate);
+              if (!converted.ok) {
+                setError(converted.error);
+                return;
+              }
+              void resolve("split", converted.amounts);
+            }}
+          >
+            {busy === "split" ? "Signing…" : "Resolve with this split"}
           </button>
         </div>
       )}
@@ -269,6 +317,7 @@ export function ResolutionsPage() {
   }
 
   const disputes = disputesQuery.data?.disputes ?? [];
+  const pendingDisputes = disputesQuery.data?.pending ?? [];
 
   return (
     <div className="page">
@@ -289,6 +338,15 @@ export function ResolutionsPage() {
       {disputes.length === 0 && (
         <div className="banner" role="status">
           <p>No open disputes.</p>
+        </div>
+      )}
+
+      {pendingDisputes.length > 0 && (
+        <div className="banner" role="status">
+          <p>
+            {pendingDisputes.length} submitted dispute{pendingDisputes.length === 1 ? " is" : "s are"} waiting for the network to
+            confirm: {pendingDisputes.map((item) => item.bookingId).join(", ")}
+          </p>
         </div>
       )}
 

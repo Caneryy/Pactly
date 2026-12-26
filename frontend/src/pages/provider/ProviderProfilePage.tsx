@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSession } from "../../session/SessionProvider";
 import { Link, useParams, useSearchParams } from "react-router";
 
@@ -46,6 +46,12 @@ export function ProviderProfilePage() {
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
 
   const isSaved = savedData?.isSaved ?? false;
+
+  // Issue #361: the tab title carries the shop's name once it is known.
+  const shopName = profile?.displayName;
+  useEffect(() => {
+    if (shopName) document.title = `${shopName} · Pactly`;
+  }, [shopName]);
 
   const [showReportDialog, setShowReportDialog] = useState(false);
   const [reportReason, setReportReason] = useState("");

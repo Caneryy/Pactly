@@ -338,7 +338,13 @@ export interface BookingView {
   /** `null` until the reconciler confirms it -- the UI only ever shows
    * "locked" from here, never from a lock/fund/submit response. */
   escrowState: "locked" | "released" | "refunded" | null;
-  lifecycle: { contractId?: string; action?: EscrowLifecycleAction; outcome?: "refund-client" | "pay-provider" };
+  lifecycle: { contractId?: string; action?: EscrowLifecycleAction; outcome?: DisputeOutcome };
+  /** Issue #245: the recorded decision, with each side's amount for a split. */
+  resolution: { outcome: DisputeOutcome; clientAmount?: string; providerAmount?: string } | null;
+  /** Issue #248: an open anomaly means the chain state cannot be confirmed. */
+  chainStateUnconfirmed: boolean;
+  /** Issue #246: set when this booking funded while another held its slot. */
+  conflictedAt: number | null;
   pendingAction: PendingActionKind;
   holdExpiresAt: number | null;
   /** `"shop-closed-date"` only when the shop closed this date and released
@@ -414,7 +420,7 @@ export type BalanceState = "unpaid" | "confirming" | "paid_platform" | "paid_cas
 export interface BookingLifecycle {
   contractId?: string;
   action?: EscrowLifecycleAction;
-  outcome?: "refund-client" | "pay-provider";
+  outcome?: DisputeOutcome;
 }
 
 export interface BookingListItemBase {
@@ -543,7 +549,9 @@ export type ReleaseDepositResponse =
   | ({ status: "ready"; contractId: string } & ActionResponse)
   | { status: "applied"; contractId: string };
 
-export type DisputeOutcome = "refund-client" | "pay-provider";
+/** Issue #245: `"split"` pays part of the deposit to each side; the two
+ * amounts are sent with the decision and must sum to the deposit. */
+export type DisputeOutcome = "refund-client" | "pay-provider" | "split";
 /** Story 3.6 (review round): bound to the opener's own role -- a client may
  * claim `client-cancel`, `provider-no-show` or `disagreement`; a provider
  * may claim `provider-cancel`, `client-no-show` or `disagreement`. */
@@ -567,6 +575,9 @@ export interface OpenDisputeResponse extends ActionResponse {
 /** `POST /admin/bookings/:id/resolve`'s response. */
 export interface ResolveDisputeResponse extends ActionResponse {
   outcome: DisputeOutcome;
+  /** Issue #245: present only for a split. */
+  clientAmount?: string;
+  providerAmount?: string;
 }
 
 /** `GET /admin/disputes`'s own list item -- who opened it, why, the policy's
@@ -602,8 +613,25 @@ export interface AdminDisputeListItem {
   intakeAnswers: IntakeAnswer[];
 }
 
+/** Issue #247: a dispute that was submitted but not yet confirmed on chain,
+ * shown separately from the confirmed list. */
+export interface PendingDisputeListItem {
+  bookingId: string;
+  contractId: string;
+  openedByWallet: string;
+  openedByRole?: DisputeOpenerRole;
+  reason: DisputeReason;
+  amount: Money;
+  provider: BookingProviderSummary;
+  clientWalletAddress: string;
+  submittedAt: number;
+  pendingAction: PendingActionKind;
+}
+
 export interface AdminDisputesResponse {
   disputes: AdminDisputeListItem[];
+  /** Issue #247: submitted but unconfirmed. */
+  pending?: PendingDisputeListItem[];
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +774,10 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  needsIdentity?: true;
+  /** Exact fields/existing shape returned by the backend's identity step. */
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
   amountIn?: string;
   amountOut?: string;
   amountFee?: string;
@@ -754,7 +786,51 @@ export interface LocalDepositView {
   amountFeeAsset?: string;
 }
 
-export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
+export interface NeedsIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export type OpenLocalDepositResponse =
+  | { needsTrustline: true; unsignedXdr: string }
+  | NeedsIdentityResult
+  | (LocalDepositView & { needsTrustline?: false });
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields. Mirrors
+// `backend/src/anchor/sep12.ts`'s `Sep12Field` and `CustomerStatus`.
+// ---------------------------------------------------------------------------
+
+export type Sep12FieldType = "text" | "date" | "choice" | "binary";
+
+export interface Sep12Field {
+  id: string;
+  type: Sep12FieldType;
+  description: string;
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options?: string[];
+}
+
+export interface CustomerStatus {
+  status: "PENDING" | "ACCEPTED" | "NEEDS_INFO" | "PROCESSING" | "REJECTED";
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface CustomerIdentityResult {
+  status: string;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface SubmitCustomerFieldsResult {
+  needsIdentity?: true;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
+}
 
 export interface AnchorChallengeResponse {
   authenticated: boolean;
@@ -796,6 +872,9 @@ export interface CashOutView {
   sentAt?: number;
   reason?: string;
   stale?: boolean;
+  needsIdentity?: true;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
 }
 
 export interface CashOutsResponse {
@@ -805,6 +884,12 @@ export interface CashOutsResponse {
 export interface StartCashOutResponse {
   cashOutId: string;
   unsignedXdr: string;
+}
+
+export interface StartCashOutIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1037,8 @@ export interface ProofShop {
 export interface ProofResponse {
   id: string;
   status: "locked" | "released" | "cancelled";
+  /** Issue #245: set when a split resolution paid both sides. */
+  resolution?: { outcome: "split"; clientAmount: string | null; providerAmount: string | null } | null;
   shop: ProofShop;
   slotStartsAt: number | null;
   deposit: Money;

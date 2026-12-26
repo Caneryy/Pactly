@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "../client";
+import { apiDelete, apiGet, apiPost, apiPostNeedsIdentity, apiPut, ApiError } from "../client";
 import { queryKeys, STALE_TIMES, pollWhile } from "../keys";
 import { applyMutationInvalidations } from "../mutations";
 import type * as T from "../types";
@@ -37,8 +37,10 @@ type ResolveDisputeResponse = T.ResolveDisputeResponse;
 type SubmitResponse = T.SubmitResponse;
 type SuggestResponse = T.SuggestResponse;
 type AnchorChallengeResponse = T.AnchorChallengeResponse;
+type CustomerIdentityResult = T.CustomerIdentityResult;
 type LocalDepositView = T.LocalDepositView;
 type OpenLocalDepositResponse = T.OpenLocalDepositResponse;
+type NeedsIdentityResult = T.NeedsIdentityResult;
 type AdminApplicationsResponse = T.AdminApplicationsResponse;
 type AdminProviderApplication = T.AdminProviderApplication;
 type DepositPreviewInput = T.DepositPreviewInput;
@@ -109,10 +111,12 @@ export function resolveDispute(
   outcome: DisputeOutcome,
   session: Session,
   assertionToken: string,
+  /** Issue #245: the two sides of a split, as smallest-unit integer strings. */
+  split?: { clientAmount: string; providerAmount: string },
 ): Promise<ResolveDisputeResponse> {
   return apiPost<ResolveDisputeResponse>(
     `/admin/bookings/${bookingId}/resolve`,
-    { outcome },
+    split === undefined ? { outcome } : { outcome, ...split },
     session.token,
     { assertionToken },
   );
@@ -265,7 +269,11 @@ export function openLocalDeposit(
   session: Session,
   quote?: QuoteResponse,
 ): Promise<OpenLocalDepositResponse> {
-  return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local`, quote ? { quote } : {}, session.token);
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local`,
+    quote ? { quote } : {},
+    session.token,
+  );
 }
 
 export function submitLocalDepositTrustline(
@@ -274,7 +282,11 @@ export function submitLocalDepositTrustline(
   session: Session,
   quote?: QuoteResponse,
 ): Promise<OpenLocalDepositResponse> {
-  return apiPost<OpenLocalDepositResponse>(`/bookings/${bookingId}/deposit/local/trustline`, { signedXdr, quote }, session.token);
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/trustline`,
+    { signedXdr, quote },
+    session.token,
+  );
 }
 
 export function openInteractiveLocalDeposit(
@@ -282,9 +294,17 @@ export function openInteractiveLocalDeposit(
   session: Session,
   quote?: QuoteResponse,
 ): Promise<OpenLocalDepositResponse> {
-  return apiPost<OpenLocalDepositResponse>(
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
     `/bookings/${bookingId}/deposit/local/interactive`,
     quote ? { quote } : {},
+    session.token,
+  );
+}
+
+export function retryLocalDeposit(bookingId: string, session: Session): Promise<OpenLocalDepositResponse> {
+  return apiPostNeedsIdentity<OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/retry`,
+    {},
     session.token,
   );
 }
@@ -295,4 +315,27 @@ export function getLocalDeposit(bookingId: string, session: Session): Promise<Lo
 
 export function simulateLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
   return apiPost<LocalDepositView>(`/bookings/${bookingId}/deposit/local/simulate`, {}, session.token);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields for local-currency deposits.
+// ---------------------------------------------------------------------------
+
+export function getLocalDepositIdentity(
+  bookingId: string,
+  session: Session,
+): Promise<CustomerIdentityResult> {
+  return apiGet<CustomerIdentityResult>(`/bookings/${bookingId}/deposit/local/identity`, session.token);
+}
+
+export function submitLocalDepositIdentity(
+  bookingId: string,
+  fields: Record<string, string>,
+  session: Session,
+): Promise<NeedsIdentityResult | LocalDepositView | OpenLocalDepositResponse> {
+  return apiPostNeedsIdentity<NeedsIdentityResult | LocalDepositView | OpenLocalDepositResponse>(
+    `/bookings/${bookingId}/deposit/local/identity`,
+    { fields },
+    session.token,
+  );
 }

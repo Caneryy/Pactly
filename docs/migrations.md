@@ -22,7 +22,7 @@ backend/src/db/migrations/
 ## How to add a migration
 
 1. Create `backend/src/db/migrations/NNNN_description.ts` where `NNNN` is the
-   next number after the highest existing migration (currently `0009`).
+   next number after the highest existing migration (currently `0011`).
 
 2. Export a `migration` object with `version` (the new number) and an
    `up(sqlite)` function:
@@ -32,7 +32,7 @@ import type { Database } from "better-sqlite3";
 import type { Migration } from "./index.js";
 
 export const migration: Migration = {
-  version: 10,
+  version: 12,
   up(sqlite: Database): void {
     // DDL and/or data changes, synchronously. Do NOT open your own
     // transaction -- runMigrations wraps up() and the version stamp in one

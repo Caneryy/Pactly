@@ -18,6 +18,7 @@ import { parse, type TomlTable } from "smol-toml";
 import { config } from "../config.js";
 import { AnchorDiscoveryError } from "./errors.js";
 import { fetchAnchorToml, type FetchLike } from "./stellar-toml.js";
+import type { AnchorCacheStore } from "../cache/store.js";
 
 interface AnchorCurrency {
   code?: string;
@@ -106,6 +107,8 @@ export interface ResolveUsdcAssetOptions {
   /** Bypasses (and, on success, refreshes) the module-level cache -- a
    * test's own concern; the real caller never sets this. */
   forceRefresh?: boolean;
+  /** DB-backed cache store for the resolved USDC asset. */
+  store?: AnchorCacheStore;
 }
 
 /**
@@ -115,16 +118,35 @@ export interface ResolveUsdcAssetOptions {
  * `tokenAddress` every booking hold carries.
  */
 export async function resolveUsdcAsset(options: ResolveUsdcAssetOptions = {}): Promise<UsdcAsset> {
+  const nowMs = Date.now();
+  const assetKey = `usdc:asset:${config.anchorHomeDomain}`;
+
+  const store = options.store;
+
+  // Try the DB-backed store first (skip module cache when a store is present).
+  if (store && !options.forceRefresh) {
+    const lookup = store.lookup(assetKey, nowMs);
+    if (lookup && !lookup.stale) {
+      const parsed = JSON.parse(lookup.value) as UsdcAsset;
+      cachedUsdcAsset = parsed;
+      return parsed;
+    }
+  }
+
   if (cachedUsdcAsset && !options.forceRefresh) {
     return cachedUsdcAsset;
   }
   const tomlBody = await fetchAnchorToml(config.anchorHomeDomain, options.fetchImpl);
   const asset = resolveUsdcAssetFromToml(tomlBody, config.anchorHomeDomain, config.stellarNetworkPassphrase);
   cachedUsdcAsset = asset;
+  if (store) {
+    store.store(assetKey, JSON.stringify(asset), 10 * 60_000, 24 * 60_000, nowMs);
+  }
   return asset;
 }
 
 /** Test-only: clears the module-level cache so each test starts fresh. */
-export function resetUsdcAssetCacheForTests(): void {
+export function resetUsdcAssetCacheForTests(store?: AnchorCacheStore): void {
   cachedUsdcAsset = undefined;
+  if (store) store.invalidatePrefix(`usdc:asset:`);
 }

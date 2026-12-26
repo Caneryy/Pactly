@@ -105,6 +105,7 @@ import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
+import type { AnchorCacheStore } from "./cache/store.js";
 import {
   InvalidAvailabilitySlotsError,
   InvalidProviderProfileError,
@@ -178,6 +179,8 @@ import {
   listBookingsForClient,
   listBookingsForProvider,
   listOpenDisputes,
+  listPendingDisputes,
+  InvalidSplitResolutionError,
   lockDeposit,
   markArrived,
   markBalancePaidCash,
@@ -247,10 +250,19 @@ import {
   claimBalanceReconcileSync,
   claimEscrowReconcileSync,
   getBookingById,
+  listActiveBookingsForSlot,
+  listConflictedBookings,
   setBookingNote,
   clearBookingNote,
   setLateNote,
 } from "./db/bookings.js";
+import {
+  acknowledgeEscrowAnomaly,
+  getEscrowAnomaly,
+  listEscrowAnomalies,
+} from "./db/escrowAnomalies.js";
+import { insertAdminDecisionAuditSync } from "./db/adminDecisionAudit.js";
+import { getEscrowDisputeResolution } from "./db/escrowDisputeResolutions.js";
 import { claimCashOutReconcileSync, getCashOutForProvider } from "./db/cashOuts.js";
 
 import {
@@ -265,9 +277,13 @@ import {
   AnchorUnavailableError,
   QuoteMismatchError,
   QuoteStaleError,
+  Sep12FieldValidationError,
+  Sep12NeedsInfoError,
   UsdcTrustlineMissingError,
 } from "./anchor/errors.js";
 import { fetchIndicativePrice, type Sep38FetchLike } from "./anchor/sep38.js";
+import { readCustomer } from "./anchor/sep12.js";
+import { requireFreshAnchorJwt } from "./services/auth.js";
 import type { AnchorFetchLike } from "./anchor/http.js";
 import type { UsdcTrustlineDeps } from "./anchor/trustline.js";
 import {
@@ -283,6 +299,7 @@ import {
   reconcileCashOutPayment,
   startCashOut,
   submitCashOut,
+  submitCashOutIdentity,
   type CashOutDeps,
 } from "./services/cashOut.js";
 import { findDuplicateBalancePayments, type DuplicateBalancePaymentDeps } from "./services/balancePaymentAudit.js";
@@ -294,6 +311,7 @@ import {
   openLocalDeposit,
   readLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
   type LocalDepositDeps,
@@ -359,6 +377,7 @@ import {
 } from "./services/embed.js";
 import { listEmbedOrigins } from "./db/embedOrigins.js";
 import { getProviderProfileByWallet } from "./db/providerProfiles.js";
+import { SeoCache, renderProviderPage, renderRobots, renderSitemap } from "./services/seo.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -573,6 +592,11 @@ export interface CreateAppOptions {
    * so a test exercising the lock and provider-approval routes never
    * reaches a real Horizon endpoint. */
   usdcTrustlineDeps?: UsdcTrustlineDeps;
+  /** Issue #259: a DB-backed stale-while-revalidate cache store for anchor
+   * discovery and price data. When provided, `GET /rate` and related anchor
+   * lookups read through it; when omitted, the modules' in-process caches
+   * are used instead. */
+  cacheStore?: AnchorCacheStore;
   /** Issue #364: overrides the email transport (tests inject LogEmailTransport). */
   emailTransport?: EmailTransport;
   /** Overrides any part of the per-IP rate limits -- defaults come from
@@ -582,6 +606,11 @@ export interface CreateAppOptions {
   /** Issue #360: the embeddable widget. `loadEmbedHtml` returns the built
    * `embed.html` (defaults to fetching it from the first `PACTLY_RP_ORIGIN`). */
   embed?: { loadEmbedHtml?: () => Promise<string> };
+  /** Issue #361: link previews. `publicOrigin` is the canonical site origin
+   * (defaults to the first `PACTLY_RP_ORIGIN`); `loadIndexHtml` returns the
+   * built `index.html` the tags are inserted into (defaults to fetching it
+   * from that origin). */
+  seo?: { publicOrigin?: string; loadIndexHtml?: () => Promise<string> };
   /** Issue #331: once this returns `true`, every request -- `/health`
    * included -- is answered 503 with `Retry-After`. */
   isShuttingDown?: () => boolean;
@@ -667,6 +696,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
   const rateFetchImpl = options.rateFetchImpl ?? quoteFetchImpl;
+  const cacheStore = options.cacheStore;
   const localDepositDeps: LocalDepositDeps = {
     ...options.localDepositDeps,
     fetchImpl: options.localDepositDeps?.fetchImpl ?? (quoteFetchImpl as AnchorFetchLike | undefined),
@@ -735,6 +765,54 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     c.header("Cache-Control", "public, s-maxage=30");
     return c.html(html);
   });
+  // Issue #361: link previews, robots and the sitemap. Reached through the
+  // rewrites in `vercel.json`; never changes state.
+  const seoCache = new SeoCache();
+  const seoOrigin = (options.seo?.publicOrigin ?? config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+  let indexHtmlCache: { html: string; expires: number } | undefined;
+  const loadIndexHtml = async (): Promise<string> => {
+    if (options.seo?.loadIndexHtml) return options.seo.loadIndexHtml();
+    if (indexHtmlCache && indexHtmlCache.expires > Date.now()) return indexHtmlCache.html;
+    // The built page ships with the function (`vercel.json` includeFiles), so
+    // a preview deployment tags its own page; fetching it is the fallback.
+    for (const path of ["frontend/dist/index.html", "../frontend/dist/index.html"]) {
+      const html = await readFile(resolvePath(process.cwd(), path), "utf8").catch(() => undefined);
+      if (html) {
+        indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+        return html;
+      }
+    }
+    const response = await fetch(`${seoOrigin}/index.html`, { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`index.html unavailable (${response.status})`);
+    const html = await response.text();
+    indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  const sendSeo = (c: Context<{ Variables: Variables }>, result: { status: number; headers: Record<string, string>; body: string }) => {
+    // This handler answers with the app's own page and is also reachable
+    // directly under `/api/`, where the site's header rule does not apply:
+    // it carries the site policy itself so the page can never be framed.
+    c.header("Content-Security-Policy", embedContentSecurityPolicy("'none'"));
+    c.header("X-Frame-Options", "DENY");
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    for (const [name, value] of Object.entries(result.headers)) c.header(name, value);
+    return c.body(result.body, result.status as 200);
+  };
+  // These routes sit in front of the API's own headers middleware (its CSP
+  // would block the page's scripts), so they take the discovery limit here.
+  app.use("/seo/*", discoveryRateLimit(rateLimit));
+  app.get("/seo/provider/:id", async (c) => {
+    try {
+      return sendSeo(c, await renderProviderPage(db, c.req.param("id"), seoOrigin, await loadIndexHtml(), seoCache));
+    } catch {
+      // Never break the page for the sake of a preview: serve it untagged.
+      c.header("Retry-After", "30");
+      return c.text("Preview unavailable", 503);
+    }
+  });
+  app.get("/seo/sitemap.xml", async (c) => sendSeo(c, await renderSitemap(db, seoOrigin, seoCache)));
+  app.get("/seo/robots.txt", (c) => sendSeo(c, renderRobots(seoOrigin)));
 
   // Security headers on every response. The API only ever answers with data,
   // so its own policy lets a browser load nothing from it.
@@ -1271,7 +1349,10 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * -- only a cold cache plus a down anchor is a `503`. */
   app.get("/rate", async (c) => {
     try {
-      const rate = await getTryRate({ fetchImpl: rateFetchImpl });
+      const { value: rate, fetchedAtMs, stale } = await getTryRate({ fetchImpl: rateFetchImpl, store: cacheStore });
+      const now = Date.now();
+      c.header("Cache-Control", `public, max-age=60${stale ? ", must-revalidate" : ""}`);
+      c.header("Age", String(Math.max(0, Math.floor((now - fetchedAtMs) / 1000))));
       return c.json(rate);
     } catch (error) {
       if (error instanceof RateUnavailableError) {
@@ -1323,10 +1404,19 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     ]);
 
     const status = booking.escrowState === "released" ? "released" : booking.escrowState === "refunded" ? "cancelled" : "locked";
+    // Issue #245: a split resolution is shown on the proof page, with each
+    // side's amount. The proof already publishes the deposit, so the shares
+    // are public too.
+    const decision = booking.escrowState === "released" ? await getEscrowDisputeResolution(db, booking.id) : undefined;
+    const resolution =
+      decision?.outcome === "split"
+        ? { outcome: "split" as const, clientAmount: decision.clientAmount, providerAmount: decision.providerAmount }
+        : null;
 
     return c.json({
       id: booking.id,
       status,
+      resolution,
       shop: {
         displayName: profile?.displayName ?? "",
         title: profile?.title ?? "",
@@ -1418,7 +1508,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       // confirms is genuinely the anchor's current one. It is still a plain
       // read -- no hold, no booking, no escrow state is touched.
       const refresh = c.req.query("refresh") === "1";
-      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh });
+      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh, store: cacheStore });
       return c.json(quote);
     } catch (error) {
       if (error instanceof AnchorQuoteUnsupportedError) {
@@ -2501,6 +2591,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof AnchorAuthError) {
       return c.json({ code: "ANCHOR_AUTH_FAILED", message: "The wallet signature did not match. Try again." }, 401);
     }
+    if (error instanceof Sep12FieldValidationError) {
+      return c.json({ code: "INVALID_IDENTITY_FIELDS", message: error.message }, 400);
+    }
     if (error instanceof AnchorKycError) {
       return c.json({ code: "ANCHOR_KYC_FAILED", message: error.message }, 502);
     }
@@ -2518,6 +2611,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the local-currency rail just now." }, 503);
+    }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this deposit can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
     }
     if (error instanceof SandboxOnlyError) {
       return c.json({ code: "NOT_FOUND", message: error.message }, 404);
@@ -2625,6 +2725,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         ...localDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2649,6 +2752,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         ...localDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2667,6 +2773,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       await ensureCustodialReady(c.get("walletAddress"));
       const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
       const result = await retryFailedDeposit(db, booking, c.get("walletAddress"), localDepositDeps);
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2691,6 +2800,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         ...localDepositDeps,
         confirmedQuote,
       });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -2721,6 +2833,49 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       const result = await simulateLocalDeposit(db, bookingId, c.get("walletAddress"), localDepositDeps);
+      return c.json(result);
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for the local-currency deposit.
+  // ---------------------------------------------------------------------
+
+  app.get("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const booking = await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), localDepositDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: localDepositDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/bookings/:id/deposit/local/identity", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    try {
+      const result = await submitLocalDepositIdentity(db, bookingId, c.get("walletAddress"), fields, {
+        ...localDepositDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
       return c.json(result);
     } catch (error) {
       const mapped = localDepositErrorResponse(error, c);
@@ -3022,6 +3177,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (error instanceof XdrMismatchError) {
       return c.json({ code: "XDR_MISMATCH", message: error.message }, 409);
     }
+    if (error instanceof Sep12FieldValidationError) {
+      return c.json({ code: "INVALID_IDENTITY_FIELDS", message: error.message }, 400);
+    }
     if (error instanceof AnchorKycError) {
       return c.json({ code: "ANCHOR_KYC_FAILED", message: "The anchor could not verify this wallet just now." }, 502);
     }
@@ -3031,6 +3189,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     if (error instanceof AnchorUnavailableError || error instanceof AnchorDiscoveryError) {
       return c.json({ code: "ANCHOR_UNAVAILABLE", message: "We couldn't reach the cash-out rail just now." }, 503);
+    }
+    if (error instanceof Sep12NeedsInfoError) {
+      return c.json({
+        code: "ANCHOR_KYC_NEEDS_INFO",
+        message: "The anchor needs identity information before this cash-out can proceed.",
+        details: { fields: error.fields, existing: error.existing },
+      }, 409);
     }
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
       return c.json({ code: "QUOTE_UNAVAILABLE", message: "We couldn't check the cash-out limits just now." }, 503);
@@ -3102,6 +3267,45 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       return c.json(await startCashOut(db, c.get("walletAddress"), amount, cashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: SEP-12 identity fields for provider cash-out. Registered
+  // before `/:id` so the literal `/identity` route is never shadowed.
+  // ---------------------------------------------------------------------
+
+  app.get("/me/provider/cash-out/identity", requirePactlyAuth, async (c) => {
+    try {
+      const token = await requireFreshAnchorJwt(db, c.get("walletAddress"), cashOutDeps);
+      const customer = await readCustomer({ token, account: c.get("walletAddress") }, { fetchImpl: cashOutDeps.fetchImpl });
+      return c.json({ status: customer.status, fields: customer.fields, existing: customer.existing });
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  });
+
+  app.post("/me/provider/cash-out/identity", requirePactlyAuth, idempotency, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
+    const fields = typeof body?.fields === "object" && body.fields !== null ? (body.fields as Record<string, string>) : {};
+    if (!amount) {
+      return c.json({ code: "invalid_request", message: "amount is required." }, 400);
+    }
+    try {
+      const result = await submitCashOutIdentity(db, c.get("walletAddress"), amount, fields, {
+        ...cashOutDeps,
+      });
+      if ("needsIdentity" in result) {
+        return c.json({ needsIdentity: true, fields: result.fields, existing: result.existing }, 409);
+      }
+      return c.json(result);
     } catch (error) {
       const mapped = cashOutErrorResponse(error, c);
       if (mapped) return mapped;
@@ -3397,6 +3601,24 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
         400,
       );
     }
+    // Issue #245: a split names both sides, as integer strings in smallest
+    // units. The service checks that they add up to the deposit.
+    let split: { clientAmount: string; providerAmount: string } | undefined;
+    if (outcome === "split") {
+      const fields: Record<string, string> = {};
+      const clientAmount = typeof body?.clientAmount === "string" ? body.clientAmount.trim() : "";
+      const providerAmount = typeof body?.providerAmount === "string" ? body.providerAmount.trim() : "";
+      if (!/^\d+$/.test(clientAmount)) {
+        fields.clientAmount = "clientAmount must be a non-negative integer string in smallest units.";
+      }
+      if (!/^\d+$/.test(providerAmount)) {
+        fields.providerAmount = "providerAmount must be a non-negative integer string in smallest units.";
+      }
+      if (Object.keys(fields).length > 0) {
+        return c.json({ code: "invalid_request", message: "The split amounts are invalid.", fields }, 400);
+      }
+      split = { clientAmount, providerAmount };
+    }
     const reason = typeof body?.reason === "string" ? body.reason : undefined;
     const existing = await getBookingById(db, bookingId);
     if (!existing) {
@@ -3405,12 +3627,19 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     try {
       const blocked = await rejectIfCircuitOpen(c);
       if (blocked) return blocked;
-      const result = await resolveBookingDispute(db, bookingId, outcome as DisputeOutcome, escrowAdapter, {
-        adminWallet: c.get("walletAddress"),
-        reason,
-      });
+      const result = await resolveBookingDispute(
+        db,
+        bookingId,
+        outcome as DisputeOutcome,
+        escrowAdapter,
+        { adminWallet: c.get("walletAddress"), reason },
+        split,
+      );
       return c.json(result);
     } catch (error) {
+      if (error instanceof InvalidSplitResolutionError) {
+        return c.json({ code: "invalid_request", message: error.message, fields: error.fields }, 400);
+      }
       if (error instanceof BookingActionPendingError) {
         return c.json({ code: "ACTION_PENDING", message: error.message }, 409);
       }
@@ -3431,8 +3660,60 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * view this, whether or not it is also the dispute resolver -- only
    * `/admin/bookings/:id/resolve` itself needs that stricter check. */
   app.get("/admin/disputes", requirePactlyAuth, requireAdmin, async (c) => {
-    const disputes = await listOpenDisputes(db);
-    return c.json({ disputes });
+    const [disputes, pending] = await Promise.all([listOpenDisputes(db), listPendingDisputes(db)]);
+    return c.json({ disputes, pending });
+  });
+
+  /** Issue #248: the open reconciler anomalies, with filters. Any admin may
+   * read them; an acknowledgement is recorded in `admin_decision_audit`. */
+  app.get("/admin/escrow-anomalies", requirePactlyAuth, requireAdmin, async (c) => {
+    const stateParam = c.req.query("state");
+    const state = stateParam === "all" || stateParam === "resolved" ? stateParam : "open";
+    const kind = c.req.query("kind") || undefined;
+    const bookingId = c.req.query("bookingId") || undefined;
+    const anomalies = await listEscrowAnomalies(db, { state, ...(kind ? { kind } : {}), ...(bookingId ? { bookingId } : {}) });
+    return c.json({ anomalies });
+  });
+
+  app.post("/admin/escrow-anomalies/:id/acknowledge", requirePactlyAuth, requireAdmin, async (c) => {
+    const id = c.req.param("id") ?? "";
+    const anomaly = await getEscrowAnomaly(db, id);
+    if (!anomaly) {
+      return c.json({ code: "ANOMALY_NOT_FOUND", message: "No anomaly was found with that id." }, 404);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const note = typeof body?.note === "string" ? body.note.trim() : "";
+    const adminWallet = c.get("walletAddress");
+    await acknowledgeEscrowAnomaly(db, id, adminWallet, note.length > 0 ? note : null, Date.now());
+    insertAdminDecisionAuditSync(db, {
+      adminWallet,
+      action: "acknowledge-anomaly",
+      targetId: id,
+      reason: note.length > 0 ? note : null,
+      decidedAt: Date.now(),
+    });
+    return c.json({ acknowledged: true });
+  });
+
+  /** Issue #246: conflicted bookings, with the booking that holds the same
+   * slot beside them, so an admin can start a refund through the existing
+   * dispute path. */
+  app.get("/admin/bookings/conflicts", requirePactlyAuth, requireAdmin, async (c) => {
+    const conflicts = await listConflictedBookings(db);
+    const now = Math.floor(Date.now() / 1000);
+    return c.json({
+      conflicts: conflicts.map((booking) => ({
+        bookingId: booking.id,
+        slotId: booking.slotId,
+        contractId: booking.escrowContractId,
+        depositAmount: booking.depositAmount,
+        escrowState: booking.escrowState,
+        conflictedAt: booking.conflictedAt,
+        otherBookingIds: booking.slotId
+          ? listActiveBookingsForSlot(db, booking.slotId, booking.id, now).map((other) => other.id)
+          : [],
+      })),
+    });
   });
 
   // ---------------------------------------------------------------------
