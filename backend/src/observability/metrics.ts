@@ -24,10 +24,18 @@ interface MetricMeta {
   labelNames: string[];
 }
 
+interface HistogramSeries {
+  buckets: number[];
+  sum: number;
+  count: number;
+}
+
 export class MetricsRegistry {
   private readonly meta = new Map<string, MetricMeta>();
   private readonly counters = new Map<string, Map<string, number>>();
-  private readonly histograms = new Map<string, Map<string, number[]>>();
+  /** Per series: one cumulative count per bound, then the sum and the count.
+   * Fixed size, so a long-running process never grows with its traffic. */
+  private readonly histograms = new Map<string, Map<string, HistogramSeries>>();
   private readonly histogramBounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 
   describe(meta: MetricMeta): void {
@@ -57,9 +65,13 @@ export class MetricsRegistry {
       this.histograms.set(name, byLabels);
     }
     const key = labelKey(labels);
-    const values = byLabels.get(key) ?? [];
-    values.push(value);
-    byLabels.set(key, values);
+    const series = byLabels.get(key) ?? { buckets: this.histogramBounds.map(() => 0), sum: 0, count: 0 };
+    this.histogramBounds.forEach((bound, index) => {
+      if (value <= bound) series.buckets[index] = (series.buckets[index] ?? 0) + 1;
+    });
+    series.sum += value;
+    series.count += 1;
+    byLabels.set(key, series);
   }
 
   /** Renders every series in Prometheus text exposition format. */
@@ -75,25 +87,20 @@ export class MetricsRegistry {
           lines.push(`${meta.name}${labels} ${value}`);
         }
       } else {
-        const byLabels = this.histograms.get(meta.name) ?? new Map<string, number[]>();
-        for (const [key, values] of byLabels) {
+        const byLabels = this.histograms.get(meta.name) ?? new Map<string, HistogramSeries>();
+        for (const [key, series] of byLabels) {
           const parsed: Record<string, string> = key
             ? Object.fromEntries(key.split(",").map((pair: string) => {
                 const index = pair.indexOf("=");
                 return [pair.slice(0, index), pair.slice(index + 1).replace(/^"|"$/g, "")];
               }))
             : {};
-          let cumulative = 0;
-          for (const bound of this.histogramBounds) {
-            const count = values.filter((entry) => entry <= bound).length;
-            cumulative = count;
-            lines.push(`${meta.name}_bucket${formatLabels({ ...parsed, le: String(bound) })} ${count}`);
-          }
-          lines.push(`${meta.name}_bucket${formatLabels({ ...parsed, le: "+Inf" })} ${values.length}`);
-          const sum = values.reduce((total, entry) => total + entry, 0);
-          lines.push(`${meta.name}_sum${formatLabels(parsed)} ${sum}`);
-          lines.push(`${meta.name}_count${formatLabels(parsed)} ${values.length}`);
-          void cumulative;
+          this.histogramBounds.forEach((bound, index) => {
+            lines.push(`${meta.name}_bucket${formatLabels({ ...parsed, le: String(bound) })} ${series.buckets[index] ?? 0}`);
+          });
+          lines.push(`${meta.name}_bucket${formatLabels({ ...parsed, le: "+Inf" })} ${series.count}`);
+          lines.push(`${meta.name}_sum${formatLabels(parsed)} ${series.sum}`);
+          lines.push(`${meta.name}_count${formatLabels(parsed)} ${series.count}`);
         }
       }
     }

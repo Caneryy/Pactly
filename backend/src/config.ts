@@ -158,7 +158,14 @@ export interface Config {
   backendPort: number;
   stellarNetworkPassphrase: string;
   sorobanRpcUrl: string;
+  /** Horizon server for account, trustline and path-finding reads. Falls
+   * back to the network's public Horizon when `HORIZON_URL` is unset. */
+  horizonUrl: string;
   anchorHomeDomain: string;
+  /** Issue #254: which local-currency pay-in rail to use when an anchor
+   * advertises both. `"auto"` prefers SEP-6 and falls back to SEP-24;
+   * `"sep6"`/`"sep24"` force one rail. */
+  anchorDepositRail: "auto" | "sep6" | "sep24";
   /** The domain Pactly's own SEP-10-shaped challenge is issued under (AD-5)
    * -- never the anchor's home domain, which is `anchorHomeDomain` above. */
   pactlyHomeDomain: string;
@@ -280,11 +287,23 @@ export interface Config {
 function loadConfig(): Config {
   const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
+  const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
+  const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
+    ? "https://horizon.stellar.org"
+    : "https://horizon-testnet.stellar.org";
   return {
     backendPort: port("BACKEND_PORT"),
-    stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
+    stellarNetworkPassphrase,
     sorobanRpcUrl: required("SOROBAN_RPC_URL"),
+    horizonUrl: optional("HORIZON_URL", defaultHorizonUrl),
     anchorHomeDomain: required("ANCHOR_HOME_DOMAIN"),
+    anchorDepositRail: (() => {
+      const value = optional("ANCHOR_DEPOSIT_RAIL", "auto").toLowerCase();
+      if (value !== "auto" && value !== "sep6" && value !== "sep24") {
+        throw new ConfigError(`Environment variable ANCHOR_DEPOSIT_RAIL must be auto, sep6 or sep24, got "${value}"`);
+      }
+      return value;
+    })(),
     pactlyHomeDomain: required("PACTLY_HOME_DOMAIN"),
     pactlyAuthSigningSecret: secret("PACTLY_AUTH_SIGNING_SECRET", 32),
     escrowContractId: declared("ESCROW_CONTRACT_ID"),

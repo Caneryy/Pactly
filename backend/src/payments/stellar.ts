@@ -20,7 +20,7 @@
  * relays an envelope the caller's own wallet already signed
  * (`submitBalancePaymentTransaction`).
  */
-import { Account, Asset, BASE_FEE, Memo, Operation, Transaction, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
+import { Account, Asset, BASE_FEE, FeeBumpTransaction, Memo, Operation, Transaction, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
 import { PaymentFailedError, PaymentUnavailableError } from "./errors.js";
@@ -33,7 +33,7 @@ const SMALLEST_UNIT_DECIMALS = 7;
 /** The unsigned payment's own timeout -- 5 minutes, per the spec's own
  * "Always" rule ("a `TransactionBuilder` with a base fee and a 5-minute
  * timeout"). */
-const PAYMENT_TIMEOUT_SECONDS = 5 * 60;
+export const PAYMENT_TIMEOUT_SECONDS = 5 * 60;
 
 /** Stellar's own ceiling for any classic-asset amount: `i64::MAX` stroops
  * (2^63 - 1). `Operation.payment` would otherwise let the SDK itself throw
@@ -193,6 +193,67 @@ export async function defaultWaitForTransaction(
     }
   }
   throw new PaymentUnavailableError(`Timed out waiting for the balance payment transaction ${hash} to confirm.`);
+}
+
+/** Issue #249: transaction lookup seam for the reconciler and the manual
+ * "check again" routes. A test injects `getTransaction` and never opens a
+ * socket. */
+export interface TransactionLookupDeps {
+  getTransaction?: (hash: string) => Promise<rpc.Api.GetTransactionResponse>;
+}
+
+function defaultGetTransaction(hash: string): Promise<rpc.Api.GetTransactionResponse> {
+  return new rpc.Server(config.sorobanRpcUrl).getTransaction(hash);
+}
+
+export async function lookupPaymentTransaction(
+  hash: string,
+  deps: TransactionLookupDeps = {},
+): Promise<rpc.Api.GetTransactionResponse> {
+  const getTransaction = deps.getTransaction ?? defaultGetTransaction;
+  return getTransaction(hash);
+}
+
+/** Issue #249: expected classic USDC payment operations. The confirmed
+ * transaction must match every field that was built -- source, destination,
+ * asset and amount -- before the row is marked paid or sent. */
+export interface ExpectedPayment {
+  sourceAddress: string;
+  destinationAddress: string;
+  assetCode: string;
+  assetIssuer: string;
+  /** Integer string, smallest unit (AD-7). */
+  amount: string;
+}
+
+export function verifyPaymentTransactionOperations(
+  response: rpc.Api.GetTransactionResponse,
+  expected: ExpectedPayment,
+): boolean {
+  const envelopeXdr = (response as { envelopeXdr?: unknown }).envelopeXdr;
+  if (typeof envelopeXdr !== "string" || envelopeXdr === "") return false;
+  let tx: Transaction;
+  try {
+    const parsed = TransactionBuilder.fromXDR(envelopeXdr, config.stellarNetworkPassphrase);
+    tx = parsed instanceof FeeBumpTransaction ? parsed.innerTransaction : parsed;
+  } catch {
+    return false;
+  }
+  if (tx.source !== expected.sourceAddress) return false;
+  if (tx.operations.length !== 1) return false;
+  const op = tx.operations[0];
+  if (!op || op.type !== "payment") return false;
+  const opSource = op.source ?? tx.source;
+  if (opSource !== expected.sourceAddress) return false;
+  if (op.destination !== expected.destinationAddress) return false;
+  if (!(op.asset instanceof Asset)) return false;
+  if (op.asset.code !== expected.assetCode || op.asset.issuer !== expected.assetIssuer) return false;
+  try {
+    if (op.amount !== smallestUnitToStellarAmount(expected.amount)) return false;
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 export interface SubmitBalancePaymentResult {

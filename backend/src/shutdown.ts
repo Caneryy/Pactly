@@ -71,6 +71,7 @@ export function createShutdown(deps: ShutdownDeps): Shutdown {
       log(`[shutdown] ${outcome === "timeout" ? late : done}`);
     };
 
+    log("[runner] stopping; see docs/runbooks/workers.md before manual recovery");
     log("[shutdown] refusing new requests");
     deps.refuseRequests();
     try {

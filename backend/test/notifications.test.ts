@@ -212,3 +212,35 @@ test("a recipient with no contact address is abandoned cleanly", async () => {
     closeDatabase(result);
   }
 });
+
+test("the webhook transport refuses to send without a secret, and an empty secret never verifies", async () => {
+  let called = false;
+  const transport = createWebhookTransport({
+    url: "https://example.test/hook",
+    secret: "",
+    fetchImpl: (async () => {
+      called = true;
+      return new Response("ok", { status: 200 });
+    }) as unknown as typeof fetch,
+  });
+  await assert.rejects(
+    transport.deliver({
+      id: "n1",
+      kind: "released",
+      bookingId: "b1",
+      recipientWallet: "GCLIENT",
+      recipientAddress: "client@example.com",
+      payload: { bookingId: "b1", kind: "released" },
+    }),
+    /secret is not configured/,
+  );
+  assert.equal(called, false);
+
+  const body = "{}";
+  const emptyKeySignature = `sha256=${createHmac("sha256", "").update(body).digest("hex")}`;
+  assert.equal(verifyWebhookSignature("", body, emptyKeySignature), false);
+  const signature = `sha256=${createHmac("sha256", "hook-secret").update(body).digest("hex")}`;
+  assert.equal(verifyWebhookSignature("hook-secret", body, signature), true);
+  assert.equal(verifyWebhookSignature("other-secret", body, signature), false);
+  assert.equal(verifyWebhookSignature("hook-secret", body, "sha256=short"), false);
+});

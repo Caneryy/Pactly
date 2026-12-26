@@ -14,6 +14,11 @@ let pendingRenewal: Promise<StoredSession | undefined> | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let scheduledToken: string | undefined;
 
+/** Lets same-tab listeners (the booking stream) follow sign-in, renewal and sign-out. */
+function announceSessionChange(): void {
+  if (typeof window !== "undefined" && typeof Event !== "undefined") window.dispatchEvent(new Event("pactly-session-change"));
+}
+
 /** Issue #271: the session is mirrored in localStorage so sign-in/out (and
  * silent renewal) in one tab reaches the others via the `storage` event;
  * sessionStorage alone is per-tab and cannot sync. Both copies are written
@@ -48,7 +53,7 @@ export function readSession(): StoredSession | undefined {
     try { if (sessionStorage.getItem(KEY)) sessionStorage.removeItem(KEY); } catch { /* best effort */ }
     return undefined;
   }
-  writeSession(legacy);
+  storeSession(legacy);
   return legacy;
 }
 
@@ -61,10 +66,15 @@ function scheduleRenewal(session: StoredSession): void {
     Math.max(0, session.expiresAt - Date.now() - RENEW_EARLY_MS));
 }
 
-export function writeSession(session: StoredSession): void {
+function storeSession(session: StoredSession): void {
   try { localStorage.setItem(KEY, JSON.stringify(session)); } catch { /* Storage is best effort. */ }
   try { sessionStorage.setItem(KEY, JSON.stringify(session)); } catch { /* Storage is best effort. */ }
   scheduleRenewal(session);
+}
+
+export function writeSession(session: StoredSession): void {
+  storeSession(session);
+  announceSessionChange();
 }
 
 export function clearSession(): void {

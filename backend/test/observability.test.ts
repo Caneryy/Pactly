@@ -95,3 +95,16 @@ test("readiness reports a failing dependency without failing liveness, and metri
     closeDatabase(result);
   }
 });
+
+test("a histogram keeps fixed-size bucket counts however many values it observes", () => {
+  const registry = new MetricsRegistry();
+  for (let index = 0; index < 1000; index += 1) registry.observeHistogram("t_seconds", index % 2 === 0 ? 0.004 : 3, { route: "/x" });
+  const text = registry.render();
+  assert.ok(text.includes('t_seconds_bucket{le="0.005",route="/x"} 500'));
+  assert.ok(text.includes('t_seconds_bucket{le="2.5",route="/x"} 500'));
+  assert.ok(text.includes('t_seconds_bucket{le="5",route="/x"} 1000'));
+  assert.ok(text.includes('t_seconds_bucket{le="+Inf",route="/x"} 1000'));
+  assert.ok(text.includes('t_seconds_count{route="/x"} 1000'));
+  const series = (registry as unknown as { histograms: Map<string, Map<string, { buckets: number[] }>> }).histograms.get("t_seconds")?.values().next().value;
+  assert.equal(series?.buckets.length, 12);
+});

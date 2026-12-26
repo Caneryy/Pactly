@@ -22,13 +22,17 @@ import {
   NothingToPayError,
   XdrMismatchError,
   buildBalancePayment,
+  effectiveBalanceState,
   markBalancePaidCash,
+  reconcileBookingBalancePayment,
   submitBalancePayment,
 } from "../src/services/booking.js";
 import { insertBooking, getBookingById, updateEscrowContractId, updateEscrowState, updateEscrowStateSync } from "../src/db/bookings.js";
 import { availabilitySlots } from "../src/db/schema.js";
-import { PaymentFailedError, PaymentUnavailableError } from "../src/payments/errors.js";
+import { PaymentConfirmingError, PaymentFailedError, PaymentUnavailableError } from "../src/payments/errors.js";
 import type { SubmitBalancePaymentResult } from "../src/payments/stellar.js";
+import { config } from "../src/config.js";
+import { findDuplicateBalancePayments } from "../src/services/balancePaymentAudit.js";
 import { closeDatabase, openTestDatabase, randomBookingId, seedBooking, seedProviderProfile } from "./helpers.js";
 
 const FAKE_USDC = { code: "USDC", issuer: Keypair.random().publicKey(), contractId: "CFAKEUSDC0000000000000000000000000000000000000000" };
@@ -242,7 +246,7 @@ test("submitBalancePayment marks paid_platform and stores the tx hash once the l
 
     const submitted = await submitBalancePayment(result.db, bookingId, clientWalletAddress, built.unsignedXdr, {
       sendTransaction: async () => ({ status: "PENDING", hash: "cafef00d" }) as rpc.Api.SendTransactionResponse,
-      waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+      waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as unknown as rpc.Api.GetTransactionResponse,
     });
     const expected: SubmitBalancePaymentResult = { txHash: "cafef00d" };
     assert.deepEqual(submitted, expected);
@@ -268,7 +272,7 @@ test("submitBalancePayment surfaces PaymentFailedError and never writes balance_
       () =>
         submitBalancePayment(result.db, bookingId, clientWalletAddress, built.unsignedXdr, {
           sendTransaction: async () => ({ status: "PENDING", hash: "deadbeef" }) as rpc.Api.SendTransactionResponse,
-          waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.FAILED }) as rpc.Api.GetTransactionResponse,
+          waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.FAILED }) as unknown as rpc.Api.GetTransactionResponse,
         }),
       PaymentFailedError,
     );
@@ -411,7 +415,7 @@ test("submitBalancePayment's write landing on a row already paid_cash leaves it 
           sendTransaction: async () => ({ status: "PENDING", hash: "settledbeef" }) as rpc.Api.SendTransactionResponse,
           waitForTransaction: async () => {
             await markBalancePaidCash(result.db, bookingId, providerWalletAddress);
-            return { status: rpc.Api.GetTransactionStatus.SUCCESS } as rpc.Api.GetTransactionResponse;
+            return { status: rpc.Api.GetTransactionStatus.SUCCESS } as unknown as rpc.Api.GetTransactionResponse;
           },
         }),
       (error: unknown) => {
@@ -429,18 +433,21 @@ test("submitBalancePayment's write landing on a row already paid_cash leaves it 
   }
 });
 
-test("build twice then submit the second envelope succeeds; the first envelope now fails XDR_MISMATCH", async () => {
+test("build twice after the first envelope's time bounds pass; the first envelope then fails XDR_MISMATCH", async () => {
   const result = openTestDatabase();
   try {
     const { bookingId, clientWalletAddress } = await seedLockedBookingWithBalance(result);
     const getAccount = makeIncrementingGetAccountStub();
+    const now = Math.floor(Date.now() / 1000);
     const firstBuild = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
       resolveUsdcAsset: resolveUsdc,
       getAccount,
+      now,
     });
     const secondBuild = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
       resolveUsdcAsset: resolveUsdc,
       getAccount,
+      now: now + 301,
     });
     assert.notEqual(firstBuild.unsignedXdr, secondBuild.unsignedXdr, "a second build against a different account sequence must differ");
 
@@ -453,11 +460,234 @@ test("build twice then submit the second envelope succeeds; the first envelope n
     // The second (current) envelope must still be relayable.
     const submitted = await submitBalancePayment(result.db, bookingId, clientWalletAddress, secondBuild.unsignedXdr, {
       sendTransaction: async () => ({ status: "PENDING", hash: "retrybeef" }) as rpc.Api.SendTransactionResponse,
-      waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+      waitForTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as unknown as rpc.Api.GetTransactionResponse,
     });
     assert.equal(submitted.txHash, "retrybeef");
     const row = await getBookingById(result.db, bookingId);
     assert.equal(row?.balanceState, "paid_platform");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a submit timeout leaves the balance confirming, and reconciliation confirms it once with the built hash", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBookingWithBalance(result);
+    const now = Math.floor(Date.now() / 1000);
+    const built = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+      resolveUsdcAsset: resolveUsdc,
+      getAccount: getAccountStub,
+      now,
+    });
+    const builtHash = (await getBookingById(result.db, bookingId))?.balancePaymentBuiltHash;
+    assert.ok(builtHash);
+
+    await assert.rejects(
+      () =>
+        submitBalancePayment(
+          result.db,
+          bookingId,
+          clientWalletAddress,
+          built.unsignedXdr,
+          {
+            sendTransaction: async () => ({ status: "PENDING", hash: builtHash }) as rpc.Api.SendTransactionResponse,
+            waitForTransaction: async () => {
+              throw new PaymentUnavailableError("timed out waiting for confirmation");
+            },
+          },
+          now,
+        ),
+      PaymentUnavailableError,
+    );
+    const pending = await getBookingById(result.db, bookingId);
+    assert.equal(pending?.balanceState, "unpaid");
+    assert.ok(pending?.balancePaymentBuiltHash);
+    assert.notEqual(pending?.balancePaymentSubmittedAt, null);
+    assert.equal(effectiveBalanceState(pending!), "confirming");
+
+    const outcome = await reconcileBookingBalancePayment(result.db, bookingId, {
+      now,
+      resolveUsdcAsset: resolveUsdc,
+      getTransaction: async () =>
+        ({ status: rpc.Api.GetTransactionStatus.SUCCESS, envelopeXdr: built.unsignedXdr }) as unknown as rpc.Api.GetTransactionResponse,
+    });
+    assert.equal(outcome, "confirmed");
+    const paid = await getBookingById(result.db, bookingId);
+    assert.equal(paid?.balanceState, "paid_platform");
+    assert.equal(paid?.balancePaymentTxHash, builtHash);
+    assert.equal(paid?.balancePaymentBuiltHash, null);
+    assert.equal(paid?.balancePaymentSubmittedAt, null);
+
+    assert.equal(
+      await reconcileBookingBalancePayment(result.db, bookingId, {
+        now,
+        resolveUsdcAsset: resolveUsdc,
+        getTransaction: async () => {
+          throw new Error("must not be looked up twice");
+        },
+      }),
+      "none",
+    );
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a rebuild is refused inside the built envelope's time bounds and allowed after they pass", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBookingWithBalance(result);
+    const now = Math.floor(Date.now() / 1000);
+    const getAccount = makeIncrementingGetAccountStub();
+    const first = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+      resolveUsdcAsset: resolveUsdc,
+      getAccount,
+      now,
+    });
+    assert.ok(first.unsignedXdr.length > 0);
+
+    await assert.rejects(
+      () =>
+        buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+          resolveUsdcAsset: resolveUsdc,
+          getAccount,
+          now: now + 100,
+        }),
+      PaymentConfirmingError,
+    );
+
+    const rebuilt = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+      resolveUsdcAsset: resolveUsdc,
+      getAccount,
+      now: now + 301,
+    });
+    assert.notEqual(rebuilt.unsignedXdr, first.unsignedXdr);
+    const row = await getBookingById(result.db, bookingId);
+    assert.ok(row?.balancePaymentBuiltHash);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("reconciliation refuses a confirmed transaction whose operations do not match what was built", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBookingWithBalance(result);
+    const now = Math.floor(Date.now() / 1000);
+    const built = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+      resolveUsdcAsset: resolveUsdc,
+      getAccount: getAccountStub,
+      now,
+    });
+    const wrong = new TransactionBuilder(new Account(clientWalletAddress, "0"), {
+      fee: "100",
+      networkPassphrase: config.stellarNetworkPassphrase,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: new (await import("@stellar/stellar-sdk")).Asset(FAKE_USDC.code, FAKE_USDC.issuer),
+          amount: "1.0000000",
+        }),
+      )
+      .setTimeout(300)
+      .build();
+    const outcome = await reconcileBookingBalancePayment(result.db, bookingId, {
+      now,
+      resolveUsdcAsset: resolveUsdc,
+      getTransaction: async () =>
+        ({ status: rpc.Api.GetTransactionStatus.SUCCESS, envelopeXdr: wrong.toXDR() }) as unknown as rpc.Api.GetTransactionResponse,
+    });
+    assert.equal(outcome, "mismatch");
+    const row = await getBookingById(result.db, bookingId);
+    assert.equal(row?.balanceState, "unpaid");
+    assert.equal(row?.balancePaymentTxHash, null);
+    assert.equal(row?.balancePaymentBuiltHash, (await getBookingById(result.db, bookingId))?.balancePaymentBuiltHash);
+    assert.ok(row?.balancePaymentBuiltHash);
+    assert.ok(built.unsignedXdr.length > 0);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("the duplicate balance audit lists bookings with more than one matching provider payment", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress, providerWalletAddress } = await seedLockedBookingWithBalance(result);
+    const payment = (hash: string) => ({
+      type: "payment",
+      from: clientWalletAddress,
+      to: providerWalletAddress,
+      asset_code: FAKE_USDC.code,
+      asset_issuer: FAKE_USDC.issuer,
+      amount: "1400.0000000",
+      transaction_hash: hash,
+      transaction_successful: true,
+    });
+    const duplicates = await findDuplicateBalancePayments(result.db, {
+      resolveUsdcAsset: resolveUsdc,
+      listAccountPayments: async () => [payment("tx-a"), payment("tx-b")],
+    });
+    assert.equal(duplicates.length, 1);
+    assert.equal(duplicates[0]?.bookingId, bookingId);
+    assert.deepEqual(duplicates[0]?.txHashes, ["tx-a", "tx-b"]);
+
+    const single = await findDuplicateBalancePayments(result.db, {
+      resolveUsdcAsset: resolveUsdc,
+      listAccountPayments: async () => [payment("tx-a")],
+    });
+    assert.equal(single.length, 0);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a platform payment confirmed after the provider marked cash preserves paid_cash and records the late payment once", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress, providerWalletAddress } = await seedLockedBookingWithBalance(result);
+    const now = Math.floor(Date.now() / 1000);
+    const built = await buildBalancePayment(result.db, bookingId, clientWalletAddress, {
+      resolveUsdcAsset: resolveUsdc,
+      getAccount: getAccountStub,
+      now,
+    });
+    const builtHash = (await getBookingById(result.db, bookingId))?.balancePaymentBuiltHash;
+    assert.ok(builtHash);
+    await assert.rejects(
+      () =>
+        submitBalancePayment(
+          result.db,
+          bookingId,
+          clientWalletAddress,
+          built.unsignedXdr,
+          {
+            sendTransaction: async () => ({ status: "PENDING", hash: builtHash }) as rpc.Api.SendTransactionResponse,
+            waitForTransaction: async () => {
+              throw new PaymentUnavailableError("timeout");
+            },
+          },
+          now,
+        ),
+      PaymentUnavailableError,
+    );
+    await markBalancePaidCash(result.db, bookingId, providerWalletAddress);
+    const afterCash = await getBookingById(result.db, bookingId);
+    assert.equal(afterCash?.balanceState, "paid_cash");
+    assert.ok(afterCash?.balancePaymentBuiltHash, "a submitted hash is kept to reconcile the late payment");
+
+    const outcome = await reconcileBookingBalancePayment(result.db, bookingId, {
+      now,
+      resolveUsdcAsset: resolveUsdc,
+      getTransaction: async () =>
+        ({ status: rpc.Api.GetTransactionStatus.SUCCESS, envelopeXdr: built.unsignedXdr }) as unknown as rpc.Api.GetTransactionResponse,
+    });
+    assert.equal(outcome, "already_settled");
+    const row = await getBookingById(result.db, bookingId);
+    assert.equal(row?.balanceState, "paid_cash");
+    assert.equal(row?.balancePaymentTxHash, null);
+    assert.equal(row?.balancePaymentBuiltHash, null);
   } finally {
     closeDatabase(result);
   }

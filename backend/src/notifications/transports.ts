@@ -1,5 +1,5 @@
 /** Issue #278: notification transports -- signed webhook and dev log. */
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { logger } from "../observability/logger.js";
 import type { DeliveryNotification, NotificationTransport } from "./types.js";
@@ -20,6 +20,8 @@ export function createWebhookTransport(options: WebhookTransportOptions): Notifi
     name: "webhook",
     async deliver(notification: DeliveryNotification): Promise<void> {
       if (!options.url) throw new Error("Notification webhook URL is not configured");
+      // An empty key would sign every payload with a value anyone can compute.
+      if (!options.secret) throw new Error("Notification webhook secret is not configured");
       const body = JSON.stringify({
         id: notification.id,
         kind: notification.kind,
@@ -65,7 +67,8 @@ export function createLogTransport(log: (message: string, fields?: Record<string
 }
 
 export function verifyWebhookSignature(secret: string, body: string, header: string | undefined): boolean {
-  if (!header) return false;
-  const expected = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-  return header === expected;
+  if (!header || !secret) return false;
+  const expected = Buffer.from(`sha256=${createHmac("sha256", secret).update(body).digest("hex")}`);
+  const received = Buffer.from(header);
+  return received.length === expected.length && timingSafeEqual(received, expected);
 }
