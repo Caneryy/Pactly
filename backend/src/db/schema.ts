@@ -643,6 +643,19 @@ export const bookings = sqliteTable("bookings", {
   /** Story 3.8: private note left by the client on this booking (up to 500 chars). Visible on the booking detail page to the shop and the client, never on the public profile or discovery. */
   note: text("note"),
 
+  /** Issue #257: the quoted strict-receive swap path for this booking's
+   * balance, stored as JSON so the client can review it before signing. */
+  swapQuotePath: text("swap_quote_path"),
+  /** Issue #257: the most the client will be debited for the quoted swap,
+   * integer string in smallest units (AD-7). */
+  swapMaxSendAmount: text("swap_max_send_amount"),
+  /** Issue #257: epoch seconds after which the quoted swap expires and must
+   * be re-quoted. */
+  swapExpiresAt: integer("swap_expires_at"),
+  /** Issue #257: hash of the unsigned swap envelope this backend built, so
+   * the submit route only relays that exact envelope. */
+  swapBuiltHash: text("swap_built_hash"),
+
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   // Issue #261 -- every index here is mirrored in `migrations.ts`'s

@@ -4,18 +4,21 @@ import { ApiError } from "../api/client";
 import {
   approveAppointment,
   buildBalancePayment,
+  buildBalanceSwap,
   completeAppointment,
+  listBalanceSwapAssets,
   markBalancePaidCash,
   markBookingArrived,
   openDispute,
   releaseDeposit,
   submitBalancePayment,
+  submitBalanceSwap,
   submitSignedTransaction,
   withdrawDispute,
 } from "../api/hooks";
 import { isDisputeWindowOpen } from "../lib/serverDispute";
 import { isFreeCancelOpen } from "../lib/serverCancel";
-import { LOCAL_CURRENCY_UNAVAILABLE_NOTE } from "../lib/money";
+import { LOCAL_CURRENCY_UNAVAILABLE_NOTE, smallestUnitToDecimalInput } from "../lib/money";
 import { assertMoneyAction, signXdr, type Session } from "../wallet";
 import { signingAddressMismatch } from "../lib/walletConfirmation";
 import { runTxPipeline } from "../lib/txPipeline";
@@ -25,6 +28,9 @@ import { useFormatTry } from "./TryAmount";
 import type {
   ActionResponse,
   BalanceState,
+  BalanceSwapAssetView,
+  BalanceSwapConvertibleAssetsResponse,
+  BalanceSwapQuote,
   BookingLifecycle,
   DisputeReason,
   Money,
@@ -143,7 +149,109 @@ type DisputeStep =
  * later), `submitBalancePayment` itself polls to a final on-chain result,
  * which can take up to the built transaction's own 5-minute timeout --
  * "Confirm with your passkey…" would sit there, wrong, for all of it. */
-type BalanceActionKind = "pay-balance" | "confirming-balance" | "mark-cash" | "mark-arrived";
+type BalanceActionKind =
+  | "pay-balance"
+  | "confirming-balance"
+  | "swap-build"
+  | "swap-confirm"
+  | "mark-cash"
+  | "mark-arrived";
+
+export interface BalanceSwapPanelProps {
+  loading: boolean;
+  assets?: BalanceSwapConvertibleAssetsResponse["assets"];
+  preview?: { quote: BalanceSwapQuote; unsignedXdr: string };
+  busyAction?: string;
+  isBusy: boolean;
+  /** Formatted balance label (TRY), e.g. "1,400.00 TRY". */
+  balanceLabel: string;
+  onPick: (asset: BalanceSwapAssetView) => void;
+  onConfirm: () => void;
+  onChooseAnother: () => void;
+  onClose: () => void;
+}
+
+/**
+ * Issue #257: the booking-screen balance swap panel. Lists the client's
+ * spendable convertible assets (reserve and open offers already kept back),
+ * then shows the quoted path, maximum send amount and expiry before the
+ * client signs. Pure presentational -- every action is a callback.
+ */
+export function BalanceSwapPanel({
+  loading,
+  assets,
+  preview,
+  busyAction,
+  isBusy,
+  balanceLabel,
+  onPick,
+  onConfirm,
+  onChooseAnother,
+  onClose,
+}: BalanceSwapPanelProps) {
+  return (
+    <div className="booking-card__dispute-panel" aria-label="Pay balance with another asset">
+      {loading && <p>Loading your assets…</p>}
+      {!loading && !preview && assets && assets.length === 0 && (
+        <p>No spendable asset on your account can cover this balance right now.</p>
+      )}
+      {!loading && !preview && assets && assets.length > 0 && (
+        <>
+          <p>Choose an asset to convert into the balance's USDC. Your minimum XLM reserve and open offers stay untouched.</p>
+          <div className="booking-card__actions">
+            {assets.map((entry) => (
+              <button
+                key={`${entry.asset.code}:${entry.asset.issuer ?? "native"}`}
+                type="button"
+                className="button-ghost"
+                disabled={isBusy}
+                onClick={() => onPick(entry.asset)}
+              >
+                {busyAction === "swap-build"
+                  ? "Confirm with your passkey…"
+                  : `Pay with ${entry.asset.code} (up to ${smallestUnitToDecimalInput(entry.maxSendAmount)} ${entry.asset.code})`}
+              </button>
+            ))}
+            <button type="button" className="button-ghost" disabled={isBusy} onClick={onClose}>
+              Never mind
+            </button>
+          </div>
+        </>
+      )}
+      {preview && (
+        <>
+          <p>
+            <strong>Review this swap before signing</strong>
+          </p>
+          <p>
+            You send at most {smallestUnitToDecimalInput(preview.quote.maxSendAmount)} {preview.quote.sourceAsset.code} and receive the full balance of {balanceLabel} in USDC.
+          </p>
+          <p>
+            The USDC arrives in your own account. Use Pay balance afterwards to pay the shop.
+          </p>
+          {preview.quote.path.length > 0 && (
+            <p>
+              Route: {preview.quote.sourceAsset.code} → {preview.quote.path.map((hop) => hop.code).join(" → ")} → {preview.quote.destinationAsset.code}
+            </p>
+          )}
+          <p>Quote expires at {new Date(preview.quote.expiresAt * 1000).toLocaleTimeString()}.</p>
+          <div className="booking-card__actions">
+            <button type="button" className="button-primary" disabled={isBusy} onClick={onConfirm}>
+              {busyAction === "swap-confirm"
+                ? "Confirm with your passkey…"
+                : busyAction === "confirming-balance"
+                  ? "Confirming…"
+                  : "Sign and pay with swap"}
+            </button>
+            <button type="button" className="button-ghost" disabled={isBusy} onClick={onChooseAnother}>
+              Choose another asset
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 type WalletConfirm =
   | { kind: "complete"; address: string }
@@ -217,6 +325,13 @@ export function BookingActions({
    * of this booking confirms it is still `unpaid`, so the client can never
    * fire a second real payment while the first one's outcome is unknown. */
   const [verifyingBalance, setVerifyingBalance] = useState(false);
+  /** Issue #257: balance swap flow -- list spendable convertible assets,
+   * show the quoted path/max send/expiry before signing, then sign and
+   * submit through the balance-payment pipeline. */
+  const [swapPanelOpen, setSwapPanelOpen] = useState(false);
+  const [swapAssets, setSwapAssets] = useState<BalanceSwapConvertibleAssetsResponse["assets"] | undefined>(undefined);
+  const [swapAssetsLoading, setSwapAssetsLoading] = useState(false);
+  const [swapPreview, setSwapPreview] = useState<{ quote: BalanceSwapQuote; unsignedXdr: string } | undefined>(undefined);
   /** Issue #22: the note and evidence hash the disputing party attaches to
    * the dispute before confirming it. */
   const [disputeNote, setDisputeNote] = useState("");
@@ -246,6 +361,12 @@ export function BookingActions({
       }
       if (error.code === "XDR_MISMATCH") {
         return "That transaction no longer matches -- refresh and try again.";
+      }
+      if (error.code === "SWAP_QUOTE_EXPIRED") {
+        return "That swap quote expired. Nothing changed -- get a new quote.";
+      }
+      if (error.code === "INVALID_ASSET") {
+        return error.message || "That asset is not valid on Stellar.";
       }
       return error.message;
     }
@@ -367,6 +488,110 @@ export function BookingActions({
         return;
       }
       setNotice({ text: describeFailure(error), alert: true });
+    } finally {
+      setBusyAction(undefined);
+    }
+  }
+
+  async function loadSwapAssets(activeSession: Session): Promise<void> {
+    setSwapAssetsLoading(true);
+    setSwapAssets(undefined);
+    try {
+      const result = await listBalanceSwapAssets(id, activeSession);
+      setSwapAssets(result.assets);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setNotice({ text: describeFailure(error), alert: true });
+      setSwapPanelOpen(false);
+    } finally {
+      setSwapAssetsLoading(false);
+    }
+  }
+
+  async function handleOpenSwap(): Promise<void> {
+    if (!session || busyAction) return;
+    setNotice(undefined);
+    setSwapPreview(undefined);
+    setSwapPanelOpen(true);
+    await loadSwapAssets(session);
+  }
+
+  async function handleBuildSwap(asset: BalanceSwapAssetView): Promise<void> {
+    if (!session || busyAction) return;
+    setBusyAction("swap-build");
+    setNotice(undefined);
+    try {
+      let assertionToken: string;
+      try {
+        assertionToken = await assertMoneyAction(session);
+      } catch {
+        setNotice({ text: "You didn't sign. Nothing changed -- try again whenever you're ready." });
+        return;
+      }
+      const sourceAssets = asset.issuer ? [{ code: asset.code, issuer: asset.issuer }] : [];
+      const built = await buildBalanceSwap(id, sourceAssets, session, assertionToken);
+      setSwapPreview({ quote: built.quote, unsignedXdr: built.unsignedXdr });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setNotice({ text: describeFailure(error), alert: true });
+    } finally {
+      setBusyAction(undefined);
+    }
+  }
+
+  async function handleConfirmSwap(): Promise<void> {
+    if (!session || !swapPreview || busyAction) return;
+    setBusyAction("swap-confirm");
+    setNotice(undefined);
+    try {
+      const preview = swapPreview;
+      const result = await runTxPipeline({
+        action: "swap balance",
+        build: async () => ({ unsignedXdr: preview.unsignedXdr }),
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitBalanceSwap(id, signedXdr, session),
+        confirm: async () => {
+          setVerifyingBalance(true);
+          try {
+            await onActionSubmitted?.();
+          } finally {
+            setVerifyingBalance(false);
+          }
+          return "unknown" as const;
+        },
+        onStage: (stage) => {
+          if (stage === "submitting") setBusyAction("confirming-balance");
+        },
+      });
+      if (result.status === "done") {
+        setSwapPreview(undefined);
+        setSwapPanelOpen(false);
+        setSwapAssets(undefined);
+        setNotice({ text: "Swap complete. You now hold the USDC -- pay the balance to finish." });
+        onActionSubmitted?.();
+      } else if (result.failure.failureClass === "session-expired") {
+        onUnauthorized?.();
+      } else if (result.failure.failureClass === "connection-lost-unknown-outcome") {
+        setNotice({
+          text: "We couldn't confirm whether this swap went through. Checking your balance before you can try again…",
+          alert: true,
+        });
+      } else {
+        if (result.failure.code === "SWAP_QUOTE_EXPIRED" || result.failure.code === "XDR_MISMATCH" || result.failure.code === "PAYMENT_FAILED") {
+          // A stale path moved no funds: clear the quote and offer a fresh one.
+          setSwapPreview(undefined);
+          void loadSwapAssets(session);
+          setNotice({ text: describeFailure(new ApiError({ code: result.failure.code ?? "", message: result.failure.message }, result.failure.status ?? 0)), alert: true });
+        } else {
+          setNotice({ text: result.failure.message, alert: true });
+        }
+      }
     } finally {
       setBusyAction(undefined);
     }
@@ -693,7 +918,27 @@ export function BookingActions({
                   ? "Confirming…"
                   : `Pay balance (${formatTryAmount(balance.amount)})`}
             </button>
+            <button type="button" className="button-ghost" disabled={isBusy || swapPanelOpen} onClick={() => void handleOpenSwap()}>
+              Pay with another asset
+            </button>
           </div>
+          {swapPanelOpen && (
+            <BalanceSwapPanel
+              loading={swapAssetsLoading}
+              assets={swapAssets}
+              preview={swapPreview}
+              busyAction={busyAction}
+              isBusy={isBusy}
+              balanceLabel={formatTryAmount(balance.amount)}
+              onPick={(asset) => void handleBuildSwap(asset)}
+              onConfirm={() => void handleConfirmSwap()}
+              onChooseAnother={() => setSwapPreview(undefined)}
+              onClose={() => {
+                setSwapPanelOpen(false);
+                setSwapPreview(undefined);
+              }}
+            />
+          )}
         </div>
       )}
 

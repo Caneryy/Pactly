@@ -28,6 +28,7 @@ import { migration as chainEventAnomaliesMigration } from "./0002_chain_event_an
 import { migration as conflictWarningPairsMigration } from "./0003_conflict_warning_pairs.js";
 import { migration as reviewRepliesMigration } from "./0004_review_replies_and_reports.js";
 import { migration as staffMembersMigration, STAFF_INDEXES, ensureStaffIndexes } from "./0005_staff_members.js";
+import { migration as swapPathMigration } from "./0006_swap_path.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -52,6 +53,7 @@ export const MIGRATIONS: readonly Migration[] = [
   conflictWarningPairsMigration,
   reviewRepliesMigration,
   staffMembersMigration,
+  swapPathMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 

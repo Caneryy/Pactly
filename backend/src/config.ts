@@ -158,6 +158,9 @@ export interface Config {
   backendPort: number;
   stellarNetworkPassphrase: string;
   sorobanRpcUrl: string;
+  /** Horizon server for account, trustline and path-finding reads. Falls
+   * back to the network's public Horizon when `HORIZON_URL` is unset. */
+  horizonUrl: string;
   anchorHomeDomain: string;
   /** Issue #254: which local-currency pay-in rail to use when an anchor
    * advertises both. `"auto"` prefers SEP-6 and falls back to SEP-24;
@@ -275,10 +278,15 @@ export interface Config {
 function loadConfig(): Config {
   const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
+  const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
+  const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
+    ? "https://horizon.stellar.org"
+    : "https://horizon-testnet.stellar.org";
   return {
     backendPort: port("BACKEND_PORT"),
-    stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
+    stellarNetworkPassphrase,
     sorobanRpcUrl: required("SOROBAN_RPC_URL"),
+    horizonUrl: optional("HORIZON_URL", defaultHorizonUrl),
     anchorHomeDomain: required("ANCHOR_HOME_DOMAIN"),
     anchorDepositRail: (() => {
       const value = optional("ANCHOR_DEPOSIT_RAIL", "auto").toLowerCase();

@@ -960,6 +960,38 @@ export async function listBookingsWithNonZeroBalance(db: Db): Promise<BookingRow
     .orderBy(asc(bookings.id));
 }
 
+/** Issue #257: stores the quoted strict-receive swap path for a booking's
+ * balance so the client can review it before signing. */
+export function setSwapQuoteSync(
+  db: DbOrTx,
+  id: string,
+  quote: { path: string; maxSendAmount: string; expiresAt: number; builtHash: string },
+): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: quote.path,
+      swapMaxSendAmount: quote.maxSendAmount,
+      swapExpiresAt: quote.expiresAt,
+      swapBuiltHash: quote.builtHash,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #257: clears a stale or spent swap quote so the client must request
+ * a fresh quote before signing anything else. */
+export function clearSwapQuoteSync(db: DbOrTx, id: string): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
 /**
  * Story 3.7's own write path for "paid through Pactly": moves
  * `balanceState` to `"paid_platform"`, stores the on-chain `txHash`, and
@@ -984,6 +1016,10 @@ export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: stri
       balancePaymentBuiltExpiresAt: null,
       balancePaymentSubmittedAt: null,
       balancePaymentReconcileAttemptedAt: null,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
@@ -1013,6 +1049,10 @@ export function markBalancePaidCashIfUnpaidSync(db: DbOrTx, id: string): boolean
       // cleared so it can never be relayed afterwards.
       balancePaymentBuiltHash: sql`CASE WHEN ${bookings.balancePaymentSubmittedAt} IS NULL THEN NULL ELSE ${bookings.balancePaymentBuiltHash} END`,
       balancePaymentBuiltExpiresAt: sql`CASE WHEN ${bookings.balancePaymentSubmittedAt} IS NULL THEN NULL ELSE ${bookings.balancePaymentBuiltExpiresAt} END`,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
