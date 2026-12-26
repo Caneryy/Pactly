@@ -32,6 +32,7 @@ import { migration as swapPathMigration } from "./0006_swap_path.js";
 import { migration as streamNotificationsOperationsMigration } from "./0007_stream_notifications_operations.js";
 import { migration as emailAndProviderSearchMigration, EMAIL_INDEXES, ensureEmailIndexes } from "./0008_email_and_provider_search.js";
 import { migration as shopEmbedOriginsMigration } from "./0009_shop_embed_origins.js";
+import { migration as cacheEntriesMigration } from "./0010_cache_entries.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -60,6 +61,7 @@ export const MIGRATIONS: readonly Migration[] = [
   streamNotificationsOperationsMigration,
   emailAndProviderSearchMigration,
   shopEmbedOriginsMigration,
+  cacheEntriesMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 

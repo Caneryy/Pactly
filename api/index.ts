@@ -20,6 +20,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Hono } from "hono";
 
 import { createApp } from "../backend/src/app.js";
+import { AnchorCacheStore } from "../backend/src/cache/store.js";
 import { closeDatabase, openDatabase } from "../backend/src/db/client.js";
 import { listCategories } from "../backend/src/db/categories.js";
 import { runRunnerTicksOnce } from "../backend/src/runner.js";
@@ -153,7 +154,14 @@ async function handle(store: ObjectStore, req: IncomingMessage, res: ServerRespo
             });
           }
           const root = new Hono();
-          root.route("/api", createApp(database.db, { passkeySponsorAvailable: false, walletLoginAvailable: false }));
+          root.route(
+            "/api",
+            createApp(database.db, {
+              passkeySponsorAvailable: false,
+              walletLoginAvailable: false,
+              cacheStore: new AnchorCacheStore(database.sqlite),
+            }),
+          );
           const response = await root.fetch(
             new Request(url, { method, headers, ...(body !== undefined ? { body: new Uint8Array(body) } : {}) }),
             // `getConnInfo` (rate limiting) reads the socket from here; the
