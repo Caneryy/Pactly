@@ -620,6 +620,60 @@ export interface BalancePaymentBuildResponse {
   unsignedXdr: string;
 }
 
+/** `POST /bookings/:id/balance/swap`'s response -- the quoted strict-receive
+ * path that converts an asset the client holds into USDC equal to the
+ * booking's missing balance, plus the unsigned XDR the client signs before
+ * submitting. Mirrors `backend/src/payments/swap.ts`'s `SwapQuote` exactly. */
+export interface BalanceSwapAssetView {
+  code: string;
+  /** `null` for native XLM, which has no issuer. */
+  issuer?: string | null;
+  native?: boolean;
+}
+
+export interface BalanceSwapQuote {
+  sourceAsset: BalanceSwapAssetView;
+  destinationAsset: BalanceSwapAssetView;
+  destinationAmount: string;
+  /** Exact source amount Horizon quoted, smallest units. */
+  sourceAmount: string;
+  /** Slippage-padded maximum the client sends, smallest units. */
+  maxSendAmount: string;
+  path: BalanceSwapAssetView[];
+  expiresAt: number;
+}
+
+export interface BalanceSwapBuildResponse {
+  /** The quoted path: the asset the client sends, the USDC they receive, the
+   * exact USDC amount, the slippage-padded max send amount, the intermediate
+   * conversion assets, and when the quote expires. */
+  quote: BalanceSwapQuote;
+  /** The unsigned strict-receive path payment XDR the client signs. */
+  unsignedXdr: string;
+}
+
+/** `GET /bookings/:id/balance/swap/convertible-assets`'s response -- the
+ * spendable assets on the client's account that can be converted into the
+ * booking's missing USDC balance, with the amount each would need. */
+export interface BalanceSwapConvertibleAssetsResponse {
+  destinationAsset: BalanceSwapAssetView;
+  destinationAmount: string;
+  assets: Array<{
+    asset: BalanceSwapAssetView;
+    availableBalance: string;
+    requiredAmount: string;
+    maxSendAmount: string;
+    path: BalanceSwapAssetView[];
+    expiresAt: number;
+  }>;
+}
+
+/** `POST /bookings/:id/balance/swap/submit`'s response -- the confirmed
+ * on-chain transaction hash. */
+export interface BalanceSwapSubmitResponse {
+  txHash: string;
+}
+
 /** `POST /bookings/:id/balance/submit`'s response -- the confirmed,
  * on-chain transaction hash. */
 export interface BalancePaymentSubmitResponse {
