@@ -272,6 +272,21 @@ import {
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
+import {
+  InvalidReviewError,
+  InvalidReviewTextError,
+  ReplyExistsError,
+  ReviewExistsError,
+  ReviewForbiddenError,
+  ReviewNotFoundError,
+  ReviewReportExistsError,
+  createReview,
+  hideReview,
+  listReviewReportsForAdmin,
+  replyToReview,
+  reportReview,
+  unhideReview,
+} from "./services/reviews.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -1873,6 +1888,87 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
+  /** Issue #358: the booking's own client reviews a released booking, once. */
+  app.post("/bookings/:id/review", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const review = await createReview(db, bookingId, c.get("walletAddress"), {
+        rating: body?.rating,
+        comment: body?.comment ?? "",
+      });
+      return c.json({ review }, 201);
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_NOT_RELEASED", message: error.message }, 409);
+      }
+      if (error instanceof InvalidReviewError) {
+        return c.json({ code: "INVALID_REVIEW", message: error.message, details: error.details }, 400);
+      }
+      if (error instanceof ReviewExistsError) {
+        return c.json({ code: "REVIEW_EXISTS", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #358: the shop's one public reply to a review. */
+  app.post("/reviews/:id/reply", requirePactlyAuth, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const review = await replyToReview(db, reviewId, c.get("walletAddress"), body?.text);
+      return c.json({ review });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof ReviewForbiddenError) {
+        return c.json({ code: "REVIEW_FORBIDDEN", message: error.message }, 403);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REPLY", message: error.message }, 400);
+      }
+      if (error instanceof ReplyExistsError) {
+        return c.json({ code: "REPLY_EXISTS", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /** Issue #358: a signed-in wallet reports a review to the admins. */
+  app.post("/reviews/:id/report", requirePactlyAuth, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const result = await reportReview(db, reviewId, c.get("walletAddress"), body?.reason);
+      return c.json(result, 201);
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REASON", message: error.message }, 400);
+      }
+      if (error instanceof ReviewReportExistsError) {
+        return c.json({ code: "REPORT_EXISTS", message: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
   /** Issue #152: silence/unsilence reminder on one booking for the owning client. */
   app.post("/bookings/:id/silence-reminder", requirePactlyAuth, async (c) => {
     const bookingId = c.req.param("id");
@@ -2887,6 +2983,53 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // (it is rejected instead); existing bookings are never touched. The
   // audit chain records who did it and when; the reason stays on the profile.
   // ---------------------------------------------------------------------
+
+  app.get("/admin/review-reports", requirePactlyAuth, requireAdmin, async (c) => {
+    const limit = Number(c.req.query("limit") ?? "50");
+    const offset = Number(c.req.query("offset") ?? "0");
+    return c.json({
+      reports: await listReviewReportsForAdmin(db, {
+        limit: Number.isFinite(limit) ? limit : 50,
+        offset: Number.isFinite(offset) ? offset : 0,
+      }),
+    });
+  });
+
+  app.post("/admin/reviews/:id/hide", requirePactlyAuth, requireAdmin, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      await hideReview(db, reviewId, body?.reason);
+      return c.json({ hidden: true });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof InvalidReviewTextError) {
+        return c.json({ code: "INVALID_REASON", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/admin/reviews/:id/unhide", requirePactlyAuth, requireAdmin, async (c) => {
+    const reviewId = c.req.param("id");
+    if (!reviewId) {
+      return c.json({ code: "invalid_request", message: "review id is required." }, 400);
+    }
+    try {
+      await unhideReview(db, reviewId);
+      return c.json({ hidden: false });
+    } catch (error) {
+      if (error instanceof ReviewNotFoundError) {
+        return c.json({ code: "REVIEW_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+  });
 
   app.post("/admin/providers/:id/suspend", requirePactlyAuth, requireAdmin, async (c) => {
     const id = c.req.param("id");
