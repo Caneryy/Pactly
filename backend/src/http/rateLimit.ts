@@ -134,6 +134,12 @@ function rateLimit(
   };
 }
 
+/** The discovery limit on its own, for public read routes registered ahead
+ * of {@link applyRateLimits} (the embeddable widget page). */
+export function discoveryRateLimit(settings: RateLimitSettings): MiddlewareHandler {
+  return rateLimit("discovery", settings.discovery, settings);
+}
+
 /** Registers both limits on `app`. Must run before the routes are
  * registered: Hono runs matching handlers in registration order, and the
  * limit has to sit in front of `requirePactlyAuth` so unauthenticated

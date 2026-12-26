@@ -11,7 +11,8 @@
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test src/lib/*.test.ts test/*.test.ts"
+    "test": "node --import tsx --test src/lib/*.test.ts src/embed/*.test.ts test/*.test.ts",
+    "check:embed-size": "node scripts/check-embed-size.mjs"
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
