@@ -776,6 +776,15 @@ export const chainEventAnomalies = sqliteTable("chain_event_anomalies", {
   firstSeenAt: integer("first_seen_at").notNull(),
 });
 
+/** Persisted dedupe for repeated warnings about the same conflicting slot. */
+export const conflictWarningPairs = sqliteTable("conflict_warning_pairs", {
+  slotId: text("slot_id").notNull(),
+  bookingIdA: text("booking_id_a").notNull(),
+  bookingIdB: text("booking_id_b").notNull(),
+  firstSeenAt: integer("first_seen_at").notNull(),
+  lastLoggedAt: integer("last_logged_at").notNull(),
+}, (table) => [primaryKey({ columns: [table.slotId, table.bookingIdA, table.bookingIdB] })]);
+
 /**
  * Story 2.6's own reconciler dedupe ledger (amended 2026-09-19): the
  * reconciler no longer discovers events off `EscrowEvent.kind` (the SDK

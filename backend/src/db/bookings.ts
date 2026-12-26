@@ -937,7 +937,7 @@ export interface PotentialDoubleSale {
   slotId: string;
 }
 
-export function listPotentialDoubleSales(db: Db, now: number): PotentialDoubleSale[] {
+export function listPotentialDoubleSales(db: Db, now: number, limit = 100): PotentialDoubleSale[] {
   // "Expired" is `<= now` everywhere in this codebase (matches
   // `services/booking.ts`'s `requireHoldNotExpired`); "active" is `> now`.
   // A row exactly at `now` is expired, never both.
@@ -958,8 +958,22 @@ export function listPotentialDoubleSales(db: Db, now: number): PotentialDoubleSa
             OR (other.escrow_state IS NULL AND other.hold_expires_at >= ${now})
           )
       )
+    ORDER BY b.hold_expires_at ASC, b.id ASC
+    LIMIT ${Math.max(1, Math.min(100, Math.floor(limit)))}
   `);
   return rows.map((row) => ({ bookingId: row.booking_id, contractId: row.contract_id, slotId: row.slot_id }));
+}
+
+export function countPotentialDoubleSales(db: Db, now: number): number {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count FROM bookings b
+    WHERE b.escrow_state IS NULL AND b.escrow_contract_id IS NOT NULL AND b.slot_id IS NOT NULL
+      AND b.hold_expires_at IS NOT NULL AND b.hold_expires_at < ${now}
+      AND EXISTS (SELECT 1 FROM bookings other WHERE other.slot_id=b.slot_id AND other.id!=b.id
+        AND ((other.escrow_state IS NOT NULL AND other.escrow_state!='refunded')
+          OR (other.escrow_state IS NULL AND other.hold_expires_at>=${now})))
+  `);
+  return row?.count ?? 0;
 }
 
 /**
@@ -980,7 +994,7 @@ export interface ConflictingBookingPair {
   bookingIdB: string;
 }
 
-export function listConflictingSlotBookings(db: Db, now: number): ConflictingBookingPair[] {
+export function listConflictingSlotBookings(db: Db, now: number, limit = 100): ConflictingBookingPair[] {
   const rows = db.all<{ slot_id: string; booking_a: string; booking_b: string }>(sql`
     SELECT b1.slot_id AS slot_id, b1.id AS booking_a, b2.id AS booking_b
     FROM bookings b1
@@ -992,8 +1006,33 @@ export function listConflictingSlotBookings(db: Db, now: number): ConflictingBoo
         (b2.escrow_state IS NOT NULL AND b2.escrow_state != 'refunded')
         OR (b2.escrow_state IS NULL AND b2.hold_expires_at >= ${now})
       )
+    ORDER BY b1.slot_id ASC, b1.id ASC, b2.id ASC
+    LIMIT ${Math.max(1, Math.min(100, Math.floor(limit)))}
   `);
   return rows.map((row) => ({ slotId: row.slot_id, bookingIdA: row.booking_a, bookingIdB: row.booking_b }));
+}
+
+export function countUnloggedConflictingSlotBookings(db: Db, now: number): number {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count FROM bookings b1 JOIN bookings b2
+      ON b1.slot_id=b2.slot_id AND b1.id<b2.id
+    WHERE b1.slot_id IS NOT NULL AND b1.escrow_state IS NOT NULL AND b1.escrow_state!='refunded'
+      AND ((b2.escrow_state IS NOT NULL AND b2.escrow_state!='refunded')
+        OR (b2.escrow_state IS NULL AND b2.hold_expires_at>=${now}))
+      AND NOT EXISTS (SELECT 1 FROM conflict_warning_pairs p
+        WHERE p.slot_id=b1.slot_id AND p.booking_id_a=b1.id AND p.booking_id_b=b2.id)
+  `);
+  return row?.count ?? 0;
+}
+
+export function recordConflictWarningIfNewSync(db: DbOrTx, pair: ConflictingBookingPair, now: number): boolean {
+  const [bookingIdA, bookingIdB] = [pair.bookingIdA, pair.bookingIdB].sort();
+  const result = db.run(sql`
+    INSERT INTO conflict_warning_pairs (slot_id, booking_id_a, booking_id_b, first_seen_at, last_logged_at)
+    VALUES (${pair.slotId}, ${bookingIdA}, ${bookingIdB}, ${now}, ${now})
+    ON CONFLICT (slot_id, booking_id_a, booking_id_b) DO NOTHING
+  `);
+  return result.changes > 0;
 }
 
 /** One booking the reconciler is allowed to poll, plus the provider wallet
@@ -1014,7 +1053,7 @@ export interface ReconcilableBooking {
  * "stale or out-of-order row" guard starts here, at the query itself, not
  * only in the reconciler's own per-row logic).
  */
-export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooking[]> {
+export async function getReconcilableBookings(db: Db, limit = 100): Promise<ReconcilableBooking[]> {
   const rows = await db
     .select({ booking: bookings, providerAddress: providerProfiles.walletAddress })
     .from(bookings)
@@ -1036,8 +1075,20 @@ export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooki
         // `TERMINAL_ESCROW_STATES_SQL` is built from the constant above.
         sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
-    );
+    )
+    .orderBy(asc(bookings.escrowReconciledAt), asc(bookings.id))
+    .limit(Math.max(1, Math.min(100, Math.floor(limit))));
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));
+}
+
+export async function countReconcilableBookings(db: Db): Promise<number> {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count
+    FROM bookings
+    WHERE escrow_contract_id IS NOT NULL
+      AND (escrow_state IS NULL OR escrow_state NOT IN ${TERMINAL_ESCROW_STATES_SQL})
+  `);
+  return row?.count ?? 0;
 }
 
 /** Returns a single booking with a persisted contract for an explicit
