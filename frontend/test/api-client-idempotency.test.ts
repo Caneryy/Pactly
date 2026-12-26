@@ -10,6 +10,8 @@ const covered = [
   "/bookings/booking-1/reschedule",
   "/bookings/booking-1/balance/pay",
   "/bookings/booking-1/balance/submit",
+  "/bookings/booking-1/balance/swap",
+  "/bookings/booking-1/balance/swap/submit",
   "/me/provider/cash-out",
   "/me/provider/cash-out/identity",
   "/me/provider/cash-out/withdrawal-1/submit",

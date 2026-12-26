@@ -106,6 +106,15 @@ async function handle(store: ObjectStore, req: IncomingMessage, res: ServerRespo
   rewritten.searchParams.delete("path");
   rewritten.pathname = `/api${path ? `/${path.replace(/^\/+/, "")}` : ""}`;
   req.url = `${rewritten.pathname}${rewritten.search}`;
+
+  // Issue #277: long-lived SSE responses are limited on the serverless
+  // deployment. Answer 503 so the browser falls back to polling at once.
+  if (/\/(me|bookings\/[^/]+)\/stream$/.test(rewritten.pathname)) {
+    res.statusCode = 503;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ code: "STREAM_UNAVAILABLE", message: "Live updates are not available in this deployment." }));
+    return;
+  }
   const method = (req.method ?? "GET").toUpperCase();
   const host = req.headers.host ?? "localhost";
   const protocol = (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0] ?? "https";

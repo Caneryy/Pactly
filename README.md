@@ -494,3 +494,11 @@ when deploying a different approved wallet build. The API checks the Wasm
 and live signer against the configured network. Use the Node backend with
 persistent SQLite so every instance sees challenges consumed by other
 requests. The Vercel snapshot adapter returns 503 for these two routes.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Booking lifecycle](docs/booking-lifecycle.md)
+- [Money and amounts](docs/money.md)
+- [Escrow contract boundary](docs/contract.md)
+- [Project summary](docs/PROJECT-SUMMARY.md)
