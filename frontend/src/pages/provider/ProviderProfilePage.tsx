@@ -4,6 +4,8 @@ import { Link, useParams, useSearchParams } from "react-router";
 
 import {
   joinWaitlist,
+  replyToReview,
+  reportReview,
   saveShop,
   submitShopReport,
   unsaveShop,
@@ -15,6 +17,7 @@ import {
 import { ApiError } from "../../api/client";
 import { DepositPill } from "../../components/DepositPill";
 import { ProviderHeader } from "../../components/ProviderHeader";
+import { ReviewList } from "../../components/ReviewList";
 import { SlotChip } from "../../components/SlotChip";
 import { StaffPicker } from "../../components/StaffPicker";
 import { resolveStaffChoice, slotsForChoice, staffQuery } from "../../lib/staff";
@@ -32,13 +35,13 @@ export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const { session } = useSession();
-  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
   // The list behind the verified-session count is the shop owner's alone.
   const { data: ownProfile } = useOwnProviderProfile(session);
   const isOwner = ownProfile !== undefined && ownProfile.id === id;
   const verifiedSessionsQuery = useVerifiedSessionBookings(isOwner ? session : undefined);
   const [showVerifiedSessions, setShowVerifiedSessions] = useState(false);
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
+  const { data: profile, isLoading, error, refetch: refetchProfile } = usePublicProviderProfile(id, session?.token);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
 
@@ -358,6 +361,31 @@ export function ProviderProfilePage() {
             )}
           </div>
         )}
+
+        <div style={{ marginTop: "var(--space-6)" }}>
+          <ReviewList
+            reviews={profile.reviews}
+            summary={profile.reviewSummary}
+            canReply={Boolean(session) && profile.viewerIsOwner === true}
+            canReport={Boolean(session) && profile.viewerIsOwner !== true}
+            onReply={async (reviewId, text) => {
+              if (!session) return;
+              await replyToReview(reviewId, text, session);
+              await refetchProfile();
+            }}
+            onReport={async (reviewId, reason) => {
+              if (!session) return;
+              try {
+                await reportReview(reviewId, reason, session);
+              } catch (failure) {
+                if (failure instanceof ApiError && failure.code === "REPORT_EXISTS") {
+                  throw new Error("You have already reported this review.");
+                }
+                throw failure;
+              }
+            }}
+          />
+        </div>
 
         {!profile.bookingsPaused && selectedSlot !== undefined && (
           <div style={{ marginTop: "var(--space-6)" }}>

@@ -260,4 +260,3 @@ export function getLocalDeposit(bookingId: string, session: Session): Promise<Lo
 export function simulateLocalDeposit(bookingId: string, session: Session): Promise<LocalDepositView> {
   return apiPost<LocalDepositView>(`/bookings/${bookingId}/deposit/local/simulate`, {}, session.token);
 }
-

@@ -119,7 +119,9 @@ async function openBookingFlow(result: OpenDatabaseResult) {
         db: result.db,
         listEscrows,
         platformAddress: platform.publicKey(),
-        log: (message) => anomalies.push(message),
+        log: (message) => {
+          if (message.includes(" anomaly:")) anomalies.push(message);
+        },
       });
       assert.deepEqual(anomalies, []);
       const booking = await getBookingById(result.db, bookingId);

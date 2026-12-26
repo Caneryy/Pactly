@@ -107,6 +107,10 @@ export interface ProviderProfile {
   breaks?: ProviderBreak[];
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
+  /** Issue #358: average and count of the visible reviews. */
+  reviewSummary?: ReviewSummary;
+  /** Issue #358: true when the signed-in caller owns this shop. */
+  viewerIsOwner?: boolean;
 }
 
 /** One client review, tied to the released booking it came from. */
@@ -117,6 +121,31 @@ export interface ProviderReview {
   comment: string;
   /** UTC epoch seconds. */
   createdAt: number;
+  /** Issue #358: the shop's one public reply. */
+  reply: ReviewReply | null;
+}
+
+export interface ReviewReply {
+  text: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Issue #358: average (one decimal) and count of the visible reviews. */
+export interface ReviewSummary {
+  average: number | null;
+  count: number;
+}
+
+/** Issue #358: one report in the admin queue. */
+export interface ReviewReportItem {
+  id: string;
+  reviewId: string;
+  reason: string;
+  reportedByWallet: string;
+  createdAt: number;
+  providerProfileId: string;
+  review: { rating: number; comment: string; hiddenAt: number | null; hiddenReason: string | null };
 }
 
 /** `GET/PUT/DELETE /me/provider/closed-dates` -- the shop's one-off
@@ -170,6 +199,8 @@ export interface ProviderCard {
   earliestSlots: number[];
   timeZone?: string;
   publicHours?: Array<{ weekday: string; hours: string }>;
+  /** Issue #358: present once the shop has enough reviews to show one. */
+  rating?: ReviewSummary | null;
 }
 
 /** Issue #30: what an empty text search offers -- the nearest category

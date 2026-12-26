@@ -265,4 +265,3 @@ export function useProviderBookings(session: Session | undefined) {
     retry: false,
   });
 }
-

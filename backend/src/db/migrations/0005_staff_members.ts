@@ -26,7 +26,7 @@ export function ensureStaffIndexes(sqlite: Database): void {
 }
 
 export const migration: Migration = {
-  version: 2,
+  version: 5,
   // The slot table is rebuilt, which SQLite only allows with foreign keys off.
   foreignKeysOff: true,
   up(sqlite: Database): void {

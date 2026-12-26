@@ -16,6 +16,7 @@ import { SessionsPage } from "./pages/me-sessions/SessionsPage";
 import { ResolutionsPage } from "./pages/admin/ResolutionsPage";
 import { ApplicationsPage } from "./pages/admin/ApplicationsPage";
 import { ApplyPage } from "./pages/apply/ApplyPage";
+import { ReviewReportsPage } from "./pages/admin/ReviewReportsPage";
 import { RequireAdmin, RequireSession } from "./session/SessionProvider";
 
 /** The minimal top bar every screen shares (Task list): brand, and the
@@ -64,6 +65,7 @@ export function App() {
         <Route path="/panel/staff" element={<RequireSession><StaffPage /></RequireSession>} />
         <Route path="/admin/resolutions" element={<RequireAdmin><ResolutionsPage /></RequireAdmin>} />
         <Route path="/admin/applications" element={<RequireAdmin><ApplicationsPage /></RequireAdmin>} />
+        <Route path="/admin/review-reports" element={<RequireAdmin><ReviewReportsPage /></RequireAdmin>} />
       </Routes>
     </>
   );

@@ -652,7 +652,25 @@ export const reviews = sqliteTable("reviews", {
   rating: integer("rating").notNull(),
   comment: text("comment").notNull().default(""),
   createdAt: integer("created_at").notNull(),
+  /** Issue #358: the shop's one public reply, editable for a short window. */
+  replyText: text("reply_text"),
+  replyAt: integer("reply_at"),
+  replyUpdatedAt: integer("reply_updated_at"),
+  /** Issue #358: an admin hid it; hidden reviews are not listed or averaged. */
+  hiddenAt: integer("hidden_at"),
+  hiddenReason: text("hidden_reason"),
 });
+
+/** Issue #358: a shop's or client's report of a review, one per wallet. */
+export const reviewReports = sqliteTable("review_reports", {
+  id: text("id").primaryKey(),
+  reviewId: text("review_id")
+    .notNull()
+    .references(() => reviews.id),
+  reportedByWallet: text("reported_by_wallet").notNull(),
+  reason: text("reason").notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (table) => [unique().on(table.reviewId, table.reportedByWallet)]);
 
 /**
  * Issue #1 (Story 2.3): one row per SEP-6 cash-out a provider starts. The
@@ -811,6 +829,24 @@ export const processedEvents = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.bookingId, table.eventType] })],
 );
+
+/** Malformed or unknown RPC events that must remain visible without changing a booking. */
+export const chainEventAnomalies = sqliteTable("chain_event_anomalies", {
+  eventId: text("event_id").primaryKey(),
+  ledger: integer("ledger").notNull(),
+  reason: text("reason").notNull(),
+  bookingId: text("booking_id"),
+  firstSeenAt: integer("first_seen_at").notNull(),
+});
+
+/** Persisted dedupe for repeated warnings about the same conflicting slot. */
+export const conflictWarningPairs = sqliteTable("conflict_warning_pairs", {
+  slotId: text("slot_id").notNull(),
+  bookingIdA: text("booking_id_a").notNull(),
+  bookingIdB: text("booking_id_b").notNull(),
+  firstSeenAt: integer("first_seen_at").notNull(),
+  lastLoggedAt: integer("last_logged_at").notNull(),
+}, (table) => [primaryKey({ columns: [table.slotId, table.bookingIdA, table.bookingIdB] })]);
 
 /**
  * Story 2.6's own reconciler dedupe ledger (amended 2026-09-19): the
