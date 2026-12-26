@@ -5,7 +5,7 @@ import type { Migration } from "./index.js";
 
 /** Issue #358: a shop's public reply, an admin's hide, and review reports. */
 export const migration: Migration = {
-  version: 2,
+  version: 4,
   up(sqlite: Database): void {
     const columns = [
       ["reply_text", "TEXT"],

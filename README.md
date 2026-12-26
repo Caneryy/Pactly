@@ -404,6 +404,8 @@ Do not auto-yield every lock. A 6-hour barber hold is not worth the risk; a 72-h
 
 ## Other commands
 
+If a booking, partner, worker, or database needs operator attention, start with the [operator runbooks](docs/runbooks/README.md).
+
 ```bash
 npm run -w backend seed:demo   # same seed data as demo:reset, without deleting the database first
 npm run build                  # type-check and build backend and frontend
