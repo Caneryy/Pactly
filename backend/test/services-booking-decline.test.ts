@@ -21,7 +21,7 @@ import {
 } from "../src/services/booking.js";
 import { getPublicProviderProfile } from "../src/services/profile.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
-import { getBookingById, updateEscrowContractId, updateEscrowStateSync } from "../src/db/bookings.js";
+import { declineBookingHoldSync, getBookingById, updateEscrowContractId, updateEscrowStateSync } from "../src/db/bookings.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
 
 const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE00000000000000000000000000000000000000000" }) };
@@ -136,6 +136,25 @@ test("another shop cannot decline the hold", async () => {
 
     const booking = await getBookingById(seed.result.db, seed.bookingId);
     assert.equal(booking?.declinedAt, null);
+  } finally {
+    closeDatabase(seed.result);
+  }
+});
+
+test("the decline write itself refuses a booking that was locked after the caller's read", async () => {
+  const seed = await seedHold();
+  try {
+    // The reconciler locks the booking between `declineHold`'s read and its
+    // write: the conditional UPDATE alone must leave it untouched.
+    seed.result.sqlite.prepare(`UPDATE bookings SET escrow_state = 'locked' WHERE id = ?`).run(seed.bookingId);
+    const before = await getBookingById(seed.result.db, seed.bookingId);
+
+    assert.equal(declineBookingHoldSync(seed.result.db, seed.bookingId, NOW + 10), false);
+
+    const after = await getBookingById(seed.result.db, seed.bookingId);
+    assert.equal(after?.declinedAt, null);
+    assert.equal(after?.holdExpiresAt, before?.holdExpiresAt);
+    assert.equal(after?.escrowState, "locked");
   } finally {
     closeDatabase(seed.result);
   }

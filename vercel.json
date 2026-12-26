@@ -6,7 +6,7 @@
   "outputDirectory": "frontend/dist",
   "headers": [
     {
-      "source": "/((?!api/|embed/).*)",
+      "source": "/((?!api/|embed/[^/]+$).*)",
       "headers": [
         {
           "key": "Content-Security-Policy",

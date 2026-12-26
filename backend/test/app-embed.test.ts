@@ -181,5 +181,9 @@ test("vercel.json: the embed path is rewritten to the function and is the only p
   const pattern = new RegExp(`^${csp.source}$`);
   assert.ok(pattern.test("/discover") && pattern.test("/providers/abc") && pattern.test("/proof/1"));
   assert.ok(!pattern.test("/embed/abc"));
+  // Only the single-segment widget path is exempt: anything else under
+  // /embed/ falls through to the app's index.html and keeps the site policy.
+  assert.ok(pattern.test("/embed/a/b") && pattern.test("/embed/") && pattern.test("/embed") && pattern.test("/embed/abc/"));
+  assert.ok(pattern.test("/embedded") && pattern.test("/embed/a/b/c"));
   assert.ok(!pattern.test("/api/health"));
 });

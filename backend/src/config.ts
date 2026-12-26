@@ -158,6 +158,9 @@ export interface Config {
   backendPort: number;
   stellarNetworkPassphrase: string;
   sorobanRpcUrl: string;
+  /** Horizon server for account, trustline and path-finding reads. Falls
+   * back to the network's public Horizon when `HORIZON_URL` is unset. */
+  horizonUrl: string;
   anchorHomeDomain: string;
   /** Issue #254: which local-currency pay-in rail to use when an anchor
    * advertises both. `"auto"` prefers SEP-6 and falls back to SEP-24;
@@ -233,6 +236,15 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Issue #279: token required by `/metrics`; empty disables token access. */
+  metricsToken: string;
+  /** Issue #279: comma-separated IP allowlist for `/metrics`. */
+  metricsAllowlist: string[];
+  /** Issue #278: optional signed webhook for notification delivery. */
+  notificationWebhookUrl: string;
+  notificationWebhookSecret: string;
+  notificationMaxAttempts: number;
+  notificationBackoffMs: number;
   /** `native` selects the Pactly contract adapter. Anything else leaves the
    * TTL keeper idle, which is the current Trustless Work deployment. */
   escrowProvider: string;
@@ -275,10 +287,15 @@ export interface Config {
 function loadConfig(): Config {
   const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
+  const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
+  const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
+    ? "https://horizon.stellar.org"
+    : "https://horizon-testnet.stellar.org";
   return {
     backendPort: port("BACKEND_PORT"),
-    stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
+    stellarNetworkPassphrase,
     sorobanRpcUrl: required("SOROBAN_RPC_URL"),
+    horizonUrl: optional("HORIZON_URL", defaultHorizonUrl),
     anchorHomeDomain: required("ANCHOR_HOME_DOMAIN"),
     anchorDepositRail: (() => {
       const value = optional("ANCHOR_DEPOSIT_RAIL", "auto").toLowerCase();
@@ -314,6 +331,12 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    metricsToken: optional("PACTLY_METRICS_TOKEN", ""),
+    metricsAllowlist: optionalList("PACTLY_METRICS_ALLOWLIST", ""),
+    notificationWebhookUrl: optional("PACTLY_NOTIFICATION_WEBHOOK_URL", ""),
+    notificationWebhookSecret: optional("PACTLY_NOTIFICATION_WEBHOOK_SECRET", ""),
+    notificationMaxAttempts: optionalPositiveInt("PACTLY_NOTIFICATION_MAX_ATTEMPTS", 5),
+    notificationBackoffMs: optionalPositiveInt("PACTLY_NOTIFICATION_BACKOFF_MS", 60_000),
     escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
     escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
     ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),

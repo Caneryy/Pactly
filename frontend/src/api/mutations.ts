@@ -54,6 +54,8 @@ export const mutationDefinitions = {
   },
   buildBalancePayment: { invalidates: bookingKeys },
   submitBalancePayment: { invalidates: bookingKeys },
+  buildBalanceSwap: { invalidates: bookingKeys },
+  submitBalanceSwap: { invalidates: bookingKeys },
   markBalancePaidCash: { invalidates: bookingKeys },
   markBookingArrived: { invalidates: bookingKeys },
   declineHold: { invalidates: bookingKeys },
