@@ -158,7 +158,7 @@ async function applyDepositStatus(
 async function applyCashOutStatus(db: Db, row: CashOutRow, anchorStatus: string, nowSeconds: number, message?: string): Promise<void> {
   let status = row.status;
   if (anchorStatus === "completed") status = "paid_out";
-  else if (releaseReason(anchorStatus)) status = "failed";
+  else if (releaseReason(anchorStatus)) status = row.paymentTxHash ? "sent" : "failed";
   else status = row.paymentTxHash ? "sent" : "waiting";
 
   // Same write and audit entry as the cash-out view's own refresh.
