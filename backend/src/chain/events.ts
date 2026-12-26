@@ -56,8 +56,16 @@ export interface ChainEvent {
   timestamp?: number;
 }
 
+export interface ChainEventAnomaly {
+  id: string;
+  ledger: number;
+  reason: "unknown-name" | "malformed";
+  bookingId?: string;
+}
+
 export interface FetchEventsResult {
   events: ChainEvent[];
+  anomalies?: ChainEventAnomaly[];
   /** Always present, even for an empty batch -- `getEvents` advances the
    * retention window's cursor regardless of whether anything matched. */
   cursor: string;
@@ -70,9 +78,11 @@ export type FetchEvents = (cursor: string | undefined) => Promise<FetchEventsRes
 
 function bookingIdHex(value: unknown): string | undefined {
   if (value instanceof Uint8Array) {
+    if (value.byteLength !== 16) return undefined;
     return Buffer.from(value).toString("hex");
   }
   if (Buffer.isBuffer(value)) {
+    if (value.byteLength !== 16) return undefined;
     return value.toString("hex");
   }
   return undefined;
@@ -191,47 +201,68 @@ function decodeV1Layout(
 }
 
 /** Exported so `decodeEvent` -- the only code that turns a raw RPC event
- * into the `ChainEvent` the worker consumes -- can be unit-tested on its
+ * into a tagged decoded/anomaly/ignored result -- can be unit-tested on its
  * own, with hand-built `ScVal`s, never a real RPC round trip.
  *
  * `expectedContractId` defaults to the configured escrow id. When that id
- * is set, an event from any other contract is skipped even if it reuses
- * Pactly's topic names. An unknown future schema version is skipped, never
- * thrown on. A decode that cannot make sense of the payload also returns
- * `undefined` rather than throwing, so one bad event cannot stall a page. */
+ * is set, an event from any other contract is ignored even if it reuses
+ * Pactly's topic names. Unknown event names and malformed payloads are
+ * surfaced as compact anomalies, never thrown, so one bad event cannot
+ * stall a page. */
 export function decodeEvent(
   raw: rpc.Api.EventResponse,
   expectedContractId: string = config.escrowContractId,
-): ChainEvent | undefined {
+): DecodeEventResult {
+  return decodeEventResult(raw, expectedContractId);
+}
+
+export type DecodeEventResult =
+  | { kind: "decoded"; event: ChainEvent }
+  | { kind: "unknown-name"; anomaly: ChainEventAnomaly }
+  | { kind: "malformed"; anomaly: ChainEventAnomaly }
+  | { kind: "ignored" };
+
+export function decodeEventResult(
+  raw: rpc.Api.EventResponse,
+  expectedContractId: string = config.escrowContractId,
+): DecodeEventResult {
+  const anomaly = (reason: "unknown-name" | "malformed", bookingId?: string): DecodeEventResult => ({
+    kind: reason,
+    anomaly: { id: raw.id, ledger: raw.ledger, reason, ...(bookingId ? { bookingId } : {}) },
+  });
   try {
-    if (!raw.topic || raw.topic.length < 2) return undefined;
+    if (!raw.topic || raw.topic.length < 1) return anomaly("malformed");
 
     const eventContractId = contractIdOf(raw);
     if (expectedContractId && eventContractId && eventContractId !== expectedContractId) {
-      return undefined;
+      return { kind: "ignored" };
     }
     if (expectedContractId && !eventContractId) {
       // A configured decoder must see the emitting contract. Tests that
       // build events by hand leave `ESCROW_CONTRACT_ID` empty, so they
       // still decode without a contract id on the fixture.
-      return undefined;
+      return { kind: "ignored" };
     }
 
     const topic0 = scValToNative(raw.topic[0] as NonNullable<(typeof raw.topic)[0]>);
-    if (!isEventName(topic0)) return undefined;
+    if (typeof topic0 !== "string" || !isEventName(topic0)) return anomaly("unknown-name");
 
     if (raw.topic.length === 2) {
-      return decodeOldLayout(raw, topic0);
+      const event = decodeOldLayout(raw, topic0);
+      return event ? { kind: "decoded", event } : anomaly("malformed", bookingIdHex(scValToNative(raw.topic[1] as NonNullable<(typeof raw.topic)[1]>)));
     }
 
     const version = scValToNative(raw.topic[1] as NonNullable<(typeof raw.topic)[1]>);
     if (version === EVENT_SCHEMA_V1) {
-      return decodeV1Layout(raw, topic0);
+      const event = decodeV1Layout(raw, topic0);
+      return event ? { kind: "decoded", event } : anomaly("malformed", bookingIdHex(scValToNative(raw.topic[2] as NonNullable<(typeof raw.topic)[2]>)));
     }
-    // Unknown future schema: skip rather than throw.
-    return undefined;
+    // Unknown future schema is malformed from this worker's perspective.
+    return anomaly("malformed", raw.topic.length >= 3
+      ? bookingIdHex(scValToNative(raw.topic[2] as NonNullable<(typeof raw.topic)[2]>))
+      : undefined);
   } catch {
-    return undefined;
+    return anomaly("malformed");
   }
 }
 
@@ -257,11 +288,13 @@ export function defaultFetchEvents(
       : { filters: [{ type: "contract", contractIds: [contractId] }], startLedger, limit };
     const response = await server.getEvents(request);
     const events: ChainEvent[] = [];
+    const anomalies: ChainEventAnomaly[] = [];
     for (const raw of response.events) {
       const decoded = decodeEvent(raw, contractId);
-      if (decoded) events.push(decoded);
+      if (decoded.kind === "decoded") events.push(decoded.event);
+      else if (decoded.kind !== "ignored") anomalies.push(decoded.anomaly);
     }
-    return { events, cursor: response.cursor };
+    return { events, anomalies, cursor: response.cursor };
   };
 }
 

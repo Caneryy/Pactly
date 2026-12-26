@@ -7,6 +7,9 @@
 import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
+import { notifyStreamSubscribers, publishStreamEventSync } from "../http/stream.js";
+import { insertStreamEventSync } from "./streamEvents.js";
+import { cancelBookingNotificationsSync } from "../notifications/bookingHooks.js";
 import {
   availabilitySlots,
   bookings,
@@ -46,6 +49,9 @@ export interface NewBooking {
   holdExpiresAt?: number;
   /** Issues #146-#148: JSON-encoded intake answers (see the schema). */
   intakeAnswers?: string;
+  /** Issue #359: the staff member the slot belongs to; null/absent for the
+   * shop's default calendar. */
+  staffId?: string | null;
   createdAt: number;
 }
 
@@ -104,12 +110,12 @@ export async function insertBookingHoldIfSlotFree(
     INSERT INTO bookings (
       id, provider_profile_id, client_wallet_address, client_email, token_address,
       deposit_amount, balance_amount, cancel_deadline, slot_id, hold_expires_at,
-      balance_state, intake_answers, created_at
+      balance_state, intake_answers, staff_id, created_at
     )
     SELECT
       ${values.id}, ${values.providerProfileId}, ${values.clientWalletAddress}, ${values.clientEmail ?? null}, ${values.tokenAddress},
       ${values.depositAmount}, ${values.balanceAmount ?? "0"}, ${values.cancelDeadline}, ${values.slotId}, ${values.holdExpiresAt},
-      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.createdAt}
+      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.staffId ?? null}, ${values.createdAt}
     WHERE NOT EXISTS (
       SELECT 1 FROM bookings existing
       WHERE existing.slot_id = ${values.slotId}
@@ -276,7 +282,7 @@ export async function releaseUnpaidHoldsForProviderDate(
   rangeEnd: number,
   now: number,
 ): Promise<ReleaseHoldsForDateResult> {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const rows = tx
       .select({ booking: bookings, slotStartsAt: availabilitySlots.startsAt })
       .from(bookings)
@@ -332,8 +338,15 @@ export async function releaseUnpaidHoldsForProviderDate(
         .run();
     }
 
+    for (const row of released) {
+      insertStreamEventSync(tx, row.bookingId, "hold_released", { holdState: "released" });
+      cancelBookingNotificationsSync(tx, row.bookingId);
+    }
+
     return { released, needsResolution };
   });
+  for (const row of result.released) notifyStreamSubscribers(row.bookingId);
+  return result;
 }
 
 /**
@@ -542,6 +555,7 @@ export async function updateBalanceState(db: Db, id: string, balanceState: Balan
   if (result.changes === 0) {
     throw new TypeError(`No booking exists with id "${id}"`);
   }
+  publishStreamEventSync(db, id, "balance_state", { balanceState });
 }
 
 /** Issue #6: how long a first-deploy claim is honored before a later lock
@@ -873,8 +887,120 @@ export function setEscrowActionSubmittedAtSync(db: DbOrTx, id: string, action: E
  * computed hash does not match it. Not write-once -- a declined signature
  * must still be retryable, so a later `buildBalancePayment` call simply
  * overwrites whatever was stored before. */
-export function setBalancePaymentBuiltHashSync(db: DbOrTx, id: string, hash: string): void {
-  db.update(bookings).set({ balancePaymentBuiltHash: hash }).where(eq(bookings.id, id)).run();
+export function setBalancePaymentBuiltHashSync(
+  db: DbOrTx,
+  id: string,
+  hash: string,
+  builtExpiresAt: number | null = null,
+): void {
+  db.update(bookings)
+    .set({
+      balancePaymentBuiltHash: hash,
+      balancePaymentBuiltExpiresAt: builtExpiresAt,
+      balancePaymentSubmittedAt: null,
+      balancePaymentReconcileAttemptedAt: null,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #249: records that a signed balance-payment envelope was relayed,
+ * before waiting on the network, so a timeout leaves the row in the
+ * client-visible `"confirming"` state for the runner to reconcile. */
+export function recordBalancePaymentSubmittedSync(db: DbOrTx, id: string, submittedAt: number): void {
+  db.update(bookings)
+    .set({ balancePaymentSubmittedAt: submittedAt })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #249: releases a built envelope the network never saw (or that
+ * failed) once its time bounds have passed, so a fresh build is allowed. */
+export function releaseBalancePaymentBuiltHashSync(db: DbOrTx, id: string): void {
+  db.update(bookings)
+    .set({
+      balancePaymentBuiltHash: null,
+      balancePaymentBuiltExpiresAt: null,
+      balancePaymentSubmittedAt: null,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #249: atomic 15-second cool-down for the manual balance "check
+ * again" route, same shape as {@link claimEscrowReconcileSync}. */
+export function claimBalanceReconcileSync(db: DbOrTx, bookingId: string, now: number): boolean {
+  const result = db.run(sql`
+    UPDATE bookings
+    SET balance_payment_reconcile_attempted_at = ${now}
+    WHERE id = ${bookingId}
+      AND balance_payment_built_hash IS NOT NULL
+      AND (
+        balance_payment_reconcile_attempted_at IS NULL
+        OR balance_payment_reconcile_attempted_at <= ${now - 15}
+      )
+  `);
+  return result.changes > 0;
+}
+
+/** Issue #249: every built-but-unconfirmed balance payment the runner must
+ * look up, including one whose late confirmation races a cash mark. */
+export async function listBookingsWithUnconfirmedBalancePayment(db: Db): Promise<BookingRow[]> {
+  return db
+    .select()
+    .from(bookings)
+    .where(
+      and(
+        isNotNull(bookings.balancePaymentBuiltHash),
+        or(
+          eq(bookings.balanceState, "unpaid"),
+          and(eq(bookings.balanceState, "paid_cash"), isNotNull(bookings.balancePaymentSubmittedAt)),
+        ),
+      ),
+    )
+    .orderBy(asc(bookings.id));
+}
+
+/** Issue #249: every booking with a balance to audit for duplicate
+ * provider payments. */
+export async function listBookingsWithNonZeroBalance(db: Db): Promise<BookingRow[]> {
+  return db
+    .select()
+    .from(bookings)
+    .where(ne(bookings.balanceAmount, "0"))
+    .orderBy(asc(bookings.id));
+}
+
+/** Issue #257: stores the quoted strict-receive swap path for a booking's
+ * balance so the client can review it before signing. */
+export function setSwapQuoteSync(
+  db: DbOrTx,
+  id: string,
+  quote: { path: string; maxSendAmount: string; expiresAt: number; builtHash: string },
+): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: quote.path,
+      swapMaxSendAmount: quote.maxSendAmount,
+      swapExpiresAt: quote.expiresAt,
+      swapBuiltHash: quote.builtHash,
+    })
+    .where(eq(bookings.id, id))
+    .run();
+}
+
+/** Issue #257: clears a stale or spent swap quote so the client must request
+ * a fresh quote before signing anything else. */
+export function clearSwapQuoteSync(db: DbOrTx, id: string): void {
+  db.update(bookings)
+    .set({
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
+    .where(eq(bookings.id, id))
+    .run();
 }
 
 /**
@@ -894,9 +1020,23 @@ export function setBalancePaymentBuiltHashSync(db: DbOrTx, id: string, hash: str
 export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: string): boolean {
   const result = db
     .update(bookings)
-    .set({ balanceState: "paid_platform", balancePaymentTxHash: txHash, balancePaymentBuiltHash: null })
+    .set({
+      balanceState: "paid_platform",
+      balancePaymentTxHash: txHash,
+      balancePaymentBuiltHash: null,
+      balancePaymentBuiltExpiresAt: null,
+      balancePaymentSubmittedAt: null,
+      balancePaymentReconcileAttemptedAt: null,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_platform" });
+  }
   return result.changes > 0;
 }
 
@@ -915,9 +1055,24 @@ export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: stri
 export function markBalancePaidCashIfUnpaidSync(db: DbOrTx, id: string): boolean {
   const result = db
     .update(bookings)
-    .set({ balanceState: "paid_cash", balancePaymentBuiltHash: null })
+    .set({
+      balanceState: "paid_cash",
+      // Keep a hash that was already submitted so the runner can still
+      // detect a late platform confirmation and report it, instead of
+      // silently losing track of money that moved; an unsubmitted build is
+      // cleared so it can never be relayed afterwards.
+      balancePaymentBuiltHash: sql`CASE WHEN ${bookings.balancePaymentSubmittedAt} IS NULL THEN NULL ELSE ${bookings.balancePaymentBuiltHash} END`,
+      balancePaymentBuiltExpiresAt: sql`CASE WHEN ${bookings.balancePaymentSubmittedAt} IS NULL THEN NULL ELSE ${bookings.balancePaymentBuiltExpiresAt} END`,
+      swapQuotePath: null,
+      swapMaxSendAmount: null,
+      swapExpiresAt: null,
+      swapBuiltHash: null,
+    })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_cash" });
+  }
   return result.changes > 0;
 }
 
@@ -937,7 +1092,7 @@ export interface PotentialDoubleSale {
   slotId: string;
 }
 
-export function listPotentialDoubleSales(db: Db, now: number): PotentialDoubleSale[] {
+export function listPotentialDoubleSales(db: Db, now: number, limit = 100): PotentialDoubleSale[] {
   // "Expired" is `<= now` everywhere in this codebase (matches
   // `services/booking.ts`'s `requireHoldNotExpired`); "active" is `> now`.
   // A row exactly at `now` is expired, never both.
@@ -958,8 +1113,22 @@ export function listPotentialDoubleSales(db: Db, now: number): PotentialDoubleSa
             OR (other.escrow_state IS NULL AND other.hold_expires_at >= ${now})
           )
       )
+    ORDER BY b.hold_expires_at ASC, b.id ASC
+    LIMIT ${Math.max(1, Math.min(100, Math.floor(limit)))}
   `);
   return rows.map((row) => ({ bookingId: row.booking_id, contractId: row.contract_id, slotId: row.slot_id }));
+}
+
+export function countPotentialDoubleSales(db: Db, now: number): number {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count FROM bookings b
+    WHERE b.escrow_state IS NULL AND b.escrow_contract_id IS NOT NULL AND b.slot_id IS NOT NULL
+      AND b.hold_expires_at IS NOT NULL AND b.hold_expires_at < ${now}
+      AND EXISTS (SELECT 1 FROM bookings other WHERE other.slot_id=b.slot_id AND other.id!=b.id
+        AND ((other.escrow_state IS NOT NULL AND other.escrow_state!='refunded')
+          OR (other.escrow_state IS NULL AND other.hold_expires_at>=${now})))
+  `);
+  return row?.count ?? 0;
 }
 
 /**
@@ -980,7 +1149,7 @@ export interface ConflictingBookingPair {
   bookingIdB: string;
 }
 
-export function listConflictingSlotBookings(db: Db, now: number): ConflictingBookingPair[] {
+export function listConflictingSlotBookings(db: Db, now: number, limit = 100): ConflictingBookingPair[] {
   const rows = db.all<{ slot_id: string; booking_a: string; booking_b: string }>(sql`
     SELECT b1.slot_id AS slot_id, b1.id AS booking_a, b2.id AS booking_b
     FROM bookings b1
@@ -992,8 +1161,33 @@ export function listConflictingSlotBookings(db: Db, now: number): ConflictingBoo
         (b2.escrow_state IS NOT NULL AND b2.escrow_state != 'refunded')
         OR (b2.escrow_state IS NULL AND b2.hold_expires_at >= ${now})
       )
+    ORDER BY b1.slot_id ASC, b1.id ASC, b2.id ASC
+    LIMIT ${Math.max(1, Math.min(100, Math.floor(limit)))}
   `);
   return rows.map((row) => ({ slotId: row.slot_id, bookingIdA: row.booking_a, bookingIdB: row.booking_b }));
+}
+
+export function countUnloggedConflictingSlotBookings(db: Db, now: number): number {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count FROM bookings b1 JOIN bookings b2
+      ON b1.slot_id=b2.slot_id AND b1.id<b2.id
+    WHERE b1.slot_id IS NOT NULL AND b1.escrow_state IS NOT NULL AND b1.escrow_state!='refunded'
+      AND ((b2.escrow_state IS NOT NULL AND b2.escrow_state!='refunded')
+        OR (b2.escrow_state IS NULL AND b2.hold_expires_at>=${now}))
+      AND NOT EXISTS (SELECT 1 FROM conflict_warning_pairs p
+        WHERE p.slot_id=b1.slot_id AND p.booking_id_a=b1.id AND p.booking_id_b=b2.id)
+  `);
+  return row?.count ?? 0;
+}
+
+export function recordConflictWarningIfNewSync(db: DbOrTx, pair: ConflictingBookingPair, now: number): boolean {
+  const [bookingIdA, bookingIdB] = [pair.bookingIdA, pair.bookingIdB].sort();
+  const result = db.run(sql`
+    INSERT INTO conflict_warning_pairs (slot_id, booking_id_a, booking_id_b, first_seen_at, last_logged_at)
+    VALUES (${pair.slotId}, ${bookingIdA}, ${bookingIdB}, ${now}, ${now})
+    ON CONFLICT (slot_id, booking_id_a, booking_id_b) DO NOTHING
+  `);
+  return result.changes > 0;
 }
 
 /** One booking the reconciler is allowed to poll, plus the provider wallet
@@ -1014,7 +1208,7 @@ export interface ReconcilableBooking {
  * "stale or out-of-order row" guard starts here, at the query itself, not
  * only in the reconciler's own per-row logic).
  */
-export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooking[]> {
+export async function getReconcilableBookings(db: Db, limit = 100): Promise<ReconcilableBooking[]> {
   const rows = await db
     .select({ booking: bookings, providerAddress: providerProfiles.walletAddress })
     .from(bookings)
@@ -1036,8 +1230,20 @@ export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooki
         // `TERMINAL_ESCROW_STATES_SQL` is built from the constant above.
         sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
-    );
+    )
+    .orderBy(asc(bookings.escrowReconciledAt), asc(bookings.id))
+    .limit(Math.max(1, Math.min(100, Math.floor(limit))));
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));
+}
+
+export async function countReconcilableBookings(db: Db): Promise<number> {
+  const row = db.get<{ count: number }>(sql`
+    SELECT COUNT(*) AS count
+    FROM bookings
+    WHERE escrow_contract_id IS NOT NULL
+      AND (escrow_state IS NULL OR escrow_state NOT IN ${TERMINAL_ESCROW_STATES_SQL})
+  `);
+  return row?.count ?? 0;
 }
 
 /** Returns a single booking with a persisted contract for an explicit
@@ -1180,6 +1386,9 @@ export async function listBookingRowsForProviderInRange(
 
 export interface AnchorDepositSnapshot {
   id: string;
+  /** Issue #254: which pay-in rail opened this transfer. Omitted on poll
+   * refreshes so the stored rail is left untouched. */
+  rail?: "sep6" | "sep24";
   status: string;
   moreInfoUrl?: string | null;
   bankDetailsJson?: string | null;
@@ -1205,6 +1414,7 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
     .update(bookings)
     .set({
       anchorDepositId: snapshot.id,
+      ...(snapshot.rail ? { anchorDepositRail: snapshot.rail } : {}),
       anchorDepositStatus: snapshot.status,
       anchorDepositMoreInfoUrl: snapshot.moreInfoUrl ?? null,
       anchorDepositBankDetails: snapshot.bankDetailsJson ?? null,
@@ -1228,6 +1438,9 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
         ),
       ),
     );
+  if (result.changes > 0) {
+    publishStreamEventSync(db, bookingId, "anchor_status", { anchorStatus: snapshot.status });
+  }
   return result.changes > 0;
 }
 
@@ -1279,6 +1492,10 @@ export function declineBookingHoldSync(db: DbOrTx, bookingId: string, now: numbe
       ),
     )
     .run();
+  if (result.changes > 0) {
+    cancelBookingNotificationsSync(db, bookingId);
+    publishStreamEventSync(db, bookingId, "hold_released", { holdState: "declined" });
+  }
   return result.changes > 0;
 }
 

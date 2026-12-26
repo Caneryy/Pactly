@@ -8,13 +8,16 @@ import {
   fundDepositWithRetry,
   getBooking,
   getLocalDeposit,
+  getLocalDepositIdentity,
   getQuote,
   lockDeposit,
   openLocalDeposit,
   requestAnchorChallenge,
   rescheduleBooking,
   reconcileBooking,
+  retryLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositIdentity,
   submitLocalDepositTrustline,
   submitSignedTransaction,
   updateIntakeAnswers,
@@ -26,7 +29,7 @@ import {
   queryKeys,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
+import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse, Sep12Field } from "../../api/types";
 import { DepositPill } from "../../components/DepositPill";
 import { EscrowConfirmation } from "../../components/EscrowConfirmation";
 import { EscrowLane } from "../../components/EscrowLane";
@@ -41,13 +44,15 @@ import { WalletAddressConfirm } from "../../components/WalletAddressConfirm";
 import { ESCROW_UNAVAILABLE_CODE } from "../../lib/escrowConfirmation";
 import { formatFiatAmount, formatMoney } from "../../lib/money";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
-import { formatSlotDay, formatSlotTime, formatSlotWithZone } from "../../lib/time";
+import { formatSlotDay, formatSlotTime, formatSlotWithZone, groupSlotsByDay } from "../../lib/time";
 import { signingAddressMismatch } from "../../lib/walletConfirmation";
 import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote } from "../../lib/quoteFreshness";
 import { signInErrorMessage } from "../../components/SignInPanel";
 import { SignInCancelledError, assertMoneyAction, signXdr, type Session } from "../../wallet";
 import { runTxPipeline } from "../../lib/txPipeline";
 import { resumeInit, resumeUrl } from "../../lib/resumeFlow";
+import { isAnchorCompletionMessage } from "../../lib/anchorPopup";
+import { ANCHOR_HOME_DOMAIN } from "../../wallet/endpoints";
 
 /** A human-readable display phase -- distinct from the ref-based "engine"
  * state below (review follow-up: the engine state -- which contractId is
@@ -131,6 +136,29 @@ function parseIntegerSlot(raw: string | null): number | undefined {
  * seal. Sign-in is requested only once the client actually commits to
  * holding the slot (EXPERIENCE.md: "sign-in requested only at payment").
  */
+/** Issue #258: keeps the existing deposit view (status, hold, rail) and
+ * applies the exact `fields`/`existing` shape the backend identity step
+ * returns, so the panel reads one contract. */
+function identityDepositView(
+  current: LocalDepositView | undefined,
+  result: { fields?: Sep12Field[]; existing?: Record<string, unknown> },
+  fallbackHoldExpiresAt?: number | null,
+): LocalDepositView {
+  return {
+    ...(current ?? {
+      status: "waiting",
+      statusLabel: "Waiting for your transfer",
+      rail: "sep6",
+      bankDetails: {},
+      holdExpiresAt: fallbackHoldExpiresAt ?? null,
+      sandbox: false,
+    }),
+    needsIdentity: true,
+    fields: result.fields ?? [],
+    existing: result.existing ?? {},
+  };
+}
+
 export function BookingPage() {
   const { providerId: routeProviderId, bookingId: resumeBookingId } = useParams<{
     providerId: string;
@@ -141,6 +169,8 @@ export function BookingPage() {
   const [resumeProviderId, setResumeProviderId] = useState<string | undefined>();
   const providerId = routeProviderId ?? resumeProviderId;
   const slotStartsAt = parseIntegerSlot(searchParams.get("slot")) ?? resumeSlotStartsAt;
+  // Issue #359: the member the client picked on the shop page, if any.
+  const staffId = searchParams.get("staff") || undefined;
 
   const { data: profile, isLoading: profileLoading, error: profileError } = usePublicProviderProfile(providerId);
 
@@ -359,6 +389,33 @@ export function BookingPage() {
       setPhase("locked");
     }
   }, [phase, booking.data?.escrowState]);
+
+  // Issue #254: when the SEP-24 deposit runs in the anchor's popup, listen
+  // for its completion message. Only the anchor's own https origin is
+  // trusted; any other origin is ignored. Status polling below stays active
+  // as the fallback when no message arrives or the popup is closed early.
+  useEffect(() => {
+    if (!hold || !session || localDeposit?.rail !== "sep24") return;
+    const bookingId = hold.bookingId;
+    const activeSession = session;
+    function onMessage(event: MessageEvent) {
+      if (!isAnchorCompletionMessage(event.origin, event.data, ANCHOR_HOME_DOMAIN)) return;
+      void getLocalDeposit(bookingId, activeSession)
+        .then((next) => {
+          setLocalDeposit(next);
+          if (next.holdExpiresAt) {
+            setHold((current) =>
+              current ? { ...current, holdExpiresAt: next.holdExpiresAt ?? current.holdExpiresAt } : current,
+            );
+          }
+        })
+        .catch(() => {
+          /* the status poll below retries */
+        });
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [hold, session, localDeposit?.rail]);
 
   // Story 2.4: poll the local-currency transfer while it is waiting, so
   // a completed (or simulated) bank transfer surfaces as "Money received"
@@ -600,6 +657,7 @@ export function BookingPage() {
         tzOffsetMinutes: new Date().getTimezoneOffset(),
         ...(clientEmail.trim() ? { clientEmail: clientEmail.trim() } : {}),
         renewExpired: holdEndedWhileIdle,
+        ...(staffId ? { staffId } : {}),
       });
       if (result.isExpiredHold) {
         setHold(undefined);
@@ -1000,6 +1058,18 @@ export function BookingPage() {
     return true;
   }
 
+  /** Issue #254: opens the anchor's SEP-24 page in a popup. A browser that
+   * blocks it leaves the panel's own button as the way in; status polling
+   * continues either way. */
+  function openInteractivePopup(url: string): void {
+    const popup = window.open(url, "pactly-anchor-deposit", "width=480,height=720");
+    if (!popup) {
+      setLocalNotice("Your browser blocked the anchor's payment window. Allow pop-ups, or use the button below.");
+      return;
+    }
+    popup.focus?.();
+  }
+
   async function applyLocalDepositResponse(
     activeSession: Session,
     bookingId: string,
@@ -1025,16 +1095,33 @@ export function BookingPage() {
         setLocalNotice("Getting your account ready did not finish. Try again.");
         return;
       }
+      if ("needsIdentity" in opened && opened.needsIdentity) {
+        setLocalDeposit(identityDepositView(localDeposit, opened, hold?.holdExpiresAt));
+        return;
+      }
       // Capture in a const so the narrowing above holds (opened is assigned
       // inside the pipeline closure).
       const openedDeposit = opened;
       setLocalDeposit(openedDeposit);
+      if (openedDeposit.rail === "sep24" && openedDeposit.interactiveUrl) {
+        openInteractivePopup(openedDeposit.interactiveUrl);
+      }
       if (openedDeposit.holdExpiresAt) {
         setHold((current) => (current ? { ...current, holdExpiresAt: openedDeposit.holdExpiresAt ?? current.holdExpiresAt } : current));
       }
       return;
     }
+    // Issue #258: the anchor needs identity information before the deposit
+    // can proceed. Show the generated form; once the fields are approved,
+    // the deposit opens automatically and the panel switches to bank details.
+    if ("needsIdentity" in result && result.needsIdentity) {
+      setLocalDeposit(identityDepositView(localDeposit, result, hold?.holdExpiresAt));
+      return;
+    }
     setLocalDeposit(result);
+    if (result.rail === "sep24" && result.interactiveUrl) {
+      openInteractivePopup(result.interactiveUrl);
+    }
     if (result.holdExpiresAt) {
       setHold((current) => (current ? { ...current, holdExpiresAt: result.holdExpiresAt ?? current.holdExpiresAt } : current));
     }
@@ -1094,6 +1181,41 @@ export function BookingPage() {
     }
   }
 
+  /** Issue #258: submits SEP-12 identity fields for the deposit. Once the
+   * anchor approves them, the deposit opens automatically and the panel
+   * switches to bank details. If the anchor still needs information, the
+   * form is re-rendered with the updated field set. */
+  async function submitLocalDepositIdentityFields(fields: Record<string, string>): Promise<void> {
+    if (!hold || !session) return;
+    setLocalBusy(true);
+    setLocalNotice(undefined);
+    try {
+      const result = await submitLocalDepositIdentity(hold.bookingId, fields, session);
+      // Issue #258: if the anchor still needs information, re-render the
+      // form with the updated field set; otherwise the deposit opened and
+      // the panel shows bank details.
+      if ("needsIdentity" in result && result.needsIdentity) {
+        setLocalDeposit(identityDepositView(localDeposit, result, hold?.holdExpiresAt));
+      } else if ("needsTrustline" in result && result.needsTrustline) {
+        setLocalNotice("Getting your account ready. Try again.");
+      } else if ("holdExpiresAt" in result) {
+        setLocalDeposit(result as LocalDepositView);
+        if (result.holdExpiresAt) {
+          setHold((current) => (current ? { ...current, holdExpiresAt: result.holdExpiresAt ?? current.holdExpiresAt } : current));
+        }
+      }
+    } catch (error) {
+      const message = localDepositErrorMessage(error);
+      if (message === "unauthorized") {
+        handleUnauthorized();
+        return;
+      }
+      setLocalNotice(message);
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
   async function handleSimulate(): Promise<void> {
     if (!hold || !session) return;
     setLocalBusy(true);
@@ -1123,21 +1245,21 @@ export function BookingPage() {
     setLocalBusy(true);
     setLocalNotice(undefined);
     try {
-      const result = await fetch(`/api/bookings/${hold.bookingId}/deposit/local/retry`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.token}`,
-        },
-      }).catch(() => {
-        setLocalNotice("Connection error. Try again.");
-      });
-      if (result?.ok) {
-        const data = await result.json() as LocalDepositView;
-        setLocalDeposit(data);
-        if (data.holdExpiresAt) {
-          setHold((current) => (current ? { ...current, holdExpiresAt: data.holdExpiresAt ?? current.holdExpiresAt } : current));
-        }
+      const data = await retryLocalDeposit(hold.bookingId, session);
+      if ("needsIdentity" in data && data.needsIdentity) {
+        setLocalDeposit(identityDepositView(localDeposit, data, hold.holdExpiresAt));
+        return;
+      }
+      if ("needsTrustline" in data && data.needsTrustline) {
+        setLocalNotice("Getting your account ready. Try again.");
+        return;
+      }
+      setLocalDeposit(data as LocalDepositView);
+      if (data.rail === "sep24" && data.interactiveUrl) {
+        openInteractivePopup(data.interactiveUrl);
+      }
+      if (data.holdExpiresAt) {
+        setHold((current) => (current ? { ...current, holdExpiresAt: data.holdExpiresAt ?? current.holdExpiresAt } : current));
       }
     } catch (error) {
       const message = localDepositErrorMessage(error);
@@ -1201,6 +1323,7 @@ export function BookingPage() {
   const canCancelHold = phase === "idle" && !localReceived && localDeposit?.status !== "paying";
   const insideFreeWindow = booking.data !== undefined && Math.floor(Date.now() / 1000) < booking.data.cancelDeadline;
   const rescheduleOptions = profile?.slots.filter((startsAt) => startsAt !== slotStartsAt).slice(0, 6) ?? [];
+  const rescheduleGroups = profile ? groupSlotsByDay(rescheduleOptions, profile.timezone) : [];
 
   if (!providerId || slotStartsAt === undefined) {
     return (
@@ -1425,6 +1548,10 @@ export function BookingPage() {
                     busy={localBusy}
                     onSimulate={() => void handleSimulate()}
                     onRetry={() => void retryFailedDeposit()}
+                    onSubmitIdentity={(fields) => submitLocalDepositIdentityFields(fields)}
+                    onOpenInteractive={() => {
+                      if (localDeposit.interactiveUrl) openInteractivePopup(localDeposit.interactiveUrl);
+                    }}
                   />
                 )}
                 {localReceived && (
@@ -1557,18 +1684,32 @@ export function BookingPage() {
                     Picked the wrong hour? Move this booking to another open time. Your deposit and contract stay exactly
                     where they are.
                   </p>
-                  <div className="slot-day__chips">
-                    {rescheduleOptions.map((startsAt) => (
-                      <button
-                        key={startsAt}
-                        type="button"
-                        className="slot-chip tabular-nums"
-                        disabled={rescheduleBusy}
-                        onClick={() => void handleReschedule(startsAt)}
-                      >
-                        {formatSlotDay(startsAt)} · {formatSlotTime(startsAt)}
-                      </button>
-                    ))}
+                  <div role="region" aria-label="Other open times for this booking">
+                    {rescheduleGroups.map((group, index) => {
+                      const headingId = `reschedule-day-${group.dateISO}-${index}`;
+                      return (
+                        <section className="slot-day" key={`${group.dateISO}-${index}`} aria-labelledby={headingId}>
+                          <h3 id={headingId} className="slot-day__label" aria-label={group.dayAriaLabel}>
+                            {group.dayLabel}
+                          </h3>
+                          <ul className="slot-day__chips" role="list">
+                            {group.slots.map((startsAt) => (
+                              <li key={startsAt}>
+                                <button
+                                  type="button"
+                                  className="slot-chip tabular-nums"
+                                  aria-label={`${group.dayAriaLabel} · ${formatSlotWithZone(startsAt, profile.timezone)}`}
+                                  disabled={rescheduleBusy}
+                                  onClick={() => void handleReschedule(startsAt)}
+                                >
+                                  {formatSlotWithZone(startsAt, profile.timezone)}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      );
+                    })}
                   </div>
                 </div>
               )}

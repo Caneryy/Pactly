@@ -155,4 +155,3 @@ export function saveProviderApplicationNote(
 ): Promise<{ application: AdminProviderApplication }> {
   return apiPut<{ application: AdminProviderApplication }>(`/admin/applications/${id}/note`, { note }, session.token);
 }
-

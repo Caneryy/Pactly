@@ -87,6 +87,37 @@ test("a restarted worker resumes from the stored cursor, not from the start", as
   }
 });
 
+test("decode anomalies are recorded once, do not mutate bookings, and still advance the cursor", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+    const validBookingId = await seedBooking(result);
+    const before = await getBookingById(result.db, bookingId);
+    const anomaly = { id: "unknown-event-1", ledger: 900, reason: "unknown-name" as const, bookingId };
+    const first = await runEventWorkerOnce({
+      db: result.db,
+      fetchEvents: async () => ({ events: [fakeChainEvent({ bookingId: validBookingId, eventType: "locked" })], anomalies: [anomaly], cursor: "cursor-1" }),
+      log: () => undefined,
+    });
+    assert.equal(first.anomalies, 1);
+    assert.equal(first.applied, 1);
+    assert.equal(await getCursor(result.db), "cursor-1");
+    const after = await getBookingById(result.db, bookingId);
+    assert.equal(after?.escrowState, before?.escrowState);
+    assert.equal((await getBookingById(result.db, validBookingId))?.escrowState, "locked");
+    assert.equal(after?.id, before?.id);
+    const replay = await runEventWorkerOnce({
+      db: result.db,
+      fetchEvents: async () => ({ events: [], anomalies: [anomaly], cursor: "cursor-2" }),
+      log: () => undefined,
+    });
+    assert.equal(replay.anomalies, 0);
+    assert.equal(await getCursor(result.db), "cursor-2");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
 test("released and forfeited both set escrow_state to released but are stored as distinct event types", async () => {
   const result = openTestDatabase();
   try {

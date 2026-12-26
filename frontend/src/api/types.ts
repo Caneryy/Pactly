@@ -42,7 +42,30 @@ export interface ProviderBreak {
   endMinute: number;
 }
 
+/** Issue #359: a staff member as the public sees them, with the times they offer. */
+export interface PublicStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  /** UTC epoch seconds, ascending. */
+  slots: number[];
+}
+
+/** Issue #359: a staff member as the shop owner manages them. */
+export interface OwnStaff {
+  id: string;
+  displayName: string;
+  bio: string;
+  isActive: boolean;
+  walletAddress: string | null;
+  bufferMinutes: number | null;
+  minimumNoticeMinutes: number | null;
+  slots: number[];
+}
+
 export interface ProviderProfile {
+  /** Issue #359: the shop's active staff members; absent when it has none. */
+  staff?: PublicStaff[];
   id: string;
   displayName: string;
   title: string;
@@ -84,6 +107,10 @@ export interface ProviderProfile {
   breaks?: ProviderBreak[];
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
+  /** Issue #358: average and count of the visible reviews. */
+  reviewSummary?: ReviewSummary;
+  /** Issue #358: true when the signed-in caller owns this shop. */
+  viewerIsOwner?: boolean;
 }
 
 /** One client review, tied to the released booking it came from. */
@@ -94,6 +121,31 @@ export interface ProviderReview {
   comment: string;
   /** UTC epoch seconds. */
   createdAt: number;
+  /** Issue #358: the shop's one public reply. */
+  reply: ReviewReply | null;
+}
+
+export interface ReviewReply {
+  text: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Issue #358: average (one decimal) and count of the visible reviews. */
+export interface ReviewSummary {
+  average: number | null;
+  count: number;
+}
+
+/** Issue #358: one report in the admin queue. */
+export interface ReviewReportItem {
+  id: string;
+  reviewId: string;
+  reason: string;
+  reportedByWallet: string;
+  createdAt: number;
+  providerProfileId: string;
+  review: { rating: number; comment: string; hiddenAt: number | null; hiddenReason: string | null };
 }
 
 /** `GET/PUT/DELETE /me/provider/closed-dates` -- the shop's one-off
@@ -123,6 +175,8 @@ export interface CategoriesResponse {
  * `slots`; adds `providerCancellationCount` and the capped
  * `earliestSlots`. */
 export interface ProviderCard {
+  /** Issue #359: the shop's active staff members, when it has any. */
+  staff?: Array<{ id: string; displayName: string }>;
   id: string;
   displayName: string;
   title: string;
@@ -145,6 +199,8 @@ export interface ProviderCard {
   earliestSlots: number[];
   timeZone?: string;
   publicHours?: Array<{ weekday: string; hours: string }>;
+  /** Issue #358: present once the shop has enough reviews to show one. */
+  rating?: ReviewSummary | null;
 }
 
 /** Issue #30: what an empty text search offers -- the nearest category
@@ -218,6 +274,8 @@ export interface IntakeAnswer {
 }
 
 export interface HoldSlotResponse {
+  /** Issue #359: who the hold is with; null for the shop's own calendar. */
+  staff?: { id: string; displayName: string } | null;
   bookingId: string;
   /** The questions this booking asks, with the client's answers so far. */
   intakeAnswers: IntakeAnswer[];
@@ -313,6 +371,9 @@ export interface BookingView {
    * entry is temporarily unreadable. */
   entryArchived?: boolean;
   provider: BookingProviderSummary;
+  /** Issue #249: `balanceState`, with `"confirming"` while a submitted
+   * platform balance payment waits for its ledger result. */
+  balanceState: BalanceState;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the
    * balance row's own Stellar Expert link. */
@@ -348,7 +409,7 @@ export interface BookingView {
 // file.
 // ---------------------------------------------------------------------------
 
-export type BalanceState = "unpaid" | "paid_platform" | "paid_cash";
+export type BalanceState = "unpaid" | "confirming" | "paid_platform" | "paid_cash";
 
 export interface BookingLifecycle {
   contractId?: string;
@@ -559,6 +620,60 @@ export interface BalancePaymentBuildResponse {
   unsignedXdr: string;
 }
 
+/** `POST /bookings/:id/balance/swap`'s response -- the quoted strict-receive
+ * path that converts an asset the client holds into USDC equal to the
+ * booking's missing balance, plus the unsigned XDR the client signs before
+ * submitting. Mirrors `backend/src/payments/swap.ts`'s `SwapQuote` exactly. */
+export interface BalanceSwapAssetView {
+  code: string;
+  /** `null` for native XLM, which has no issuer. */
+  issuer?: string | null;
+  native?: boolean;
+}
+
+export interface BalanceSwapQuote {
+  sourceAsset: BalanceSwapAssetView;
+  destinationAsset: BalanceSwapAssetView;
+  destinationAmount: string;
+  /** Exact source amount Horizon quoted, smallest units. */
+  sourceAmount: string;
+  /** Slippage-padded maximum the client sends, smallest units. */
+  maxSendAmount: string;
+  path: BalanceSwapAssetView[];
+  expiresAt: number;
+}
+
+export interface BalanceSwapBuildResponse {
+  /** The quoted path: the asset the client sends, the USDC they receive, the
+   * exact USDC amount, the slippage-padded max send amount, the intermediate
+   * conversion assets, and when the quote expires. */
+  quote: BalanceSwapQuote;
+  /** The unsigned strict-receive path payment XDR the client signs. */
+  unsignedXdr: string;
+}
+
+/** `GET /bookings/:id/balance/swap/convertible-assets`'s response -- the
+ * spendable assets on the client's account that can be converted into the
+ * booking's missing USDC balance, with the amount each would need. */
+export interface BalanceSwapConvertibleAssetsResponse {
+  destinationAsset: BalanceSwapAssetView;
+  destinationAmount: string;
+  assets: Array<{
+    asset: BalanceSwapAssetView;
+    availableBalance: string;
+    requiredAmount: string;
+    maxSendAmount: string;
+    path: BalanceSwapAssetView[];
+    expiresAt: number;
+  }>;
+}
+
+/** `POST /bookings/:id/balance/swap/submit`'s response -- the confirmed
+ * on-chain transaction hash. */
+export interface BalanceSwapSubmitResponse {
+  txHash: string;
+}
+
 /** `POST /bookings/:id/balance/submit`'s response -- the confirmed,
  * on-chain transaction hash. */
 export interface BalancePaymentSubmitResponse {
@@ -616,10 +731,14 @@ export interface BankDetails {
 }
 
 export type LocalDepositStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositRail = "sep6" | "sep24";
 
 export interface LocalDepositView {
   status: LocalDepositStatus;
   statusLabel: string;
+  /** Issue #254: SEP-6 shows bank details; SEP-24 opens the anchor's page. */
+  rail: LocalDepositRail;
+  interactiveUrl?: string;
   bankDetails: BankDetails;
   moreInfoUrl?: string;
   expiresAt?: number;
@@ -627,6 +746,10 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  needsIdentity?: true;
+  /** Exact fields/existing shape returned by the backend's identity step. */
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
   amountIn?: string;
   amountOut?: string;
   amountFee?: string;
@@ -635,7 +758,51 @@ export interface LocalDepositView {
   amountFeeAsset?: string;
 }
 
-export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
+export interface NeedsIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export type OpenLocalDepositResponse =
+  | { needsTrustline: true; unsignedXdr: string }
+  | NeedsIdentityResult
+  | (LocalDepositView & { needsTrustline?: false });
+
+// ---------------------------------------------------------------------------
+// Issue #258: SEP-12 customer identity fields. Mirrors
+// `backend/src/anchor/sep12.ts`'s `Sep12Field` and `CustomerStatus`.
+// ---------------------------------------------------------------------------
+
+export type Sep12FieldType = "text" | "date" | "choice" | "binary";
+
+export interface Sep12Field {
+  id: string;
+  type: Sep12FieldType;
+  description: string;
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options?: string[];
+}
+
+export interface CustomerStatus {
+  status: "PENDING" | "ACCEPTED" | "NEEDS_INFO" | "PROCESSING" | "REJECTED";
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface CustomerIdentityResult {
+  status: string;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
+}
+
+export interface SubmitCustomerFieldsResult {
+  needsIdentity?: true;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
+}
 
 export interface AnchorChallengeResponse {
   authenticated: boolean;
@@ -662,7 +829,7 @@ export interface CashOutBalance {
   limits?: CashOutLimits;
 }
 
-export type CashOutStatus = "awaiting_signature" | "waiting" | "sent" | "paid_out" | "failed";
+export type CashOutStatus = "awaiting_signature" | "confirming" | "waiting" | "sent" | "paid_out" | "failed";
 
 export interface CashOutView {
   id: string;
@@ -677,6 +844,9 @@ export interface CashOutView {
   sentAt?: number;
   reason?: string;
   stale?: boolean;
+  needsIdentity?: true;
+  fields?: Sep12Field[];
+  existing?: Record<string, unknown>;
 }
 
 export interface CashOutsResponse {
@@ -686,6 +856,12 @@ export interface CashOutsResponse {
 export interface StartCashOutResponse {
   cashOutId: string;
   unsignedXdr: string;
+}
+
+export interface StartCashOutIdentityResult {
+  needsIdentity: true;
+  fields: Sep12Field[];
+  existing: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -927,3 +1103,52 @@ export interface VerifiedSessionsResponse {
   bookings: VerifiedSessionBooking[];
 }
 
+// ---------------------------------------------------------------------------
+// Issue #280: admin operations
+// ---------------------------------------------------------------------------
+
+export interface AdminOperationsTimelineEvent {
+  type: string;
+  at: number | null;
+  label: string;
+  txHash?: string | null;
+  contractId?: string | null;
+  lifecycleAction?: string | null;
+  ledgerSeq?: string | null;
+  state?: string | null;
+}
+
+export interface AdminOperationsEntry {
+  bookingId: string;
+  causes: string[];
+  shop: { id: string; displayName: string } | null;
+  providerProfileId: string;
+  clientWalletAddress: string;
+  escrowState: string | null;
+  balanceState: string;
+  contractId: string | null;
+  slotStartsAt: number | null;
+  holdExpiresAt: number | null;
+  lastReconciledAt: number | null;
+  deploySubmittedAt: number | null;
+  anchorStatus: string | null;
+  anomalyId?: string;
+  reason?: string;
+  timeline: AdminOperationsTimelineEvent[];
+}
+
+export interface AdminOperationsGroup {
+  cause: string;
+  total: number;
+  entries: AdminOperationsEntry[];
+}
+
+export interface AdminOperationsResponse {
+  groups: AdminOperationsGroup[];
+  total: number;
+  page: number;
+  pageSize: number;
+  thresholds: { unconfirmedSubmissionSeconds: number; staleReconcileSeconds: number };
+  jobs: Array<{ name: string; lastRunAt: number | null; lastOutcome: string | null; lastDurationMs: number | null }>;
+  feePayer: { address: string | null; balance: string | null };
+}

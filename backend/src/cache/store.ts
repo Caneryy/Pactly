@@ -10,7 +10,7 @@
  * value; invalid values never replace a good one; clock moving backwards
  * is treated as fresh rather than expired.
  *
- * Migration `0002_cache_entries.ts` creates the `cache_entries` table; this
+ * Migration `0010_cache_entries.ts` creates the `cache_entries` table; this
  * module only reads and writes it.
  */
 

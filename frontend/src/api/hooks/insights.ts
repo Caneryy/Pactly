@@ -86,4 +86,3 @@ export function useVerifiedSessionBookings(session: Session | undefined) {
     retry: false,
   });
 }
-

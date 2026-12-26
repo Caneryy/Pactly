@@ -21,6 +21,7 @@ VERSION="2.0.0"
 NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 WEB_AUTH_ENDPOINT="https://tr-mock-anchor.fly.dev/auth"
 TRANSFER_SERVER="https://tr-mock-anchor.fly.dev/sep6"
+TRANSFER_SERVER_SEP0024="https://tr-mock-anchor.fly.dev/sep24"
 KYC_SERVER="https://tr-mock-anchor.fly.dev/sep12"
 ANCHOR_QUOTE_SERVER="https://tr-mock-anchor.fly.dev/sep38"
 SIGNING_KEY="GDKM7BQVFI7YFRKJZW7VP2QRTGGQBZIVIMSQ3EYKPXKN2ZFOZ6RA6OFY"
@@ -70,6 +71,7 @@ test("parseSepEndpoints reads every SEP endpoint from a realistic stellar.toml, 
   assert.equal(endpoints.webAuthEndpoint, "https://tr-mock-anchor.fly.dev/auth");
   assert.equal(endpoints.signingKey, "GDKM7BQVFI7YFRKJZW7VP2QRTGGQBZIVIMSQ3EYKPXKN2ZFOZ6RA6OFY");
   assert.equal(endpoints.transferServer, "https://tr-mock-anchor.fly.dev/sep6");
+  assert.equal(endpoints.interactiveTransferServer, "https://tr-mock-anchor.fly.dev/sep24");
   assert.equal(endpoints.kycServer, "https://tr-mock-anchor.fly.dev/sep12");
   assert.equal(endpoints.quoteServer, "https://tr-mock-anchor.fly.dev/sep38");
 });
@@ -121,6 +123,7 @@ test("parseSepEndpoints leaves optional fields undefined when the toml omits the
     "anchor.example",
   );
   assert.equal(endpoints.transferServer, undefined);
+  assert.equal(endpoints.interactiveTransferServer, undefined);
   assert.equal(endpoints.kycServer, undefined);
   assert.equal(endpoints.quoteServer, undefined);
 });

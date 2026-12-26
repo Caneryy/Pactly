@@ -17,13 +17,19 @@ export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
   readonly details?: Record<string, unknown>;
+  /** The full response body, including non-error envelopes such as
+   * `{ needsIdentity, fields, existing }` returned with 409. */
+  readonly body: Record<string, unknown>;
 
   constructor(envelope: ApiErrorEnvelope, status: number) {
-    super(envelope.message);
+    const body = envelope as unknown as Record<string, unknown>;
+    const message = typeof envelope.message === "string" ? envelope.message : "The request could not be completed.";
+    super(message);
     this.name = "ApiError";
-    this.code = envelope.code;
+    this.code = typeof envelope.code === "string" ? envelope.code : "unknown_error";
     this.status = status;
     this.details = envelope.details;
+    this.body = body;
   }
 }
 
@@ -122,7 +128,7 @@ export interface ApiRequestOptions {
   idempotencyKey?: string;
 }
 
-const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
+const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit|swap(?:\/submit)?))|\/me\/provider\/cash-out(?:\/(?:identity|[^/]+\/submit))?|\/admin\/bookings\/[^/]+\/resolve)$/;
 const retryKeys = new Map<string, string>();
 
 export function apiGet<T>(path: string, token?: string): Promise<T> {
@@ -154,8 +160,27 @@ export function apiPost<T>(path: string, body: unknown, token?: string, options:
   );
 }
 
+/** Issue #258: an identity step that needs fields answers 409 with
+ * `{ needsIdentity: true, fields, existing }`. Treat that expected state
+ * as a normal result instead of an error so the caller can render the
+ * generated form; every other non-2xx still throws ApiError. */
+export async function apiPostNeedsIdentity<T>(path: string, body: unknown, token?: string): Promise<T> {
+  try {
+    return await apiPost<T>(path, body, token);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409 && error.body.needsIdentity === true) {
+      return error.body as unknown as T;
+    }
+    throw error;
+  }
+}
+
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
   return request<T>(path, (t) => ({ method: "PUT", headers: authHeaders(t), body: JSON.stringify(body) }), token);
+}
+
+export function apiPatch<T>(path: string, body: unknown, token?: string): Promise<T> {
+  return request<T>(path, (t) => ({ method: "PATCH", headers: authHeaders(t), body: JSON.stringify(body) }), token);
 }
 
 export function apiDelete<T>(path: string, token?: string): Promise<T> {

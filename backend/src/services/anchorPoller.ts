@@ -5,6 +5,7 @@
  * Overlap is prevented by the `anchor-poll` job lease in `jobs/registry.ts`.
  */
 import { fetchSep6Transaction, type Sep6Transaction } from "../anchor/sep6-deposit.js";
+import { fetchSep24Transaction } from "../anchor/sep24.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
 import {
   listOpenAnchorDeposits,
@@ -157,7 +158,7 @@ async function applyDepositStatus(
 async function applyCashOutStatus(db: Db, row: CashOutRow, anchorStatus: string, nowSeconds: number, message?: string): Promise<void> {
   let status = row.status;
   if (anchorStatus === "completed") status = "paid_out";
-  else if (releaseReason(anchorStatus)) status = "failed";
+  else if (releaseReason(anchorStatus)) status = row.paymentTxHash ? "sent" : "failed";
   else status = row.paymentTxHash ? "sent" : "waiting";
 
   // Same write and audit entry as the cash-out view's own refresh.
@@ -202,7 +203,10 @@ export async function pollAnchorTransfersOnce(db: Db, deps: AnchorPollDeps = {})
     }
     calls += 1;
     try {
-      const tx = await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
+      const tx =
+        booking.anchorDepositRail === "sep24"
+          ? await fetchSep24Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl })
+          : await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
       await applyDepositStatus(db, booking, tx.status, nowMs, tx);
     } catch {
       // Anchor unreachable: keep the last stored status. While the

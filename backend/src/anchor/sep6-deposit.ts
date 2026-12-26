@@ -177,12 +177,12 @@ function parseTransactionEnvelope(body: unknown): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
-function parseSep6Transaction(body: unknown): Sep6Transaction {
+export function parseSep6Transaction(body: unknown, railLabel = "SEP-6"): Sep6Transaction {
   const tx = parseTransactionEnvelope(body);
   const id = typeof tx.id === "string" ? tx.id.trim() : "";
   const status = typeof tx.status === "string" ? tx.status.trim() : "";
   if (!id || !status) {
-    throw new AnchorDepositError(`${config.anchorHomeDomain}'s SEP-6 transaction response was missing id or status`);
+    throw new AnchorDepositError(`${config.anchorHomeDomain}'s ${railLabel} transaction response was missing id or status`);
   }
   const message = typeof tx.message === "string" && tx.message.trim() !== "" ? tx.message.trim() : undefined;
   const moreInfoUrl =

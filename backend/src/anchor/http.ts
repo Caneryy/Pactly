@@ -3,6 +3,9 @@
  * (SEP-10 already has its own copies; SEP-12 and SEP-6 share these so a
  * 502 page never escapes as a raw JSON parse error).
  */
+import { defaultMetrics } from "../observability/metrics.js";
+import { logger } from "../observability/logger.js";
+
 export type AnchorFetchLike = (
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
@@ -10,11 +13,19 @@ export type AnchorFetchLike = (
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
-export function defaultAnchorFetch(
+export async function defaultAnchorFetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  try {
+    const response = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    defaultMetrics.incCounter("pactly_external_calls_total", { target: "anchor", outcome: response.ok ? "ok" : "error" });
+    return response;
+  } catch (error) {
+    defaultMetrics.incCounter("pactly_external_calls_total", { target: "anchor", outcome: "error" });
+    logger.warn("anchor request failed", { error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
 }
 
 export function anchorReason(body: unknown): string | undefined {
