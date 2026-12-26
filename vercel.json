@@ -13,12 +13,21 @@
           "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://soroban-testnet.stellar.org https://tr-mock-anchor.fly.dev https://testnet.mercurydata.app; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
         }
       ]
+    },
+    {
+      "source": "/(proof|me|panel|admin|book)/:path*",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
     }
   ],
   "functions": {
     "api/index.ts": {
       "maxDuration": 60,
-      "includeFiles": "{backend/src/**,frontend/dist/embed.html}"
+      "includeFiles": "{backend/src/**,frontend/dist/embed.html,frontend/dist/index.html}"
     }
   },
   "rewrites": [
@@ -29,6 +38,18 @@
     {
       "source": "/embed/:id",
       "destination": "/api?path=embed/:id"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api?path=seo/sitemap.xml"
+    },
+    {
+      "source": "/robots.txt",
+      "destination": "/api?path=seo/robots.txt"
+    },
+    {
+      "source": "/providers/:id((?!apply$)[^/]+)",
+      "destination": "/api?path=seo/provider/:id"
     },
     {
       "source": "/((?!api/).*)",

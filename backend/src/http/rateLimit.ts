@@ -135,7 +135,8 @@ function rateLimit(
 }
 
 /** The discovery limit on its own, for public read routes registered ahead
- * of {@link applyRateLimits} (the embeddable widget page). */
+ * of {@link applyRateLimits} (the embeddable widget page and issue #361's
+ * preview pages). */
 export function discoveryRateLimit(settings: RateLimitSettings): MiddlewareHandler {
   return rateLimit("discovery", settings.discovery, settings);
 }
