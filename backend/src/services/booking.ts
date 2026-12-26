@@ -69,7 +69,10 @@ import {
   listBookingRowsForProvider,
   listBookingRowsForProviderInRange,
   listPotentialDoubleSales,
+  countPotentialDoubleSales,
   listConflictingSlotBookings,
+  countUnloggedConflictingSlotBookings,
+  recordConflictWarningIfNewSync,
   clearUnsubmittedEscrowContractId,
   claimEscrowLock,
   releaseEscrowLock,
@@ -3248,13 +3251,12 @@ export async function submitSignedTransaction(
  *    still an actively-held pending hold -- something
  *    {@link insertBookingHoldIfSlotFree}'s own atomic guarantee should
  *    make impossible, logged if it is ever seen anyway. Each unordered
- *    `(slotId, bookingA, bookingB)` pair is logged at most once per process
- *    (an in-memory set -- restarting the process re-arms it, which is fine
- *    for a log line, not a correctness mechanism).
+ *    `(slotId, bookingA, bookingB)` pair is logged once using a persisted
+ *    dedupe row, including across process restarts.
  */
-const loggedConflictPairs = new Set<string>();
-
 export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000), log: (message: string) => void = console.error): number {
+  const startedAt = Date.now();
+  const totalBacklog = countPotentialDoubleSales(db, now) + countUnloggedConflictingSlotBookings(db, now);
   const potentialDoubleSales = listPotentialDoubleSales(db, now);
   for (const risk of potentialDoubleSales) {
     log(
@@ -3264,10 +3266,8 @@ export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000),
   }
 
   let newlyLoggedConflicts = 0;
-  for (const pair of listConflictingSlotBookings(db, now)) {
-    const key = [pair.slotId, ...[pair.bookingIdA, pair.bookingIdB].sort()].join("|");
-    if (loggedConflictPairs.has(key)) continue;
-    loggedConflictPairs.add(key);
+  for (const pair of listConflictingSlotBookings(db, now, Math.max(1, 100 - potentialDoubleSales.length))) {
+    if (!recordConflictWarningIfNewSync(db, pair, now)) continue;
     newlyLoggedConflicts += 1;
     log(
       `[hold-expiry] anomaly: slot ${pair.slotId} has conflicting bookings ${pair.bookingIdA} and ${pair.bookingIdB}, ` +
@@ -3275,7 +3275,9 @@ export function expireHolds(db: Db, now: number = Math.floor(Date.now() / 1000),
     );
   }
 
-  return potentialDoubleSales.length + newlyLoggedConflicts;
+  const processed = potentialDoubleSales.length + newlyLoggedConflicts;
+  if (processed > 0) log(`[hold-expiry] durationMs=${Date.now() - startedAt} processed=${processed} backlog=${Math.max(0, totalBacklog - processed)}`);
+  return processed;
 }
 
 // ---------------------------------------------------------------------------
