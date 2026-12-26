@@ -2,6 +2,8 @@ import { and, count, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
 import { categories, providerProfiles } from "./schema.js";
+import { syncProviderSearchRow, syncProviderSearchRowSync, searchProviderProfileIds } from "./providerSearch.js";
+import { providerRelevanceRank } from "../lib/searchText.js";
 
 export type ProviderProfileRow = typeof providerProfiles.$inferSelect;
 
@@ -59,6 +61,7 @@ export async function insertProviderProfile(db: Db, values: NewProviderProfile):
     providerCancellationCount: values.providerCancellationCount ?? 0,
     createdAt: values.createdAt,
   });
+  syncProviderSearchRowSync(db, values.id);
 }
 
 export async function getProviderProfileById(db: Db, id: string): Promise<ProviderProfileRow | undefined> {
@@ -151,17 +154,14 @@ export async function listApprovedProviderProfilesForDiscover(
   if (filters.formats && filters.formats.length > 0) {
     conditions.push(inArray(providerProfiles.sessionFormat, filters.formats));
   }
+  let ftsRanks: Map<string, number> | undefined;
   if (filters.query) {
-    const needle = likeNeedle(filters.query);
-    const textMatch = or(
-      sql`lower(${providerProfiles.displayName}) LIKE ${needle} ESCAPE '\\'`,
-      sql`lower(${providerProfiles.title}) LIKE ${needle} ESCAPE '\\'`,
-      sql`lower(${providerProfiles.bio}) LIKE ${needle} ESCAPE '\\'`,
-      sql`lower(${categories.name}) LIKE ${needle} ESCAPE '\\'`,
-    );
-    if (textMatch) {
-      conditions.push(textMatch);
+    const hits = searchProviderProfileIds(db, filters.query);
+    if (hits.length === 0) {
+      return [];
     }
+    ftsRanks = new Map(hits.map((hit, index) => [hit.profileId, index]));
+    conditions.push(inArray(providerProfiles.id, hits.map((hit) => hit.profileId)));
   }
 
   // Explicit columns, not `select()`'s default -- a joined select's default
@@ -203,6 +203,14 @@ export async function listApprovedProviderProfilesForDiscover(
     .from(providerProfiles)
     .leftJoin(categories, eq(providerProfiles.categoryId, categories.id))
     .where(and(...conditions));
+  if (filters.query && ftsRanks) {
+    const ranks = ftsRanks;
+    rows.sort((a, b) => {
+      const relevance = providerRelevanceRank(a, filters.query!) - providerRelevanceRank(b, filters.query!);
+      if (relevance !== 0) return relevance;
+      return (ranks.get(a.id) ?? 0) - (ranks.get(b.id) ?? 0);
+    });
+  }
   return rows;
 }
 
@@ -254,6 +262,7 @@ export async function updateProviderProfileFromApplication(
   if (result.changes === 0) {
     throw new TypeError(`No provider profile exists with id "${id}"`);
   }
+  syncProviderSearchRowSync(db, id);
 }
 
 /** Story 4.2: the one write that puts a profile on (or off) the
@@ -346,6 +355,7 @@ export async function updateProviderProfileText(db: Db, id: string, values: Prov
   if (result.changes === 0) {
     throw new TypeError(`No provider profile exists with id "${id}"`);
   }
+  syncProviderSearchRowSync(db, id);
 }
 
 export async function updateProviderProfileRules(db: Db, id: string, values: ProviderRulesValues): Promise<void> {

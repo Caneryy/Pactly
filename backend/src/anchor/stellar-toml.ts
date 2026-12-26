@@ -12,12 +12,11 @@
  */
 import { parse } from "smol-toml";
 
+import { outboundFetch } from "../http/outbound.js";
 import { AnchorDiscoveryError } from "./errors.js";
+import type { AnchorCacheStore } from "../cache/store.js";
 
 const STELLAR_TOML_PATH = "/.well-known/stellar.toml";
-// A host that accepts the connection and never answers must not hang the
-// caller forever with no output and no exit.
-const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Minimal shape this module needs from `fetch`, so a test can stub it
  * without touching the network -- same shape as `scripts/src/anchor.ts`'s
@@ -25,7 +24,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
 export type FetchLike = (url: string) => Promise<Pick<Response, "ok" | "status" | "text">>;
 
 function defaultFetch(url: string): Promise<Pick<Response, "ok" | "status" | "text">> {
-  return fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return outboundFetch(url);
 }
 
 /** Fetches `homeDomain`'s `stellar.toml` body. Throws
@@ -60,6 +59,10 @@ export interface AnchorSepEndpoints {
   /** SEP-6, read here (not called) so Story 2.3/2.4 do not have to
    * re-parse `stellar.toml` themselves. */
   transferServer?: string;
+  /** SEP-24 interactive transfer server (issue #254), read from
+   * `TRANSFER_SERVER_SEP0024` so the interactive deposit rail can be chosen
+   * and opened without re-parsing `stellar.toml`. */
+  interactiveTransferServer?: string;
   /** SEP-12. */
   kycServer?: string;
   /** SEP-38. */
@@ -133,6 +136,8 @@ export function parseSepEndpoints(tomlBody: string, homeDomain: string): AnchorS
     webAuthEndpoint: requireHttpsUrlField(table, "WEB_AUTH_ENDPOINT", homeDomain),
     signingKey: requireField(table, "SIGNING_KEY", homeDomain),
     transferServer: optionalField(table, "TRANSFER_SERVER"),
+    interactiveTransferServer:
+      optionalField(table, "TRANSFER_SERVER_SEP0024") ?? optionalField(table, "TRANSFER_SERVER_SEP24"),
     kycServer: optionalField(table, "KYC_SERVER"),
     quoteServer: optionalField(table, "ANCHOR_QUOTE_SERVER"),
     currencies,
@@ -140,11 +145,28 @@ export function parseSepEndpoints(tomlBody: string, homeDomain: string): AnchorS
 }
 
 /** Fetches and parses `homeDomain`'s `stellar.toml` in one call -- the
- * entry point `../services/auth.ts` uses. */
+ * entry point `../services/auth.ts` uses. Results are cached in the DB
+ * when a store is supplied so a restarted server doesn't re-discover on
+ * every request. */
 export async function discoverAnchorSepEndpoints(
   homeDomain: string,
   fetchImpl: FetchLike = defaultFetch,
+  store?: AnchorCacheStore,
 ): Promise<AnchorSepEndpoints> {
+  const tomlKey = `stellar-toml:${homeDomain}`;
+  const nowMs = Date.now();
+
+  if (store) {
+    const lookup = store.lookup(tomlKey, nowMs);
+    if (lookup && !lookup.stale) {
+      return JSON.parse(lookup.value) as AnchorSepEndpoints;
+    }
+  }
+
   const body = await fetchAnchorToml(homeDomain, fetchImpl);
-  return parseSepEndpoints(body, homeDomain);
+  const endpoints = parseSepEndpoints(body, homeDomain);
+  if (store) {
+    store.store(tomlKey, JSON.stringify(endpoints), 10 * 60_000, 24 * 60_000, nowMs);
+  }
+  return endpoints;
 }

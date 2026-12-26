@@ -17,6 +17,7 @@ import { ApiError, apiGet, apiPost } from "../api/client";
 import { clearSession, readSession, writeSession, type StoredSession } from "../lib/pactlySession";
 import { RPC_URL } from "./endpoints";
 
+export const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
 /** Canonical smart-wallet WASM (passkey-kit docs/deployments-2026-09-01.md). */
 const WALLET_WASM_HASH = "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e";
@@ -95,12 +96,39 @@ function normaliseSignerExpiration(kit: PasskeyKit): void {
   };
 }
 
+export function parseStoredSession(raw: string | null): Session | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Partial<Session>;
+    if (typeof parsed.token !== "string" || typeof parsed.walletAddress !== "string") return undefined;
+    // Early kit sessions used the `C…` contract as `sub`; drop those.
+    if (parsed.walletAddress.startsWith("C")) return undefined;
+    return {
+      token: parsed.token,
+      walletAddress: parsed.walletAddress,
+      renewalToken: typeof parsed.renewalToken === "string" ? parsed.renewalToken : undefined,
+      expiresAt: typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined,
+      sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
+      passkeyContractId: typeof parsed.passkeyContractId === "string" ? parsed.passkeyContractId : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Issue #271: storage lives in `lib/pactlySession`, mirrored to
+ * localStorage so sign-in/out in one tab is reflected in the others via
+ * the `storage` event, with upstream's renewable-session fields intact. */
 export function getSession(): Session | undefined {
   return readSession();
 }
 
-function saveSession(session: Session): void {
+export function saveSession(session: Session): void {
   writeSession(session);
+}
+
+export function clearStoredSession(): void {
+  clearSession();
 }
 
 export function signOut(): void {

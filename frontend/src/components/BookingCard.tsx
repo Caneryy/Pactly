@@ -71,6 +71,8 @@ export interface BookingCardProps {
   onUnauthorized?: () => void;
   /** Held, not yet locked: resume the booking screen for this slot. */
   continueHref?: string;
+  /** Issue #269: label naming the next step on the resume link. */
+  continueLabel?: string;
   /** Optional client email — when set and the deposit is released, the
    * shop (provider) sees a mailto draft. Never required. */
   clientEmail?: string | null;
@@ -102,6 +104,7 @@ export interface BookingCardProps {
  * `<td>` instead of a card, without a second copy of this map. */
 export const BALANCE_STATE_LABEL: Record<BalanceState, string> = {
   unpaid: "due before the session",
+  confirming: "confirming payment",
   paid_platform: "paid through Pactly",
   paid_cash: "paid in person",
 };
@@ -139,6 +142,7 @@ export function BookingCard({
   onActionSubmitted,
   onUnauthorized,
   continueHref,
+  continueLabel,
   clientEmail,
   shopName,
   declinedAt,
@@ -242,7 +246,7 @@ export function BookingCard({
 
       {continueHref && (
         <Link to={continueHref} className="button-primary" style={{ textDecoration: "none", display: "inline-flex", marginTop: "var(--space-3)" }}>
-          Continue booking
+          {continueLabel ?? "Continue booking"}
         </Link>
       )}
 

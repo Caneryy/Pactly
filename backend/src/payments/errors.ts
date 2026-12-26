@@ -31,3 +31,13 @@ export class PaymentUnavailableError extends Error {
     this.name = "PaymentUnavailableError";
   }
 }
+
+/** Issue #249: a fresh payment build was refused because an earlier built
+ * envelope for the same booking or cash-out is still inside its time bounds
+ * and could still be included on the ledger. */
+export class PaymentConfirmingError extends Error {
+  constructor(message = "An earlier payment could still confirm on the network. Please wait before trying again.") {
+    super(message);
+    this.name = "PaymentConfirmingError";
+  }
+}

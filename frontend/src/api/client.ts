@@ -17,13 +17,19 @@ export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
   readonly details?: Record<string, unknown>;
+  /** The full response body, including non-error envelopes such as
+   * `{ needsIdentity, fields, existing }` returned with 409. */
+  readonly body: Record<string, unknown>;
 
   constructor(envelope: ApiErrorEnvelope, status: number) {
-    super(envelope.message);
+    const body = envelope as unknown as Record<string, unknown>;
+    const message = typeof envelope.message === "string" ? envelope.message : "The request could not be completed.";
+    super(message);
     this.name = "ApiError";
-    this.code = envelope.code;
+    this.code = typeof envelope.code === "string" ? envelope.code : "unknown_error";
     this.status = status;
     this.details = envelope.details;
+    this.body = body;
   }
 }
 
@@ -37,7 +43,21 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
   return assertionToken ? { "x-pactly-assertion": assertionToken } : undefined;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+/** Issue #271: the session provider registers one expiry handler. When a
+ * request answers `401 session_expired` (and silent renewal in
+ * `fetchWithRenewal` could not recover it), the handler moves the session
+ * to expired, prompts once for passkey re-confirmation, and the failed
+ * request is retried once with the fresh token. */
+export type SessionExpiryHandler = () => Promise<string | undefined>;
+let sessionExpiryHandler: SessionExpiryHandler | undefined;
+export function registerSessionExpiryHandler(handler: SessionExpiryHandler | undefined): void {
+  sessionExpiryHandler = handler;
+}
+export function isSessionExpiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401 && error.code === "session_expired";
+}
+
+async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetchWithRenewal(path, {
     ...init,
     headers: { "content-type": "application/json", ...(init.headers as Record<string, string> | undefined) },
@@ -54,6 +74,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+async function request<T>(
+  path: string,
+  makeInit: (token?: string) => RequestInit,
+  token?: string,
+): Promise<T> {
+  try {
+    return await requestOnce<T>(path, makeInit(token));
+  } catch (error) {
+    if (!token || !isSessionExpiredError(error) || !sessionExpiryHandler) throw error;
+    const freshToken = await sessionExpiryHandler();
+    if (!freshToken || freshToken === token) throw error;
+    return requestOnce<T>(path, makeInit(freshToken));
+  }
 }
 
 async function fetchWithRenewal(path: string, init: RequestInit): Promise<Response> {
@@ -93,11 +128,11 @@ export interface ApiRequestOptions {
   idempotencyKey?: string;
 }
 
-const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
+const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit|swap(?:\/submit)?))|\/me\/provider\/cash-out(?:\/(?:identity|[^/]+\/submit))?|\/admin\/bookings\/[^/]+\/resolve)$/;
 const retryKeys = new Map<string, string>();
 
 export function apiGet<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, { headers: authHeaders(token) });
+  return request<T>(path, (t) => ({ headers: authHeaders(t) }), token);
 }
 
 export function apiPost<T>(path: string, body: unknown, token?: string, options: ApiRequestOptions = {}): Promise<T> {
@@ -105,11 +140,15 @@ export function apiPost<T>(path: string, body: unknown, token?: string, options:
   const action = MONEY_POST_PATH.test(path) ? `${path}\n${serializedBody}` : undefined;
   const idempotencyKey = action ? (options.idempotencyKey ?? retryKeys.get(action) ?? crypto.randomUUID()) : undefined;
   if (action && idempotencyKey) retryKeys.set(action, idempotencyKey);
-  const pending = request<T>(path, {
-    method: "POST",
-    headers: { ...authHeaders(token), ...assertionHeaders(options.assertionToken), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
-    body: serializedBody,
-  });
+  const pending = request<T>(
+    path,
+    (t) => ({
+      method: "POST",
+      headers: { ...authHeaders(t), ...assertionHeaders(options.assertionToken), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
+      body: serializedBody,
+    }),
+    token,
+  );
   if (!action) return pending;
   const clearKey = () => { if (retryKeys.get(action) === idempotencyKey) retryKeys.delete(action); };
   return pending.then(
@@ -121,12 +160,31 @@ export function apiPost<T>(path: string, body: unknown, token?: string, options:
   );
 }
 
+/** Issue #258: an identity step that needs fields answers 409 with
+ * `{ needsIdentity: true, fields, existing }`. Treat that expected state
+ * as a normal result instead of an error so the caller can render the
+ * generated form; every other non-2xx still throws ApiError. */
+export async function apiPostNeedsIdentity<T>(path: string, body: unknown, token?: string): Promise<T> {
+  try {
+    return await apiPost<T>(path, body, token);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409 && error.body.needsIdentity === true) {
+      return error.body as unknown as T;
+    }
+    throw error;
+  }
+}
+
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
-  return request<T>(path, { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) });
+  return request<T>(path, (t) => ({ method: "PUT", headers: authHeaders(t), body: JSON.stringify(body) }), token);
+}
+
+export function apiPatch<T>(path: string, body: unknown, token?: string): Promise<T> {
+  return request<T>(path, (t) => ({ method: "PATCH", headers: authHeaders(t), body: JSON.stringify(body) }), token);
 }
 
 export function apiDelete<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, { method: "DELETE", headers: authHeaders(token) });
+  return request<T>(path, (t) => ({ method: "DELETE", headers: authHeaders(t) }), token);
 }
 
 /** A binary export (e.g. the provider's bookings CSV). Same auth and typed

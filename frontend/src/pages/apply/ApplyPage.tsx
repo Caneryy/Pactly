@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { HourglassIcon, SealCheckIcon, StorefrontIcon, WarningCircleIcon } from "@phosphor-icons/react";
 
@@ -18,7 +19,7 @@ import { SignInPanel } from "../../components/SignInPanel";
 import { useFormatTry } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
 import { formatSessionFormat } from "../../lib/sessionFormat";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 const SESSION_FORMATS = ["in_person", "video"] as const;
 
@@ -78,7 +79,7 @@ function formFromApplication(application: ProviderApplication, rate: string, dec
  * decides (Story 4.2).
  */
 export function ApplyPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
 
   const categoriesQuery = useCategories();
   const applicationQuery = useOwnProviderApplication(session);

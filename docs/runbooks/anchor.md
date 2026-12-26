@@ -1,0 +1,3 @@
+# Anchor deposit or cash-out stuck
+
+**Symptom:** local deposit/cash-out remains pending, stale, or has an anchor error. **Check:** inspect the booking/cash-out status and the anchor transaction id, then verify the transaction using the anchor's own status endpoint and testnet explorer. **Safe action:** retry a read/status refresh; for any new transfer, obtain explicit approval from the wallet owner and verify destination, asset, amount, and memo before signing. **Do not:** submit a second payment while the first transaction is unresolved. Escalate to the anchor operator and booking owner with the transaction id.

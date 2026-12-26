@@ -158,7 +158,14 @@ export interface Config {
   backendPort: number;
   stellarNetworkPassphrase: string;
   sorobanRpcUrl: string;
+  /** Horizon server for account, trustline and path-finding reads. Falls
+   * back to the network's public Horizon when `HORIZON_URL` is unset. */
+  horizonUrl: string;
   anchorHomeDomain: string;
+  /** Issue #254: which local-currency pay-in rail to use when an anchor
+   * advertises both. `"auto"` prefers SEP-6 and falls back to SEP-24;
+   * `"sep6"`/`"sep24"` force one rail. */
+  anchorDepositRail: "auto" | "sep6" | "sep24";
   /** The domain Pactly's own SEP-10-shaped challenge is issued under (AD-5)
    * -- never the anchor's home domain, which is `anchorHomeDomain` above. */
   pactlyHomeDomain: string;
@@ -229,6 +236,25 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Outbound HTTP defaults (`http/outbound.ts`): default and maximum per-call
+   * timeouts, the streaming response body cap, and the manual redirect limit. */
+  outboundRequestTimeoutMs: number;
+  outboundMaxRequestTimeoutMs: number;
+  outboundMaxResponseBytes: number;
+  outboundMaxRedirects: number;
+  /** Development-only switches: accept plain `http:` plus loopback hosts, and
+   * accept private/reserved-range hosts. Both are false in production. */
+  outboundAllowInsecureHttp: boolean;
+  outboundAllowPrivateHosts: boolean;
+  /** Issue #279: token required by `/metrics`; empty disables token access. */
+  metricsToken: string;
+  /** Issue #279: comma-separated IP allowlist for `/metrics`. */
+  metricsAllowlist: string[];
+  /** Issue #278: optional signed webhook for notification delivery. */
+  notificationWebhookUrl: string;
+  notificationWebhookSecret: string;
+  notificationMaxAttempts: number;
+  notificationBackoffMs: number;
   /** `native` selects the Pactly contract adapter. Anything else leaves the
    * TTL keeper idle, which is the current Trustless Work deployment. */
   escrowProvider: string;
@@ -266,16 +292,35 @@ export interface Config {
   /** How long a write waits for another connection's lock (ms). */
   sqliteBusyTimeoutMs: number;
   pactlySessionIdleSeconds: number;
+  /** Issue #364: email delivery transport ("log" default, "http" forwards to
+   * EMAIL_WEBHOOK_URL). */
+  emailTransport: string;
+  emailFrom: string;
+  emailPublicBaseUrl: string;
+  emailWebhookUrl: string;
+  emailWebhookSecret: string;
 }
 
 function loadConfig(): Config {
   const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
   const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
+  const stellarNetworkPassphrase = required("STELLAR_NETWORK_PASSPHRASE");
+  const defaultHorizonUrl = stellarNetworkPassphrase.startsWith("Public Global Stellar Network")
+    ? "https://horizon.stellar.org"
+    : "https://horizon-testnet.stellar.org";
   return {
     backendPort: port("BACKEND_PORT"),
-    stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
+    stellarNetworkPassphrase,
     sorobanRpcUrl: required("SOROBAN_RPC_URL"),
+    horizonUrl: optional("HORIZON_URL", defaultHorizonUrl),
     anchorHomeDomain: required("ANCHOR_HOME_DOMAIN"),
+    anchorDepositRail: (() => {
+      const value = optional("ANCHOR_DEPOSIT_RAIL", "auto").toLowerCase();
+      if (value !== "auto" && value !== "sep6" && value !== "sep24") {
+        throw new ConfigError(`Environment variable ANCHOR_DEPOSIT_RAIL must be auto, sep6 or sep24, got "${value}"`);
+      }
+      return value;
+    })(),
     pactlyHomeDomain: required("PACTLY_HOME_DOMAIN"),
     pactlyAuthSigningSecret: secret("PACTLY_AUTH_SIGNING_SECRET", 32),
     escrowContractId: declared("ESCROW_CONTRACT_ID"),
@@ -303,6 +348,18 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    outboundRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_TIMEOUT_MS", 10_000),
+    outboundMaxRequestTimeoutMs: optionalPositiveInt("PACTLY_OUTBOUND_MAX_TIMEOUT_MS", 60_000),
+    outboundMaxResponseBytes: optionalPositiveInt("PACTLY_OUTBOUND_MAX_RESPONSE_BYTES", 2_000_000),
+    outboundMaxRedirects: optionalPositiveInt("PACTLY_OUTBOUND_MAX_REDIRECTS", 5),
+    outboundAllowInsecureHttp: optionalBoolean("PACTLY_OUTBOUND_ALLOW_INSECURE_HTTP", false),
+    outboundAllowPrivateHosts: optionalBoolean("PACTLY_OUTBOUND_ALLOW_PRIVATE_HOSTS", false),
+    metricsToken: optional("PACTLY_METRICS_TOKEN", ""),
+    metricsAllowlist: optionalList("PACTLY_METRICS_ALLOWLIST", ""),
+    notificationWebhookUrl: optional("PACTLY_NOTIFICATION_WEBHOOK_URL", ""),
+    notificationWebhookSecret: optional("PACTLY_NOTIFICATION_WEBHOOK_SECRET", ""),
+    notificationMaxAttempts: optionalPositiveInt("PACTLY_NOTIFICATION_MAX_ATTEMPTS", 5),
+    notificationBackoffMs: optionalPositiveInt("PACTLY_NOTIFICATION_BACKOFF_MS", 60_000),
     escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
     escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
     ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
@@ -320,6 +377,11 @@ function loadConfig(): Config {
     integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
     sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
     pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
+    emailTransport: optional("EMAIL_TRANSPORT", "log"),
+    emailFrom: optional("EMAIL_FROM", "notifications@pactly.test"),
+    emailPublicBaseUrl: optional("EMAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+    emailWebhookUrl: optional("EMAIL_WEBHOOK_URL", ""),
+    emailWebhookSecret: optional("EMAIL_WEBHOOK_SECRET", ""),
   };
 }
 

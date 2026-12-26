@@ -1,0 +1,5 @@
+{
+  "maxBytes": 58368,
+  "toleranceBytes": 512,
+  "reason": "Merged release wasm measured 57,802 bytes on Rust 1.97.1 after the separate payer (payer/refund_to fields and the pre-payer decode path) on top of create_bookings, dispute, reschedule, batch read and TTL entries; 58,368 leaves modest headroom."
+}

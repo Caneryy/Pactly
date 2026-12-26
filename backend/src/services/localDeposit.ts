@@ -7,10 +7,13 @@
 import { config } from "../config.js";
 import {
   AmountOutOfRangeError,
+  AnchorKycError,
   AnchorQuoteUnavailableError,
+  AnchorUnavailableError,
   AnchorQuoteUnsupportedError,
   QuoteMismatchError,
   QuoteStaleError,
+  Sep12NeedsInfoError,
 } from "../anchor/errors.js";
 import { type AnchorFetchLike } from "../anchor/http.js";
 import {
@@ -22,7 +25,17 @@ import {
   type BankDetails,
   type Sep6Transaction,
 } from "../anchor/sep6-deposit.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  fetchSep24DepositInfo,
+  fetchSep24Transaction,
+  openSep24Deposit,
+} from "../anchor/sep24.js";
+import { discoverAnchorSepEndpoints } from "../anchor/stellar-toml.js";
+import {
+  ensureSep12Approved,
+  submitCustomerFields,
+  type Sep12Field,
+} from "../anchor/sep12.js";
 import {
   DEFAULT_QUOTE_MAX_AGE_SECONDS,
   fetchIndicativePrice,
@@ -92,7 +105,10 @@ const STATUS_WORDS: Record<LocalDepositUiStatus, string> = {
   needs_trustline: "Getting your wallet ready",
 };
 
-function mapSep6Status(status: string): LocalDepositUiStatus {
+/** Issue #254: one mapping from anchor statuses to the screen's states,
+ * shared by SEP-6 and SEP-24 deposits (the poller and the service both use
+ * it). Kept under its original name so existing imports keep working. */
+export function mapSep6Status(status: string): LocalDepositUiStatus {
   switch (status) {
     case "completed":
       return "received";
@@ -170,6 +186,8 @@ export interface LocalDepositDeps extends GetOrRefreshAnchorJwtDeps {
    * right amount; a stale one blocks the deposit rather than being silently
    * replaced with a server-side price the client never saw. */
   confirmedQuote?: ConfirmedQuote;
+  /** Issue #254: overrides `config.anchorDepositRail` for tests. */
+  rail?: "auto" | "sep6" | "sep24";
 }
 
 /** Validates the client's confirmed quote against this booking, returning
@@ -247,9 +265,15 @@ function parseBankDetails(json: string | null): BankDetails {
   }
 }
 
+export type LocalDepositRail = "sep6" | "sep24";
+
 export interface LocalDepositView {
   status: LocalDepositUiStatus;
   statusLabel: string;
+  /** Issue #254: which pay-in rail this transfer runs on. */
+  rail: LocalDepositRail;
+  /** SEP-24 only: the anchor-hosted page the booking screen opens in a popup. */
+  interactiveUrl?: string;
   bankDetails: BankDetails;
   moreInfoUrl?: string;
   expiresAt?: number;
@@ -266,12 +290,19 @@ export interface LocalDepositView {
   amountFeeAsset?: string;
 }
 
+function railOf(booking: BookingRow): LocalDepositRail {
+  return booking.anchorDepositRail === "sep24" ? "sep24" : "sep6";
+}
+
 function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string } = {}): LocalDepositView {
   const raw = booking.anchorDepositStatus ?? "pending_user_transfer_start";
   const status = mapSep6Status(raw);
+  const rail = railOf(booking);
   return {
     status,
     statusLabel: STATUS_WORDS[status],
+    rail,
+    interactiveUrl: rail === "sep24" ? (booking.anchorDepositMoreInfoUrl ?? undefined) : undefined,
     bankDetails: parseBankDetails(booking.anchorDepositBankDetails),
     moreInfoUrl: booking.anchorDepositMoreInfoUrl ?? undefined,
     expiresAt: booking.anchorDepositExpiresAt ?? undefined,
@@ -334,14 +365,16 @@ export async function completeBookingAnchorAuth(
 
 export type OpenLocalDepositResult =
   | { needsTrustline: true; unsignedXdr: string }
-  | ({ needsTrustline?: false } & LocalDepositView);
+  | ({ needsTrustline?: false } & LocalDepositView)
+  | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> };
 
 async function enforceLimits(
   depositAmount: string,
   fetchImpl: AnchorFetchLike | undefined,
   now?: () => number,
+  rail: LocalDepositRail = "sep6",
 ): Promise<void> {
-  const limits = await fetchSep6DepositLimits({ fetchImpl });
+  const limits = rail === "sep24" ? await fetchSep24DepositInfo({ fetchImpl }) : await fetchSep6DepositLimits({ fetchImpl });
   if (!limits.minAmount && !limits.maxAmount) {
     return;
   }
@@ -373,10 +406,12 @@ async function persistOpened(
   bookingId: string,
   opened: { id: string; bankDetails: BankDetails; moreInfoUrl?: string; expiresAt?: string; amountIn?: string },
   nowMs: number,
+  rail: LocalDepositRail,
   extraStatus?: string,
 ): Promise<void> {
   const stored = await setAnchorDeposit(db, bookingId, {
     id: opened.id,
+    rail,
     status: extraStatus ?? "pending_user_transfer_start",
     moreInfoUrl: opened.moreInfoUrl,
     bankDetailsJson: snapshotBankDetails(opened.bankDetails),
@@ -396,23 +431,92 @@ async function persistOpened(
   }
 }
 
+/** Issue #254: picks the local-currency rail from what the anchor
+ * advertises in `stellar.toml` (and, for SEP-24, its `/info` document).
+ * The configured override wins when it names a rail the anchor declares;
+ * `auto` prefers SEP-6 when both exist. */
+async function selectDepositRail(
+  fetchImpl: AnchorFetchLike | undefined,
+  override: "auto" | "sep6" | "sep24",
+): Promise<LocalDepositRail> {
+  let endpoints;
+  try {
+    endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, fetchImpl);
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new AnchorUnavailableError(`Could not resolve ${config.anchorHomeDomain}'s deposit rail: ${reason}`);
+  }
+  if (override === "sep6") {
+    if (!endpoints.transferServer) {
+      throw new AnchorUnavailableError(`${config.anchorHomeDomain}'s stellar.toml does not declare TRANSFER_SERVER`);
+    }
+    return "sep6";
+  }
+  if (override === "sep24") {
+    if (!endpoints.interactiveTransferServer) {
+      throw new AnchorUnavailableError(
+        `${config.anchorHomeDomain}'s stellar.toml does not declare TRANSFER_SERVER_SEP0024`,
+      );
+    }
+    return "sep24";
+  }
+  if (endpoints.transferServer) return "sep6";
+  if (endpoints.interactiveTransferServer) {
+    const info = await fetchSep24DepositInfo({ fetchImpl });
+    if (info.enabled) return "sep24";
+    throw new AnchorUnavailableError(
+      `${config.anchorHomeDomain}'s SEP-24 info does not advertise an interactive deposit for ${info.assetCode}`,
+    );
+  }
+  throw new AnchorUnavailableError(
+    `${config.anchorHomeDomain}'s stellar.toml declares neither TRANSFER_SERVER nor TRANSFER_SERVER_SEP0024`,
+  );
+}
+
 async function openAgainstAnchor(
   db: Db,
   booking: BookingRow,
   walletAddress: string,
   deps: LocalDepositDeps,
+  rail: LocalDepositRail,
   confirmedTryAmount?: string,
-): Promise<LocalDepositView> {
+): Promise<LocalDepositView | { needsIdentity: true; fields: Sep12Field[]; existing: Record<string, unknown> }> {
   const nowMs = deps.now?.() ?? Date.now();
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+
+  // Issue #258: only an ACCEPTED customer may open a deposit. The anchor
+  // client still allows the sandbox's minimal account registration, but
+  // PENDING, PROCESSING, REJECTED and unknown statuses never proceed.
+  try {
+    await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  } catch (error) {
+    if (error instanceof Sep12NeedsInfoError) {
+      return { needsIdentity: true, fields: error.fields, existing: error.existing };
+    }
+    throw error;
+  }
+
   const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
   const localAmount = toConfiguredDecimalPlaces(quote.fiat.amount, quote.fiat.decimals);
-  const opened = await openSep6Deposit(
-    { token, account: walletAddress, amount: localAmount, memo: booking.id.slice(0, 28) },
-    { fetchImpl: deps.fetchImpl },
-  );
-  await persistOpened(db, booking.id, opened, nowMs);
+  if (rail === "sep24") {
+    const opened = await openSep24Deposit(
+      { token, account: walletAddress, amount: localAmount, memo: booking.id.slice(0, 28) },
+      { fetchImpl: deps.fetchImpl },
+    );
+    await persistOpened(
+      db,
+      booking.id,
+      { id: opened.id, bankDetails: {}, moreInfoUrl: opened.url, expiresAt: opened.expiresAt },
+      nowMs,
+      "sep24",
+    );
+  } else {
+    const opened = await openSep6Deposit(
+      { token, account: walletAddress, amount: localAmount, memo: booking.id.slice(0, 28) },
+      { fetchImpl: deps.fetchImpl },
+    );
+    await persistOpened(db, booking.id, opened, nowMs, "sep6");
+  }
   await extendHoldExpiresAt(db, booking.id, Math.floor(nowMs / 1000) + HOLD_DURATION_SECONDS);
   const fresh = await getBookingForClient(db, booking.id, walletAddress);
   return toView(fresh);
@@ -453,7 +557,8 @@ async function startAnchorDeposit(
   nowSeconds: number,
 ): Promise<OpenLocalDepositResult> {
   await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await enforceLimits(booking.depositAmount, deps.fetchImpl, deps.now);
+  const rail = await selectDepositRail(deps.fetchImpl, deps.rail ?? config.anchorDepositRail);
+  await enforceLimits(booking.depositAmount, deps.fetchImpl, deps.now, rail);
 
   const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
   const hasTrustline = deps.hasTrustline ?? accountHasUsdcTrustline;
@@ -473,7 +578,19 @@ async function startAnchorDeposit(
   const confirmedTryAmount = deps.confirmedQuote
     ? await confirmedQuoteAmount(booking, deps.confirmedQuote, nowSeconds, deps)
     : undefined;
-  return openAgainstAnchor(db, booking, walletAddress, deps, confirmedTryAmount);
+  return openAgainstAnchor(db, booking, walletAddress, deps, rail, confirmedTryAmount);
+}
+
+/** Issue #254: opens the interactive (SEP-24) rail for a held booking. An
+ * already-open SEP-6 transfer on this booking is returned as-is rather than
+ * replaced, so the client never ends up with two transfers in flight. */
+export async function openInteractiveLocalDeposit(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  deps: LocalDepositDeps = {},
+): Promise<OpenLocalDepositResult> {
+  return openLocalDeposit(db, bookingId, walletAddress, { ...deps, rail: "sep24" });
 }
 
 /** Story #19: retry a failed anchor deposit without starting a new hold.
@@ -497,6 +614,33 @@ export async function retryFailedDeposit(
     throw new BookingEscrowStateError("Deposit is not in a failed state and cannot be retried.");
   }
   return startAnchorDeposit(db, booking, walletAddress, deps, nowSeconds);
+}
+
+/** Issue #258: submits SEP-12 identity field values for a deposit and,
+ * once the anchor approves them, proceeds to open the deposit
+ * (automatic resume on approval). If the anchor still needs information,
+ * returns the updated field set so the client can correct and resubmit.
+ */
+export async function submitLocalDepositIdentity(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  fields: Record<string, string>,
+  deps: LocalDepositDeps = {},
+): Promise<OpenLocalDepositResult> {
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const booking = await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
+  if (booking.escrowState !== null) {
+    throw new BookingEscrowStateError("This booking's deposit is already locked.");
+  }
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  await submitCustomerFields({ token, account: walletAddress, fields }, { fetchImpl: deps.fetchImpl });
+
+  // Resume through the ordinary open path so every guard still applies: an
+  // already-open transfer is returned rather than replaced, limits and the
+  // trustline are checked, and only an ACCEPTED customer opens a deposit
+  // (NEEDS_INFO returns the updated form; anything else never proceeds).
+  return openLocalDeposit(db, bookingId, walletAddress, deps);
 }
 
 export async function submitLocalDepositTrustline(
@@ -526,7 +670,8 @@ export async function submitLocalDepositTrustline(
   const confirmedTryAmount = deps.confirmedQuote
     ? await confirmedQuoteAmount(booking, deps.confirmedQuote, nowSeconds, deps)
     : undefined;
-  return openAgainstAnchor(db, booking, walletAddress, deps, confirmedTryAmount);
+  const rail = await selectDepositRail(deps.fetchImpl, deps.rail ?? config.anchorDepositRail);
+  return openAgainstAnchor(db, booking, walletAddress, deps, rail, confirmedTryAmount);
 }
 
 export async function pollLocalDeposit(
@@ -543,7 +688,10 @@ export async function pollLocalDeposit(
   }
   try {
     const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-    const tx: Sep6Transaction = await fetchSep6Transaction(booking.anchorDepositId, token, { fetchImpl: deps.fetchImpl });
+    const tx: Sep6Transaction =
+      railOf(booking) === "sep24"
+        ? await fetchSep24Transaction(booking.anchorDepositId, token, { fetchImpl: deps.fetchImpl })
+        : await fetchSep6Transaction(booking.anchorDepositId, token, { fetchImpl: deps.fetchImpl });
     const ui = mapSep6Status(tx.status);
     await setAnchorDeposit(db, bookingId, {
       id: tx.id,

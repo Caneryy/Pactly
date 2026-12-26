@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 
 import { ApiError } from "../../api/client";
@@ -13,7 +14,8 @@ import {
   type ProfileDraft,
 } from "../../lib/providerProfileDraft";
 import { formatSessionFormat } from "../../lib/sessionFormat";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
+import { EmbedSettings } from "../../components/EmbedSettings";
 
 /**
  * `/panel/profile` -- the approved shop's own profile editor.
@@ -24,7 +26,7 @@ import { getSession, signOut, type Session } from "../../wallet";
  * draft, and closing that preview never saves.
  */
 export function ProfileEditorPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
   const profileQuery = useOwnProviderProfile(session);
   const updateProfile = useUpdateProviderProfile(session);
 
@@ -219,6 +221,8 @@ export function ProfileEditorPage() {
         </button>
         {dirty && <span style={{ marginLeft: "var(--space-3)", fontSize: "var(--text-14)" }}>Unsaved</span>}
       </form>
+
+      {session && saved && <EmbedSettings session={session} shopName={saved.displayName} />}
 
       {showPreview && (
         <div className="modal-overlay" onClick={() => setShowPreview(false)}>

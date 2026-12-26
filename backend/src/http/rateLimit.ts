@@ -77,7 +77,9 @@ export const defaultRateLimitStore = new RateLimitStore();
  * `/providers/suggest`; listing both would count that call twice.
  * `/health` is in neither. */
 export const DISCOVERY_PATHS = ["/categories", "/providers", "/providers/:id"] as const;
-export const BOOKING_PATHS = ["/bookings/*", "/me/bookings"] as const;
+/** Issue #358: review reports share the booking bucket, so one wallet or IP
+ * cannot flood the admin queue. */
+export const BOOKING_PATHS = ["/bookings/*", "/me/bookings", "/reviews/:id/report"] as const;
 
 export function clientIp(c: Context, trustProxy: boolean): string {
   if (trustProxy) {
@@ -130,6 +132,13 @@ function rateLimit(
     }
     await next();
   };
+}
+
+/** The discovery limit on its own, for public read routes registered ahead
+ * of {@link applyRateLimits} (the embeddable widget page and issue #361's
+ * preview pages). */
+export function discoveryRateLimit(settings: RateLimitSettings): MiddlewareHandler {
+  return rateLimit("discovery", settings.discovery, settings);
 }
 
 /** Registers both limits on `app`. Must run before the routes are

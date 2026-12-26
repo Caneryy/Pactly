@@ -19,6 +19,7 @@ import { issueMoneyAssertionToken } from "../src/auth/assertion.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { getBookingById, setPendingDispute, updateEscrowContractId, updateEscrowStateSync } from "../src/db/bookings.js";
 import { insertEscrowProcessedEventIfNew } from "../src/db/escrowProcessedEvents.js";
+import { recordEscrowDisputeOpening } from "../src/db/escrowDisputeOpenings.js";
 import type { EscrowAdapter } from "../src/escrow/interface.js";
 import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile } from "./helpers.js";
 import { DISPUTE_RESOLVER_ADMIN_WALLET, NON_RESOLVER_ADMIN_WALLET } from "./testConfigEnvAdmin.js";
@@ -545,7 +546,8 @@ test("GET /admin/disputes: 404 for a non-admin wallet; 200 with the open dispute
       body: JSON.stringify({ signedXdr: disputeTx.xdr }),
     });
     assert.equal(submitResponse.status, 200);
-    // The reconciler's own later chain confirmation.
+    // The reconciler's own later chain confirmation. Issue #247: the same
+    // pass writes the confirmed opening, so seed both here.
     await insertEscrowProcessedEventIfNew(result.db, {
       bookingId: seed.bookingId,
       contractId: seed.contractId,
@@ -554,6 +556,17 @@ test("GET /admin/disputes: 404 for a non-admin wallet; 200 with the open dispute
       ledgerSeq: "2",
       isAnomaly: false,
       processedAt: Date.now(),
+    });
+    await recordEscrowDisputeOpening(result.db, {
+      bookingId: seed.bookingId,
+      contractId: seed.contractId,
+      openedByWallet: seed.clientWalletAddress,
+      openedByRole: "client",
+      reason: "provider-no-show",
+      suggestedOutcome: "refund-client",
+      txHash: disputeTx.hash,
+      openedAt: Math.floor(Date.now() / 1000),
+      confirmedAt: Math.floor(Date.now() / 1000),
     });
 
     const app = createApp(result.db, { escrowAdapter: fakeEscrowAdapter() });

@@ -13,6 +13,11 @@ import { resetSep38CacheForTests, type Sep38FetchLike } from "../src/anchor/sep3
 import { resetUsdcAssetCacheForTests } from "../src/anchor/usdc.js";
 import { RateUnavailableError, getTryRate, resetRateCacheForTests } from "../src/services/rate.js";
 import { openTestDatabase, closeDatabase } from "./helpers.js";
+import { openDatabase as openFileDatabase } from "../src/db/client.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AnchorCacheStore } from "../src/cache/store.js";
 
 const USDC_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const SELL_ASSET = `stellar:USDC:${USDC_ISSUER}`;
@@ -114,23 +119,65 @@ test("getTryRate serves the last good rate once the cache is stale and the ancho
   const clock = () => now;
 
   const fresh = await getTryRate({ fetchImpl, now: clock });
-  assert.equal(fresh.rate, "41.20");
-  assert.equal(fresh.quotedAt, Math.floor(now / 1000));
+  assert.equal(fresh.value.rate, "41.20");
+  assert.equal(fresh.value.quotedAt, Math.floor(now / 1000));
 
   now += 61_000;
   state.fail = true;
   const stale = await getTryRate({ fetchImpl, now: clock });
-  assert.deepEqual(stale, fresh, "the last good value, with its original quotedAt");
+  assert.deepEqual(stale.value, fresh.value, "the last good value, with its original quotedAt");
 
   state.fail = false;
   state.buyAmount = "42.00";
   resetSep38CacheForTests();
   resetUsdcAssetCacheForTests();
   const refreshed = await getTryRate({ fetchImpl, now: clock });
-  assert.equal(refreshed.rate, "42.00");
-  assert.equal(refreshed.quotedAt, Math.floor(now / 1000));
+  assert.equal(refreshed.value.rate, "42.00");
+  assert.equal(refreshed.value.quotedAt, Math.floor(now / 1000));
 
   resetRateCacheForTests();
   state.fail = true;
   await assert.rejects(getTryRate({ fetchImpl, now: clock }), RateUnavailableError);
+});
+
+function tempDir(): string {
+  return mkdtempSync(join(tmpdir(), "pactly-rate-"));
+}
+
+test("a second app instance over the same DB serves the cached rate without fetching", async () => {
+  resetCaches();
+  const directory = tempDir();
+  try {
+    const path = join(directory, "pactly.db");
+
+    // App 1: fetch and cache the rate.
+    const state1 = { priceCalls: 0, priceUrls: [] as string[], fail: false, buyAmount: "41.20" };
+    const fetchImpl1 = makeFetch(state1);
+    const result1 = openFileDatabase(path);
+    const store1 = new AnchorCacheStore(result1.sqlite);
+    const app1 = createApp(result1.db, { rateFetchImpl: fetchImpl1, cacheStore: store1 });
+    const response1 = await app1.request("/rate");
+    assert.equal(response1.status, 200);
+    assert.equal(state1.priceCalls, 1, "app 1 fetched from the anchor");
+    closeDatabase(result1);
+
+    // App 2: same DB, should serve from cache without fetching.
+    const state2 = { priceCalls: 0, priceUrls: [] as string[], fail: false, buyAmount: "99.99" };
+    const fetchImpl2 = makeFetch(state2);
+    const result2 = openFileDatabase(path);
+    const store2 = new AnchorCacheStore(result2.sqlite);
+    const app2 = createApp(result2.db, { rateFetchImpl: fetchImpl2, cacheStore: store2 });
+    const response2 = await app2.request("/rate");
+    assert.equal(response2.status, 200);
+    const body = (await response2.json()) as { rate: string; currency: string };
+    assert.equal(body.rate, "41.20", "app 2 serves the cached rate, not a fresh fetch");
+    assert.equal(body.currency, "TRY");
+    assert.equal(state2.priceCalls, 0, "app 2 did not fetch from the anchor");
+    // Cache headers are present.
+    assert.equal(response2.headers.get("cache-control")?.includes("max-age=60"), true);
+    assert.ok(response2.headers.get("age"), "age header is set");
+    closeDatabase(result2);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

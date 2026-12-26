@@ -1,0 +1,62 @@
+name: Contract quality gate
+
+# Read-only: a pull request from a fork runs with no secrets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-quality-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  contract-quality:
+    name: Contract quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain named in rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          rustup target add wasm32v1-none
+          rustup component add rustfmt clippy
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Check formatting
+        run: npm run contracts:fmt
+      - name: Lint with warnings denied
+        run: npm run contracts:clippy
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/escrow/target
+          key: contract-quality-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'contracts/escrow/Cargo.lock') }}
+      # The only network step for Cargo: fetch the lockfile dependencies.
+      - name: Fetch crate dependencies
+        run: cargo fetch --manifest-path contracts/escrow/Cargo.toml --locked
+      - name: Build wasm twice, enforce the size budget and record the digest
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: npm run contracts:gate
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: contracts-build-report
+          path: contracts/escrow/target/contracts-build-report.txt
+          if-no-files-found: ignore

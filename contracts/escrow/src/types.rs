@@ -78,7 +78,11 @@ pub(crate) struct BookingV0 {
     pub token: Address,
     pub amount: i128,
     pub cancel_deadline: u64,
+    pub appointment_at: u64,
+    pub reschedule_count: u32,
     pub state: BookingState,
+    pub dispute_opener: Option<Address>,
+    pub disputed_at: Option<u64>,
 }
 
 impl Booking {
@@ -90,15 +94,36 @@ impl Booking {
             token: old.token,
             amount: old.amount,
             cancel_deadline: old.cancel_deadline,
-            appointment_at: 0,
-            reschedule_count: 0,
+            appointment_at: old.appointment_at,
+            reschedule_count: old.reschedule_count,
             state: old.state,
-            dispute_opener: None,
-            disputed_at: None,
+            dispute_opener: old.dispute_opener,
+            disputed_at: old.disputed_at,
             payer: old.client.clone(),
             refund_to: old.client,
         }
     }
+}
+
+/// One entry of a [`crate::EscrowContract::create_bookings`] batch.
+///
+/// Each item carries the same inputs a single `create_booking` call takes,
+/// minus the client: every booking in a batch has the same client, whose
+/// authorization covers the whole list.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BookingItem {
+    /// The id the booking is stored under; unique within the batch and unused
+    /// in storage.
+    pub booking_id: BookingId,
+    /// Receives the deposit when the booking is released or the client is a no-show.
+    pub professional: Address,
+    /// Address of the token contract the deposit is denominated in.
+    pub token: Address,
+    /// Deposit amount in the token's smallest unit.
+    pub amount: i128,
+    /// UTC epoch seconds; before it the client may cancel for a refund.
+    pub cancel_deadline: u64,
 }
 
 /// The id a booking is stored under: a 16-byte off-chain ULID.

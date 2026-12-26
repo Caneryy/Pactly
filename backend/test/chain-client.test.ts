@@ -19,9 +19,11 @@ import {
   release,
   cancelByProfessional,
   createBooking,
+  createBookings,
   reschedule,
   type ChainCallDeps,
   type CreateBookingArgs,
+  type CreateBookingsArgs,
   type RescheduleArgs,
 } from "../src/chain/client.js";
 import { ChainConfigError, ChainContractError, ChainRequestError } from "../src/chain/errors.js";
@@ -346,5 +348,74 @@ test("reschedule's full success path resolves with the submitted hash", async ()
   };
 
   const result = await reschedule(args, signer, deps);
+  assert.equal(result.hash, hash);
+});
+
+test("createBookings validates every item before any network access", async () => {
+  const signer = Keypair.random();
+  const args: CreateBookingsArgs = {
+    client: signer.publicKey(),
+    items: [
+      {
+        bookingId: randomBookingId(),
+        professional: Keypair.random().publicKey(),
+        token: fakeContractId(),
+        amount: "1000000",
+        cancelDeadline: 1_767_312_000,
+      },
+      {
+        bookingId: randomBookingId(),
+        professional: Keypair.random().publicKey(),
+        token: fakeContractId(),
+        amount: "not-an-amount",
+        cancelDeadline: 1_767_312_000,
+      },
+    ],
+  };
+
+  await assert.rejects(
+    async () => createBookings(args, signer, { contractId: fakeContractId(), ...unreachableStages() }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.match((error as Error).message, /amount/);
+      return true;
+    },
+  );
+});
+
+test("createBookings's full success path resolves with the submitted hash", async () => {
+  const signer = Keypair.random();
+  const contractId = fakeContractId();
+  const hash = "ef".repeat(32);
+  const args: CreateBookingsArgs = {
+    client: signer.publicKey(),
+    items: [
+      {
+        bookingId: randomBookingId(),
+        professional: Keypair.random().publicKey(),
+        token: fakeContractId(),
+        amount: "1000000",
+        cancelDeadline: 1_767_312_000,
+      },
+      {
+        bookingId: randomBookingId(),
+        professional: Keypair.random().publicKey(),
+        token: fakeContractId(),
+        amount: "2000000",
+        cancelDeadline: 1_767_400_000,
+      },
+    ],
+  };
+
+  const deps: Partial<ChainCallDeps> = {
+    contractId,
+    getAccount: async (publicKey) => new Account(publicKey, "100"),
+    simulate: async () => simulationSuccess(),
+    send: async () => ({ status: "PENDING", hash }) as rpc.Api.SendTransactionResponse,
+    waitForTransaction: async () =>
+      ({ status: rpc.Api.GetTransactionStatus.SUCCESS }) as rpc.Api.GetTransactionResponse,
+  };
+
+  const result = await createBookings(args, signer, deps);
   assert.equal(result.hash, hash);
 });

@@ -8,13 +8,35 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   ChainContractError,
   ChainRequestError,
+  CONTRACT_ERRORS,
   parseContractErrorCode,
   translateHostErrorMessage,
 } from "../src/chain/errors.js";
+
+test("backend error catalogue exactly matches Rust variants and reserves SAC codes", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  const source = readFileSync(resolve(root, "contracts/escrow/src/error.rs"), "utf8");
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  const body = withoutComments.match(/pub enum Error\s*\{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(body, "Error enum must be present in error.rs");
+  const rust = [...body.matchAll(/^\s*([A-Z][A-Za-z0-9_]*)\s*=\s*(\d+)\s*,/gm)].map((m) => ({
+    condition: m[1],
+    code: Number(m[2]),
+  }));
+  assert.equal(new Set(rust.map((entry) => entry.code)).size, rust.length, "Rust error discriminants must be unique");
+  assert.ok(rust.every(({ code }) => !(code >= 10 && code <= 15)), "10–15 are reserved for Stellar Asset Contract errors");
+  assert.deepEqual(
+    [...CONTRACT_ERRORS.map(({ code, condition }) => ({ code, condition }))].sort((a, b) => a.code - b.code),
+    [...rust].sort((a, b) => a.code - b.code),
+  );
+});
 
 /** A realistic simulateTransaction error string: the host wraps the
  * contract's own error code in this shape, followed by a diagnostic event
@@ -79,6 +101,15 @@ test("translateHostErrorMessage maps error.rs discriminant 102 (Paused)", () => 
   assert.ok(error instanceof ChainContractError);
   assert.equal(error.condition, "Paused");
   assert.match(error.message, /paused/);
+});
+
+test("token-contract codes are named as token failures, while unrelated codes remain unknown", () => {
+  const token = translateHostErrorMessage(hostErrorMessage(10));
+  assert.ok(token instanceof ChainRequestError);
+  assert.match(token.message, /Stellar Asset Contract/);
+  const unknown = translateHostErrorMessage(hostErrorMessage(40));
+  assert.ok(unknown instanceof ChainRequestError);
+  assert.match(unknown.message, /unrecognized contract error code 40/);
 });
 
 test("translateHostErrorMessage returns a ChainRequestError for an unrecognized contract error code", () => {
