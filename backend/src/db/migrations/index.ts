@@ -33,6 +33,7 @@ import { migration as streamNotificationsOperationsMigration } from "./0007_stre
 import { migration as emailAndProviderSearchMigration, EMAIL_INDEXES, ensureEmailIndexes } from "./0008_email_and_provider_search.js";
 import { migration as shopEmbedOriginsMigration } from "./0009_shop_embed_origins.js";
 import { migration as cacheEntriesMigration } from "./0010_cache_entries.js";
+import { migration as splitResolutionMigration, ANOMALY_INDEXES, ensureAnomalyIndexes } from "./0011_split_resolution_dispute_confirmation_anomalies.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -62,6 +63,7 @@ export const MIGRATIONS: readonly Migration[] = [
   emailAndProviderSearchMigration,
   shopEmbedOriginsMigration,
   cacheEntriesMigration,
+  splitResolutionMigration,
 ];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 
@@ -83,7 +85,7 @@ export { selfHealBaseline } from "./baseline.js";
 export { hasColumn, ensureIndexes } from "./baseline.js";
 
 /** Every index a fully migrated database carries. */
-export const INDEXES = [...BASELINE_INDEXES, ...STAFF_INDEXES, ...EMAIL_INDEXES];
+export const INDEXES = [...BASELINE_INDEXES, ...STAFF_INDEXES, ...EMAIL_INDEXES, ...ANOMALY_INDEXES];
 
 function ensureVersionTable(sqlite: Database): void {
   sqlite.exec(`CREATE TABLE IF NOT EXISTS ${SCHEMA_VERSION_TABLE} (version INTEGER NOT NULL)`);
@@ -163,6 +165,7 @@ export function runMigrations(sqlite: Database): void {
   selfHealBaseline(sqlite);
   ensureStaffIndexes(sqlite);
   ensureEmailIndexes(sqlite);
+  ensureAnomalyIndexes(sqlite);
 }
 
 export { getVersion, setVersion, runMigration, ensureVersionTable };

@@ -33,6 +33,7 @@ import type {
   BalanceSwapQuote,
   BookingLifecycle,
   DisputeReason,
+  DisputeOutcome,
   Money,
   PendingActionKind,
   ReleaseDepositResponse,
@@ -121,7 +122,7 @@ const DISPUTE_REASON_OPTIONS: Record<"client" | "provider", Array<{ value: Dispu
  * phrased from *this* viewer's own side ("to you" rather than "to the
  * client" when the viewer is the client, and symmetrically for the
  * provider). */
-function policyStatement(suggestedOutcome: "refund-client" | "pay-provider" | undefined, depositLabel: string, viewer: "client" | "provider"): string {
+function policyStatement(suggestedOutcome: DisputeOutcome | undefined, depositLabel: string, viewer: "client" | "provider"): string {
   if (suggestedOutcome === "refund-client") {
     const recipient = viewer === "client" ? "you" : "the client";
     return `Your booking policy says this returns all ${depositLabel} to ${recipient}.`;
@@ -138,7 +139,7 @@ type ActionKind = "complete" | "approve" | "release" | "withdraw-dispute";
 type DisputeStep =
   | { kind: "idle" }
   | { kind: "picking-reason" }
-  | { kind: "confirming"; reason: DisputeReason; suggestedOutcome: "refund-client" | "pay-provider" | undefined; unsignedXdr: string };
+  | { kind: "confirming"; reason: DisputeReason; suggestedOutcome: DisputeOutcome | undefined; unsignedXdr: string };
 
 /** Story 3.7's own balance actions -- kept distinct from `ActionKind` above
  * (escrow actions) since they hit an entirely separate pair of routes

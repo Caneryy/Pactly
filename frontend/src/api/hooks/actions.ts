@@ -111,10 +111,12 @@ export function resolveDispute(
   outcome: DisputeOutcome,
   session: Session,
   assertionToken: string,
+  /** Issue #245: the two sides of a split, as smallest-unit integer strings. */
+  split?: { clientAmount: string; providerAmount: string },
 ): Promise<ResolveDisputeResponse> {
   return apiPost<ResolveDisputeResponse>(
     `/admin/bookings/${bookingId}/resolve`,
-    { outcome },
+    split === undefined ? { outcome } : { outcome, ...split },
     session.token,
     { assertionToken },
   );
