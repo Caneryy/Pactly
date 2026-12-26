@@ -1,4 +1,7 @@
-import { Link, Route, Routes } from "react-router";
+import { useEffect } from "react";
+import { Link, Route, Routes, useLocation } from "react-router";
+
+import { applyPageMeta, pageMetaFor } from "./lib/pageMeta";
 
 import { LandingPage } from "./pages/landing/LandingPage";
 import { DiscoverPage } from "./pages/discover/DiscoverPage";
@@ -20,6 +23,22 @@ import { ReviewReportsPage } from "./pages/admin/ReviewReportsPage";
 import { OperationsPage } from "./pages/admin/OperationsPage";
 import { useBookingStreamSession } from "./api/hooks";
 import { RequireAdmin, RequireSession } from "./session/SessionProvider";
+
+/** Keeps the document title and the robots tag in step with the route
+ * (issue #361), so client-side navigation matches what the server sent. */
+function PageMetaSync() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const meta = pageMetaFor(pathname);
+    // A shop page sets its own title once the shop has loaded.
+    if (/^\/providers\/(?!apply\/?$)[^/]+\/?$/.test(pathname)) {
+      applyPageMeta(document, { ...meta, title: document.title });
+      return;
+    }
+    applyPageMeta(document, meta);
+  }, [pathname]);
+  return null;
+}
 
 /** The minimal top bar every screen shares (Task list): brand, and the
  * escrow-provenance note DESIGN.md/EXPERIENCE.md require to be visible
@@ -49,6 +68,7 @@ export function App() {
   useBookingStreamSession();
   return (
     <>
+      <PageMetaSync />
       <TopBar />
       <Routes>
         <Route path="/" element={<LandingPage />} />

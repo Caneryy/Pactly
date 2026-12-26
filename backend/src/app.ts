@@ -365,6 +365,7 @@ import {
 } from "./services/embed.js";
 import { listEmbedOrigins } from "./db/embedOrigins.js";
 import { getProviderProfileByWallet } from "./db/providerProfiles.js";
+import { SeoCache, renderProviderPage, renderRobots, renderSitemap } from "./services/seo.js";
 
 export interface Variables {
   /** Set by `requirePactlyAuth` once a request's Pactly JWT verifies --
@@ -588,6 +589,11 @@ export interface CreateAppOptions {
   /** Issue #360: the embeddable widget. `loadEmbedHtml` returns the built
    * `embed.html` (defaults to fetching it from the first `PACTLY_RP_ORIGIN`). */
   embed?: { loadEmbedHtml?: () => Promise<string> };
+  /** Issue #361: link previews. `publicOrigin` is the canonical site origin
+   * (defaults to the first `PACTLY_RP_ORIGIN`); `loadIndexHtml` returns the
+   * built `index.html` the tags are inserted into (defaults to fetching it
+   * from that origin). */
+  seo?: { publicOrigin?: string; loadIndexHtml?: () => Promise<string> };
   /** Issue #331: once this returns `true`, every request -- `/health`
    * included -- is answered 503 with `Retry-After`. */
   isShuttingDown?: () => boolean;
@@ -741,6 +747,54 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     c.header("Cache-Control", "public, s-maxage=30");
     return c.html(html);
   });
+  // Issue #361: link previews, robots and the sitemap. Reached through the
+  // rewrites in `vercel.json`; never changes state.
+  const seoCache = new SeoCache();
+  const seoOrigin = (options.seo?.publicOrigin ?? config.passkeyRpOrigins[0] ?? "http://localhost:5173").replace(/\/+$/, "");
+  let indexHtmlCache: { html: string; expires: number } | undefined;
+  const loadIndexHtml = async (): Promise<string> => {
+    if (options.seo?.loadIndexHtml) return options.seo.loadIndexHtml();
+    if (indexHtmlCache && indexHtmlCache.expires > Date.now()) return indexHtmlCache.html;
+    // The built page ships with the function (`vercel.json` includeFiles), so
+    // a preview deployment tags its own page; fetching it is the fallback.
+    for (const path of ["frontend/dist/index.html", "../frontend/dist/index.html"]) {
+      const html = await readFile(resolvePath(process.cwd(), path), "utf8").catch(() => undefined);
+      if (html) {
+        indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+        return html;
+      }
+    }
+    const response = await fetch(`${seoOrigin}/index.html`, { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`index.html unavailable (${response.status})`);
+    const html = await response.text();
+    indexHtmlCache = { html, expires: Date.now() + 5 * 60_000 };
+    return html;
+  };
+  const sendSeo = (c: Context<{ Variables: Variables }>, result: { status: number; headers: Record<string, string>; body: string }) => {
+    // This handler answers with the app's own page and is also reachable
+    // directly under `/api/`, where the site's header rule does not apply:
+    // it carries the site policy itself so the page can never be framed.
+    c.header("Content-Security-Policy", embedContentSecurityPolicy("'none'"));
+    c.header("X-Frame-Options", "DENY");
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    for (const [name, value] of Object.entries(result.headers)) c.header(name, value);
+    return c.body(result.body, result.status as 200);
+  };
+  // These routes sit in front of the API's own headers middleware (its CSP
+  // would block the page's scripts), so they take the discovery limit here.
+  app.use("/seo/*", discoveryRateLimit(rateLimit));
+  app.get("/seo/provider/:id", async (c) => {
+    try {
+      return sendSeo(c, await renderProviderPage(db, c.req.param("id"), seoOrigin, await loadIndexHtml(), seoCache));
+    } catch {
+      // Never break the page for the sake of a preview: serve it untagged.
+      c.header("Retry-After", "30");
+      return c.text("Preview unavailable", 503);
+    }
+  });
+  app.get("/seo/sitemap.xml", async (c) => sendSeo(c, await renderSitemap(db, seoOrigin, seoCache)));
+  app.get("/seo/robots.txt", (c) => sendSeo(c, renderRobots(seoOrigin)));
 
   // Security headers on every response. The API only ever answers with data,
   // so its own policy lets a browser load nothing from it.
