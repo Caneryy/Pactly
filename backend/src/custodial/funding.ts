@@ -19,6 +19,7 @@
  * `services/localDeposit.ts`: a test that overrides them never leaves the
  * process.
  */
+import { logger } from "../observability/logger.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
 import type { Sep38FetchLike } from "../anchor/sep38.js";
 import { config } from "../config.js";
@@ -151,8 +152,9 @@ export async function ensureAccountReady(
  * a slow friendbot. */
 export function ensureAccountReadyInBackground(db: Db, walletAddress: string, deps: EnsureAccountReadyDeps = {}): void {
   void ensureAccountReady(db, walletAddress, deps).catch((error: unknown) => {
-    console.warn(
-      `[custodial] account readiness for ${walletAddress} deferred: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    logger.warn("[custodial] account readiness deferred", {
+      walletAddress,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
 }

@@ -14,6 +14,7 @@
 import { rpc } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
+import { defaultMetrics } from "../observability/metrics.js";
 
 /** The network could not be asked -- an unreachable endpoint, or an answer
  * that failed to parse. Deliberately *not* an "it did not land": a caller
@@ -52,7 +53,9 @@ export async function transactionReachedSuccess(
   let status: rpc.Api.GetTransactionStatus;
   try {
     status = await getStatus(txHash);
+    defaultMetrics.incCounter("pactly_external_calls_total", { target: "rpc", outcome: "ok" });
   } catch (error) {
+    defaultMetrics.incCounter("pactly_external_calls_total", { target: "rpc", outcome: "error" });
     if (error instanceof TransactionStatusUnavailableError) throw error;
     throw new TransactionStatusUnavailableError(
       `The network could not be reached to check transaction ${txHash}: ${error instanceof Error ? error.message : String(error)}`,

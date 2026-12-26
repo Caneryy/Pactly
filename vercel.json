@@ -6,7 +6,7 @@
   "outputDirectory": "frontend/dist",
   "headers": [
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|embed/[^/]+$).*)",
       "headers": [
         {
           "key": "Content-Security-Policy",
@@ -18,11 +18,21 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 60,
-      "includeFiles": "backend/src/**"
+      "includeFiles": "{backend/src/**,frontend/dist/embed.html}"
     }
   },
   "rewrites": [
-    { "source": "/api/:path*", "destination": "/api?path=:path*" },
-    { "source": "/((?!api/).*)", "destination": "/index.html" }
+    {
+      "source": "/api/:path*",
+      "destination": "/api?path=:path*"
+    },
+    {
+      "source": "/embed/:id",
+      "destination": "/api?path=embed/:id"
+    },
+    {
+      "source": "/((?!api/).*)",
+      "destination": "/index.html"
+    }
   ]
 }

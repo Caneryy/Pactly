@@ -703,6 +703,20 @@ export const reviewReports = sqliteTable("review_reports", {
   createdAt: integer("created_at").notNull(),
 }, (table) => [unique().on(table.reviewId, table.reportedByWallet)]);
 
+/** Issue #360: the exact origins (scheme + host) a shop lets frame its
+ * embeddable booking widget. No row means nobody may frame it. */
+export const shopEmbedOrigins = sqliteTable(
+  "shop_embed_origins",
+  {
+    providerProfileId: text("provider_profile_id")
+      .notNull()
+      .references(() => providerProfiles.id),
+    origin: text("origin").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.providerProfileId, table.origin] })],
+);
+
 /**
  * Issue #1 (Story 2.3): one row per SEP-6 cash-out a provider starts. The
  * anchor's own transaction id is the external identity; Pactly's `id` is
@@ -1072,7 +1086,15 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
 ]);
 
-export const ADMIN_DECISION_ACTIONS = ["approve-application", "reject-application", "resolve-dispute"] as const;
+export const ADMIN_DECISION_ACTIONS = [
+  "approve-application",
+  "reject-application",
+  "resolve-dispute",
+  "reconcile-booking",
+  "recheck-submission",
+  "release-hold",
+  "acknowledge-anomaly",
+] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
 
 /** An append-only record of every admin decision: who decided, what they did,
@@ -1256,6 +1278,80 @@ export type EscrowContractDeploymentRow = typeof escrowContractDeployments.$infe
  * `(booking_id, wallet_address)` plus the event's own order, so a party
  * only ever reads rows for their own wallet on bookings they belong to).
  */
+export const streamEvents = sqliteTable("stream_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  bookingId: text("booking_id").notNull(),
+  eventType: text("event_type").notNull(),
+  /** JSON-encoded identifiers + new state only. */
+  state: text("state").notNull(),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+});
+
+export const NOTIFICATION_KINDS = [
+  "deposit_locked",
+  "approval_needed",
+  "released",
+  "dispute_opened",
+  "dispute_resolved",
+  "reminder",
+  "hold_about_to_end",
+  "slot_offered",
+] as const;
+export type NotificationKindValue = (typeof NOTIFICATION_KINDS)[number];
+
+export const NOTIFICATION_STATES = ["pending", "delivered", "failed", "abandoned"] as const;
+export type NotificationState = (typeof NOTIFICATION_STATES)[number];
+
+/** Issue #278: durable outbound notification queue. One row per message to
+ * send, enqueued in the same transaction as the change that causes it. */
+export const notifications = sqliteTable("notifications", {
+  id: text("id").primaryKey(),
+  recipientWallet: text("recipient_wallet").notNull(),
+  /** The recipient's own contact address (never the other party's). */
+  recipientAddress: text("recipient_address"),
+  kind: text("kind", { enum: NOTIFICATION_KINDS }).notNull(),
+  bookingId: text("booking_id").notNull(),
+  /** JSON payload containing identifiers + state only. */
+  payload: text("payload").notNull().default("{}"),
+  state: text("state", { enum: NOTIFICATION_STATES }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  /** UTC epoch milliseconds. */
+  nextAttemptAt: integer("next_attempt_at").notNull(),
+  lastAttemptAt: integer("last_attempt_at"),
+  deliveredAt: integer("delivered_at"),
+  lastError: text("last_error"),
+  /** Unique idempotency key -- a message is never sent twice for one event. */
+  dedupeKey: text("dedupe_key").notNull().unique(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const notificationPreferences = sqliteTable(
+  "notification_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+/** Issue #280: reconciler anomalies surfaced on the admin operations page,
+ * ack'ed with an admin note. */
+export const reconcilerAnomalies = sqliteTable("reconciler_anomalies", {
+  id: text("id").primaryKey(),
+  bookingId: text("booking_id").notNull(),
+  contractId: text("contract_id").notNull(),
+  reason: text("reason").notNull(),
+  ledgerSeq: text("ledger_seq").notNull(),
+  status: text("status", { enum: ["open", "acknowledged"] }).notNull().default("open"),
+  note: text("note"),
+  acknowledgedBy: text("acknowledged_by"),
+  acknowledgedAt: integer("acknowledged_at"),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const escrowEvents = sqliteTable("escrow_events", {
   id: text("id").primaryKey(),
   bookingId: text("booking_id")
@@ -1338,3 +1434,52 @@ export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
 }, (table) => [
   index("idx_sponsor_submissions_day").on(table.day),
 ]);
+
+// ---------------------------------------------------------------------------
+// Issue #364: verified notification email addresses, per-kind unsubscribe
+// preferences and bounce/complaint in-app notices.
+// ---------------------------------------------------------------------------
+
+export const emailAddresses = sqliteTable("email_addresses", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  normalizedEmail: text("normalized_email").notNull(),
+  locale: text("locale").notNull().default("en"),
+  confirmationToken: text("confirmation_token"),
+  tokenExpiresAt: integer("token_expires_at"),
+  verifiedAt: integer("verified_at"),
+  createdAt: integer("created_at").notNull(),
+  lastSentAt: integer("last_sent_at"),
+  disabledAt: integer("disabled_at"),
+  disabledReason: text("disabled_reason"),
+  unsubscribeToken: text("unsubscribe_token").notNull(),
+}, (table) => [
+  index("idx_email_addresses_wallet").on(table.walletAddress),
+  index("idx_email_addresses_token").on(table.confirmationToken),
+  index("idx_email_addresses_unsubscribe").on(table.unsubscribeToken),
+]);
+export type EmailAddressRow = typeof emailAddresses.$inferSelect;
+
+export const emailPreferences = sqliteTable(
+  "email_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    unsubscribedAt: integer("unsubscribed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+export const emailNotices = sqliteTable("email_notices", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  kind: text("kind").notNull(),
+  message: text("message").notNull(),
+  createdAt: integer("created_at").notNull(),
+  acknowledgedAt: integer("acknowledged_at"),
+}, (table) => [
+  index("idx_email_notices_wallet").on(table.walletAddress),
+]);
+export type EmailNoticeRow = typeof emailNotices.$inferSelect;

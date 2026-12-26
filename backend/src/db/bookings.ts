@@ -7,6 +7,9 @@
 import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
+import { notifyStreamSubscribers, publishStreamEventSync } from "../http/stream.js";
+import { insertStreamEventSync } from "./streamEvents.js";
+import { cancelBookingNotificationsSync } from "../notifications/bookingHooks.js";
 import {
   availabilitySlots,
   bookings,
@@ -279,7 +282,7 @@ export async function releaseUnpaidHoldsForProviderDate(
   rangeEnd: number,
   now: number,
 ): Promise<ReleaseHoldsForDateResult> {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const rows = tx
       .select({ booking: bookings, slotStartsAt: availabilitySlots.startsAt })
       .from(bookings)
@@ -335,8 +338,15 @@ export async function releaseUnpaidHoldsForProviderDate(
         .run();
     }
 
+    for (const row of released) {
+      insertStreamEventSync(tx, row.bookingId, "hold_released", { holdState: "released" });
+      cancelBookingNotificationsSync(tx, row.bookingId);
+    }
+
     return { released, needsResolution };
   });
+  for (const row of result.released) notifyStreamSubscribers(row.bookingId);
+  return result;
 }
 
 /**
@@ -545,6 +555,7 @@ export async function updateBalanceState(db: Db, id: string, balanceState: Balan
   if (result.changes === 0) {
     throw new TypeError(`No booking exists with id "${id}"`);
   }
+  publishStreamEventSync(db, id, "balance_state", { balanceState });
 }
 
 /** Issue #6: how long a first-deploy claim is honored before a later lock
@@ -1023,6 +1034,9 @@ export function markBalancePaidPlatformSync(db: DbOrTx, id: string, txHash: stri
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_platform" });
+  }
   return result.changes > 0;
 }
 
@@ -1056,6 +1070,9 @@ export function markBalancePaidCashIfUnpaidSync(db: DbOrTx, id: string): boolean
     })
     .where(and(eq(bookings.id, id), eq(bookings.balanceState, "unpaid")))
     .run();
+  if (result.changes > 0) {
+    publishStreamEventSync(db, id, "balance_state", { balanceState: "paid_cash" });
+  }
   return result.changes > 0;
 }
 
@@ -1421,6 +1438,9 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
         ),
       ),
     );
+  if (result.changes > 0) {
+    publishStreamEventSync(db, bookingId, "anchor_status", { anchorStatus: snapshot.status });
+  }
   return result.changes > 0;
 }
 
@@ -1472,6 +1492,10 @@ export function declineBookingHoldSync(db: DbOrTx, bookingId: string, now: numbe
       ),
     )
     .run();
+  if (result.changes > 0) {
+    cancelBookingNotificationsSync(db, bookingId);
+    publishStreamEventSync(db, bookingId, "hold_released", { holdState: "declined" });
+  }
   return result.changes > 0;
 }
 

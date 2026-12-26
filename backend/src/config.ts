@@ -246,6 +246,15 @@ export interface Config {
    * accept private/reserved-range hosts. Both are false in production. */
   outboundAllowInsecureHttp: boolean;
   outboundAllowPrivateHosts: boolean;
+  /** Issue #279: token required by `/metrics`; empty disables token access. */
+  metricsToken: string;
+  /** Issue #279: comma-separated IP allowlist for `/metrics`. */
+  metricsAllowlist: string[];
+  /** Issue #278: optional signed webhook for notification delivery. */
+  notificationWebhookUrl: string;
+  notificationWebhookSecret: string;
+  notificationMaxAttempts: number;
+  notificationBackoffMs: number;
   /** `native` selects the Pactly contract adapter. Anything else leaves the
    * TTL keeper idle, which is the current Trustless Work deployment. */
   escrowProvider: string;
@@ -283,6 +292,13 @@ export interface Config {
   /** How long a write waits for another connection's lock (ms). */
   sqliteBusyTimeoutMs: number;
   pactlySessionIdleSeconds: number;
+  /** Issue #364: email delivery transport ("log" default, "http" forwards to
+   * EMAIL_WEBHOOK_URL). */
+  emailTransport: string;
+  emailFrom: string;
+  emailPublicBaseUrl: string;
+  emailWebhookUrl: string;
+  emailWebhookSecret: string;
 }
 
 function loadConfig(): Config {
@@ -338,6 +354,12 @@ function loadConfig(): Config {
     outboundMaxRedirects: optionalPositiveInt("PACTLY_OUTBOUND_MAX_REDIRECTS", 5),
     outboundAllowInsecureHttp: optionalBoolean("PACTLY_OUTBOUND_ALLOW_INSECURE_HTTP", false),
     outboundAllowPrivateHosts: optionalBoolean("PACTLY_OUTBOUND_ALLOW_PRIVATE_HOSTS", false),
+    metricsToken: optional("PACTLY_METRICS_TOKEN", ""),
+    metricsAllowlist: optionalList("PACTLY_METRICS_ALLOWLIST", ""),
+    notificationWebhookUrl: optional("PACTLY_NOTIFICATION_WEBHOOK_URL", ""),
+    notificationWebhookSecret: optional("PACTLY_NOTIFICATION_WEBHOOK_SECRET", ""),
+    notificationMaxAttempts: optionalPositiveInt("PACTLY_NOTIFICATION_MAX_ATTEMPTS", 5),
+    notificationBackoffMs: optionalPositiveInt("PACTLY_NOTIFICATION_BACKOFF_MS", 60_000),
     escrowProvider: optional("ESCROW_PROVIDER", "trustless-work"),
     escrowOpsSecret: optional("ESCROW_OPS_SECRET", ""),
     ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
@@ -355,6 +377,11 @@ function loadConfig(): Config {
     integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
     sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
     pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
+    emailTransport: optional("EMAIL_TRANSPORT", "log"),
+    emailFrom: optional("EMAIL_FROM", "notifications@pactly.test"),
+    emailPublicBaseUrl: optional("EMAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+    emailWebhookUrl: optional("EMAIL_WEBHOOK_URL", ""),
+    emailWebhookSecret: optional("EMAIL_WEBHOOK_SECRET", ""),
   };
 }
 

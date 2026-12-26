@@ -23,6 +23,7 @@ import type { Db } from "./db/client.js";
 import { releaseJobLease } from "./db/jobs.js";
 import { realListEscrows } from "./escrow/trustless-work/reconciler.js";
 import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
+import type { NotificationTransport } from "./notifications/types.js";
 import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
@@ -94,6 +95,9 @@ export interface StartRunnerOptions {
    * whether the reconciler job does anything -- defaults to the real
    * `config`-based check. */
   reconcilerConfigComplete?: () => boolean;
+  /** Issue #278: replaces the notification transport (tests). */
+  notificationTransport?: NotificationTransport;
+  notificationIntervalMs?: number;
   /** Overrides the platform address `runReconcilerOnce` cross-checks every
    * row against -- defaults to `config.trustlessWorkPlatformAddress`. */
   reconcilerPlatformAddress?: string;
@@ -241,6 +245,8 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       nativeContractId: config.escrowProvider === "native" ? config.escrowContractId : "",
       runEventWorker: options.runEventWorker ?? (() => runLiveEventWorker(db, log)),
       runNativeReconciler: options.runNativeReconciler ?? (() => runLiveNativeReconciler(db, log)),
+      ...(options.notificationTransport !== undefined ? { notificationTransport: options.notificationTransport } : {}),
+      ...(options.notificationIntervalMs !== undefined ? { notificationIntervalMs: options.notificationIntervalMs } : {}),
       ...(options.paymentReconcilerIntervalMs !== undefined
         ? { paymentReconcilerIntervalMs: options.paymentReconcilerIntervalMs }
         : {}),

@@ -4,17 +4,32 @@
  * 502 page never escapes as a raw JSON parse error).
  */
 import { outboundFetch } from "../http/outbound.js";
+import { defaultMetrics } from "../observability/metrics.js";
+import { logger } from "../observability/logger.js";
 
 export type AnchorFetchLike = (
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ) => Promise<Pick<Response, "ok" | "status" | "json" | "text">>;
 
-export function defaultAnchorFetch(
+export async function defaultAnchorFetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
-  return outboundFetch(url, init);
+  try {
+    const response = await outboundFetch(url, init);
+    defaultMetrics.incCounter("pactly_external_calls_total", {
+      target: "anchor",
+      outcome: response.ok ? "ok" : "error",
+    });
+    return response;
+  } catch (error) {
+    defaultMetrics.incCounter("pactly_external_calls_total", { target: "anchor", outcome: "error" });
+    logger.warn("anchor request failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 }
 
 export function anchorReason(body: unknown): string | undefined {

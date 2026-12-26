@@ -1046,3 +1046,52 @@ export interface VerifiedSessionsResponse {
   bookings: VerifiedSessionBooking[];
 }
 
+// ---------------------------------------------------------------------------
+// Issue #280: admin operations
+// ---------------------------------------------------------------------------
+
+export interface AdminOperationsTimelineEvent {
+  type: string;
+  at: number | null;
+  label: string;
+  txHash?: string | null;
+  contractId?: string | null;
+  lifecycleAction?: string | null;
+  ledgerSeq?: string | null;
+  state?: string | null;
+}
+
+export interface AdminOperationsEntry {
+  bookingId: string;
+  causes: string[];
+  shop: { id: string; displayName: string } | null;
+  providerProfileId: string;
+  clientWalletAddress: string;
+  escrowState: string | null;
+  balanceState: string;
+  contractId: string | null;
+  slotStartsAt: number | null;
+  holdExpiresAt: number | null;
+  lastReconciledAt: number | null;
+  deploySubmittedAt: number | null;
+  anchorStatus: string | null;
+  anomalyId?: string;
+  reason?: string;
+  timeline: AdminOperationsTimelineEvent[];
+}
+
+export interface AdminOperationsGroup {
+  cause: string;
+  total: number;
+  entries: AdminOperationsEntry[];
+}
+
+export interface AdminOperationsResponse {
+  groups: AdminOperationsGroup[];
+  total: number;
+  page: number;
+  pageSize: number;
+  thresholds: { unconfirmedSubmissionSeconds: number; staleReconcileSeconds: number };
+  jobs: Array<{ name: string; lastRunAt: number | null; lastOutcome: string | null; lastDurationMs: number | null }>;
+  feePayer: { address: string | null; balance: string | null };
+}
