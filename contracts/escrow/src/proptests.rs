@@ -23,7 +23,7 @@ use soroban_sdk::{
 };
 
 use crate::storage;
-use crate::types::{Booking, BookingId, BookingState};
+use crate::types::{Booking, BookingId, BookingItem, BookingState};
 use crate::{Error, EscrowContract, EscrowContractClient, MAX_DEADLINE_AHEAD_SECONDS};
 
 /// Ledger timestamp far enough from zero that "before now" is expressible.
@@ -809,4 +809,145 @@ fn listed_edge_cases_hold_the_invariants() {
         Op::CancelByProfessional { id: 2, signer: 0 },
     ];
     run_sequence(&ops).expect("listed edge cases");
+}
+
+/// Balances and stored records around one `create_bookings` call.
+#[derive(Debug, Eq, PartialEq)]
+struct BatchSnap {
+    balances: StdVec<i128>,
+    stored: StdVec<(BookingId, Option<Booking>)>,
+}
+
+impl BatchSnap {
+    fn take(
+        env: &Env,
+        contract_id: &Address,
+        token: &Address,
+        accounts: &StdVec<Address>,
+        ids: &StdVec<BookingId>,
+        existing_id: &BookingId,
+    ) -> Self {
+        let token_client = TokenClient::new(env, token);
+        let balances = accounts
+            .iter()
+            .map(|account| token_client.balance(account))
+            .collect();
+        let mut stored = StdVec::new();
+        env.as_contract(contract_id, || {
+            stored.push((
+                existing_id.clone(),
+                storage::get_booking(env, existing_id).ok(),
+            ));
+            for id in ids.iter() {
+                stored.push((id.clone(), storage::get_booking(env, id).ok()));
+            }
+        });
+        Self { balances, stored }
+    }
+}
+
+/// A failing item at any position in a `create_bookings` list aborts the whole
+/// call: balances and every stored record stay exactly as they were.
+#[test]
+fn failing_item_at_any_position_leaves_storage_and_balances_unchanged() {
+    let seed = resolve_seed();
+    let mut runner = TestRunner::new(runner_config(DEFAULT_CASES, seed));
+    let strategy = (1usize..=5, 0usize..5, 0u8..5);
+    let result = runner.run(&strategy, |(len, fail_position, kind)| {
+        let fail_at = fail_position % len;
+        let mut env = Env::default();
+        env.set_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        env.ledger().set_timestamp(NOW);
+        env.mock_all_auths();
+
+        let contract_id = env.register(EscrowContract, ());
+        let client = EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&Address::generate(&env));
+
+        let token_admin = Address::generate(&env);
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin.clone())
+            .address();
+        let client_addr = Address::generate(&env);
+        StellarAssetClient::new(&env, &token).mint(&client_addr, &10_000_000_000);
+
+        // A prior booking that a rejected batch must never disturb.
+        let existing_id = BytesN::from_array(&env, &[0xee; 16]);
+        let existing_professional = Address::generate(&env);
+        client.create_booking(
+            &existing_id,
+            &existing_professional,
+            &client_addr,
+            &token,
+            &1_000_000,
+            &(NOW + 86_400),
+        );
+
+        let professionals: StdVec<Address> = (0..len).map(|_| Address::generate(&env)).collect();
+        let ids: StdVec<BookingId> = (0..len)
+            .map(|n| BytesN::from_array(&env, &[(n + 1) as u8; 16]))
+            .collect();
+        let mut items = Vec::new(&env);
+        for n in 0..len {
+            let mut amount = 1_000_000_i128;
+            let mut professional = professionals[n].clone();
+            let mut deadline = NOW + 3_600;
+            let mut id = ids[n].clone();
+            if n == fail_at {
+                match kind {
+                    0 => amount = 0,
+                    1 => deadline = NOW,
+                    2 => professional = client_addr.clone(),
+                    3 => id = existing_id.clone(),
+                    _ if len >= 2 => id = ids[(n + 1) % len].clone(),
+                    _ => amount = 0,
+                }
+            }
+            items.push_back(BookingItem {
+                booking_id: id,
+                professional,
+                token: token.clone(),
+                amount,
+                cancel_deadline: deadline,
+            });
+        }
+
+        let mut accounts = StdVec::new();
+        accounts.push(client_addr.clone());
+        accounts.push(contract_id.clone());
+        accounts.push(token_admin.clone());
+        accounts.extend(professionals.iter().cloned());
+
+        let before = BatchSnap::take(&env, &contract_id, &token, &accounts, &ids, &existing_id);
+        let outcome = client.try_create_bookings(&client_addr, &items);
+        let expected_error = if kind == 4 && len >= 2 {
+            Error::DuplicateBookingId
+        } else {
+            match kind {
+                0 => Error::InvalidAmount,
+                1 => Error::InvalidDeadline,
+                2 => Error::InvalidParties,
+                3 => Error::BookingExists,
+                _ => Error::InvalidAmount,
+            }
+        };
+        if outcome != Err(Ok(expected_error)) {
+            return Err(TestCaseError::fail(format!(
+                "expected {expected_error:?} for item {fail_at} (kind {kind}), got {outcome:?}"
+            )));
+        }
+        let after = BatchSnap::take(&env, &contract_id, &token, &accounts, &ids, &existing_id);
+        if after != before {
+            return Err(TestCaseError::fail(format!(
+                "a rejected batch changed storage or balances (failing item {fail_at}, kind {kind})"
+            )));
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        eprintln!("escrow property seed: {seed}");
+        panic!("{err}");
+    }
 }

@@ -1,8 +1,11 @@
 import { useMemo, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import {
   joinWaitlist,
+  replyToReview,
+  reportReview,
   saveShop,
   submitShopReport,
   unsaveShop,
@@ -14,12 +17,15 @@ import {
 import { ApiError } from "../../api/client";
 import { DepositPill } from "../../components/DepositPill";
 import { ProviderHeader } from "../../components/ProviderHeader";
+import { ReviewList } from "../../components/ReviewList";
 import { SlotChip } from "../../components/SlotChip";
+import { StaffPicker } from "../../components/StaffPicker";
+import { resolveStaffChoice, slotsForChoice, staffQuery } from "../../lib/staff";
 import { TryAmount } from "../../components/TryAmount";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { formatSlotDay, groupSlotsByDay } from "../../lib/time";
-import { getSession, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 /** `/providers/:id` -- a public profile, no sign-in required
  * (EXPERIENCE.md: "Discovery, search, profile viewing ... need no
@@ -28,14 +34,14 @@ import { getSession, type Session } from "../../wallet";
 export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [session] = useState<Session | undefined>(() => getSession());
-  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
+  const { session } = useSession();
   // The list behind the verified-session count is the shop owner's alone.
   const { data: ownProfile } = useOwnProviderProfile(session);
   const isOwner = ownProfile !== undefined && ownProfile.id === id;
   const verifiedSessionsQuery = useVerifiedSessionBookings(isOwner ? session : undefined);
   const [showVerifiedSessions, setShowVerifiedSessions] = useState(false);
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
+  const { data: profile, isLoading, error, refetch: refetchProfile } = usePublicProviderProfile(id, session?.token);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
 
@@ -57,13 +63,27 @@ export function ProviderProfilePage() {
   // one; any other value (unknown, stale, malformed) is silently ignored
   // (the spec's own "Slot pre-selection" row).
   const requestedSlot = searchParams.get("slot");
+  // Issue #359: `?staff=<id>` narrows the slots to one member; otherwise any available.
+  const staffChoice = resolveStaffChoice(searchParams.get("staff"), profile?.staff);
+  const visibleSlots = useMemo(
+    () => (profile ? slotsForChoice(profile.slots, profile.staff, staffChoice) : []),
+    [profile, staffChoice],
+  );
   const selectedSlot = useMemo(() => {
     if (!requestedSlot || !profile) {
       return undefined;
     }
     const parsed = Number(requestedSlot);
-    return profile.slots.includes(parsed) ? parsed : undefined;
-  }, [requestedSlot, profile]);
+    return visibleSlots.includes(parsed) ? parsed : undefined;
+  }, [requestedSlot, profile, visibleSlots]);
+
+  function chooseStaff(choice: string): void {
+    const next = new URLSearchParams(searchParams);
+    if (choice === "any") next.delete("staff");
+    else next.set("staff", choice);
+    next.delete("slot");
+    setSearchParams(next, { replace: true });
+  }
 
   function selectSlot(startsAt: number): void {
     const next = new URLSearchParams(searchParams);
@@ -203,7 +223,7 @@ export function ProviderProfilePage() {
     return null;
   }
 
-  const dayGroups = groupSlotsByDay(profile.slots);
+  const dayGroups = groupSlotsByDay(visibleSlots);
   
   const canSave = session && profile.isApproved;
   const canReport = session && profile.isApproved;
@@ -302,6 +322,10 @@ export function ProviderProfilePage() {
           />
         </div>
 
+        {!profile.bookingsPaused && profile.staff && profile.staff.length > 0 && (
+          <StaffPicker staff={profile.staff} choice={staffChoice} onChoose={chooseStaff} />
+        )}
+
         {!profile.bookingsPaused && (
           <div style={{ marginTop: "var(--space-6)" }}>
             <h2 style={{ fontSize: "var(--text-18)" }}>Upcoming slots · {profile.timezone}</h2>
@@ -338,9 +362,34 @@ export function ProviderProfilePage() {
           </div>
         )}
 
+        <div style={{ marginTop: "var(--space-6)" }}>
+          <ReviewList
+            reviews={profile.reviews}
+            summary={profile.reviewSummary}
+            canReply={Boolean(session) && profile.viewerIsOwner === true}
+            canReport={Boolean(session) && profile.viewerIsOwner !== true}
+            onReply={async (reviewId, text) => {
+              if (!session) return;
+              await replyToReview(reviewId, text, session);
+              await refetchProfile();
+            }}
+            onReport={async (reviewId, reason) => {
+              if (!session) return;
+              try {
+                await reportReview(reviewId, reason, session);
+              } catch (failure) {
+                if (failure instanceof ApiError && failure.code === "REPORT_EXISTS") {
+                  throw new Error("You have already reported this review.");
+                }
+                throw failure;
+              }
+            }}
+          />
+        </div>
+
         {!profile.bookingsPaused && selectedSlot !== undefined && (
           <div style={{ marginTop: "var(--space-6)" }}>
-            <Link to={`/book/${profile.id}?slot=${selectedSlot}`} className="button-primary" style={{ textDecoration: "none" }}>
+            <Link to={`/book/${profile.id}?slot=${selectedSlot}${staffQuery(staffChoice)}`} className="button-primary" style={{ textDecoration: "none" }}>
               Continue
             </Link>
           </div>

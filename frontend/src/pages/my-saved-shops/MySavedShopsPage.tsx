@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 
 import { useSavedShops } from "../../api/hooks";
@@ -6,7 +7,7 @@ import type { SavedShop } from "../../api/types";
 import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { TryAmount } from "../../components/TryAmount";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 
@@ -16,7 +17,7 @@ import { formatSessionFormat } from "../../lib/sessionFormat";
  * bookings), marked accordingly.
  */
 export function MySavedShopsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
 
   const shopsQuery = useSavedShops(session);
 

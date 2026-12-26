@@ -29,7 +29,7 @@ use soroban_sdk::xdr::{Limits, ReadXdr, ScSpecEntry};
 use soroban_sdk::{Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Val, Vec};
 
 use crate::storage;
-use crate::types::{Booking, BookingId, BookingState};
+use crate::types::{Booking, BookingId, BookingItem, BookingState};
 use crate::{Error, EscrowContract, EscrowContractClient};
 
 const NOW: u64 = 1_767_225_600;
@@ -98,6 +98,9 @@ fn spec_is_paused() -> StdVec<u8> {
 }
 fn spec_create_booking() -> StdVec<u8> {
     EscrowContract::spec_xdr_create_booking().to_vec()
+}
+fn spec_create_bookings() -> StdVec<u8> {
+    EscrowContract::spec_xdr_create_bookings().to_vec()
 }
 fn spec_release() -> StdVec<u8> {
     EscrowContract::spec_xdr_release().to_vec()
@@ -191,6 +194,12 @@ const MATRIX: &[MatrixRow] = &[
         signer: Signer::Client,
         state_changing: true,
         spec_xdr: spec_create_booking,
+    },
+    MatrixRow {
+        name: "create_bookings",
+        signer: Signer::Client,
+        state_changing: true,
+        spec_xdr: spec_create_bookings,
     },
     MatrixRow {
         name: "release",
@@ -404,6 +413,19 @@ impl Harness {
         ]
     }
 
+    /// One-item `create_bookings` list, using the harness booking id.
+    fn batch_items(&self) -> Vec<BookingItem> {
+        let mut items = Vec::new(&self.env);
+        items.push_back(BookingItem {
+            booking_id: self.booking_id.clone(),
+            professional: self.professional.clone(),
+            token: self.token.clone(),
+            amount: AMOUNT,
+            cancel_deadline: DEADLINE,
+        });
+        items
+    }
+
     /// `actor` is the address named inside the call arguments. Only
     /// `open_dispute` names one; every other entry point reads its parties from
     /// the stored booking or fixed roles.
@@ -420,6 +442,7 @@ impl Harness {
                 DEADLINE,
             )
                 .into_val(&self.env),
+            "create_bookings" => (self.client_addr.clone(), self.batch_items()).into_val(&self.env),
             "release"
             | "cancel_by_professional"
             | "cancel_by_client"
@@ -461,6 +484,9 @@ impl Harness {
                 &AMOUNT,
                 &DEADLINE,
             ),
+            "create_bookings" => self
+                .contract
+                .try_create_bookings(&self.client_addr, &self.batch_items()),
             "release" => self.contract.try_release(&self.booking_id),
             "cancel_by_professional" => self.contract.try_cancel_by_professional(&self.booking_id),
             "cancel_by_client" => self.contract.try_cancel_by_client(&self.booking_id),
@@ -517,7 +543,7 @@ fn harness_for(row: &MatrixRow) -> Harness {
         | "cancel_admin_proposal"
         | "propose_admin"
         | "set_paused" => Harness::new(true, false),
-        "create_booking" => Harness::new(true, false),
+        "create_booking" | "create_bookings" => Harness::new(true, false),
         "extend_instance_ttl" => Harness::new(true, false),
         "release"
         | "cancel_by_professional"
@@ -548,13 +574,15 @@ fn auth_invoke<'a>(
     args: Vec<Val>,
     token_transfer: &'a MockAuthInvoke<'a>,
 ) -> MockAuthInvoke<'a> {
-    let sub_invokes: &[MockAuthInvoke] =
-        if row.name == "create_booking" && row.signer == Signer::Client && signer == &h.client_addr
-        {
-            core::slice::from_ref(token_transfer)
-        } else {
-            &[]
-        };
+    let sub_invokes: &[MockAuthInvoke] = if (row.name == "create_booking"
+        || row.name == "create_bookings")
+        && row.signer == Signer::Client
+        && signer == &h.client_addr
+    {
+        core::slice::from_ref(token_transfer)
+    } else {
+        &[]
+    };
     MockAuthInvoke {
         contract: &h.contract_id,
         fn_name: row.name,

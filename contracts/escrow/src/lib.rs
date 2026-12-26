@@ -19,7 +19,7 @@ pub mod storage;
 pub mod types;
 
 pub use error::Error;
-pub use types::{Booking, BookingId, BookingState};
+pub use types::{Booking, BookingId, BookingItem, BookingState};
 
 use soroban_sdk::{contract, contractimpl, token::TokenClient, Address, Env, Vec};
 
@@ -50,6 +50,19 @@ const MAX_DEADLINE_AHEAD_SECONDS: u64 =
 /// ledger walk. The bound is public so tests and later reconcilers can size
 /// their batches against the same number.
 pub const MAX_GET_BOOKINGS: u32 = 20;
+/// Largest number of items `create_bookings` will lock in one call.
+///
+/// The bound keeps one batch inside a single Stellar transaction's resource
+/// limits: every item adds a token transfer, a booking entry write and a
+/// `locked` event. Measured at this bound in the test environment (which
+/// enforces mainnet limits), 10 items use 2,574,345 CPU instructions (limit
+/// 400,000,000), 342,831 bytes of memory (limit 41,943,040), 13 ledger writes
+/// (limit 200), 5,600 write bytes (limit 132,096) and 6,160 bytes of contract
+/// events (limit 16,384). Events are the binding limit, so 10 leaves about
+/// 10 KB of headroom for the Wasm and token-contract overhead a test contract
+/// does not model. An over-long list is refused up front with
+/// [`Error::BatchTooLarge`] rather than truncated.
+pub const MAX_CREATE_BOOKINGS: u32 = 10;
 /// How many times a locked booking may move through [`EscrowContract::reschedule`].
 ///
 /// A cap keeps a booking from being rolled forward forever while the deposit
@@ -279,6 +292,122 @@ impl EscrowContract {
         // Emitted last: the event is how the rest of the system learns money
         // moved, so it must not exist unless it did.
         events::publish_locked(&env, booking_id, &booking);
+
+        Ok(())
+    }
+
+    /// Lock several bookings for one client in a single all-or-nothing call.
+    ///
+    /// Requires `client`'s authorization once for the whole list. Every item
+    /// passes the same checks [`Self::create_booking`] applies — initialized
+    /// contract, not paused, positive amount, deadline inside the live window,
+    /// distinct parties and an unused id — and the first failure aborts the
+    /// whole call before any token moves. A repeated id inside one list is
+    /// [`Error::DuplicateBookingId`]; a booking id already in storage is
+    /// [`Error::BookingExists`]. An empty list is [`Error::EmptyBookingList`],
+    /// and a list longer than [`MAX_CREATE_BOOKINGS`] is
+    /// [`Error::BatchTooLarge`].
+    ///
+    /// Items may name different professionals and different tokens in the same
+    /// list; each booking is stored as an ordinary independent record with its
+    /// own token and parties, so release, cancellation and no-show work on it
+    /// exactly as on a singly created booking. All amounts are summed with
+    /// checked arithmetic, so a list whose total overflows an `i128` is refused
+    /// with [`Error::InvalidAmount`] before any transfer.
+    ///
+    /// Every token transfer runs before any record is written. A transfer that
+    /// fails (an underfunded client, say) traps the invocation and the host
+    /// rolls back the earlier transfers, so a shortfall on the last item leaves
+    /// no record, no event and no earlier transfer behind. After all transfers
+    /// succeed, one `locked` event is published per item, in list order.
+    pub fn create_bookings(
+        env: Env,
+        client: Address,
+        items: Vec<BookingItem>,
+    ) -> Result<(), Error> {
+        client.require_auth();
+
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+
+        if storage::is_paused(&env) {
+            return Err(Error::Paused);
+        }
+
+        let len = items.len();
+        if len == 0 {
+            return Err(Error::EmptyBookingList);
+        }
+        if len > MAX_CREATE_BOOKINGS {
+            return Err(Error::BatchTooLarge);
+        }
+
+        let escrow = env.current_contract_address();
+        let now = env.ledger().timestamp();
+        let mut total: i128 = 0;
+
+        // Validate every item before any token moves: the first failure aborts
+        // the whole batch, so a later bad item cannot leave earlier ones locked.
+        for i in 0..len {
+            if let Some(item) = items.get(i) {
+                if item.amount <= 0 {
+                    return Err(Error::InvalidAmount);
+                }
+
+                if !timestamp_is_inside_live_window(now, item.cancel_deadline) {
+                    return Err(Error::InvalidDeadline);
+                }
+
+                if item.professional == client || item.professional == escrow {
+                    return Err(Error::InvalidParties);
+                }
+
+                // A repeated id inside this same list gets its own refusal,
+                // distinct from an id already stored by an earlier call.
+                for j in 0..i {
+                    if let Some(earlier) = items.get(j) {
+                        if earlier.booking_id == item.booking_id {
+                            return Err(Error::DuplicateBookingId);
+                        }
+                    }
+                }
+
+                if storage::has_booking(&env, &item.booking_id) {
+                    return Err(Error::BookingExists);
+                }
+
+                // Checked so a list whose amounts would overflow `i128` is
+                // refused before the first transfer rather than wrapping.
+                total = total.checked_add(item.amount).ok_or(Error::InvalidAmount)?;
+            }
+        }
+        let _ = total;
+
+        // Move every deposit before writing anything; a failed transfer traps
+        // and rolls back the earlier ones with it.
+        for item in items.iter() {
+            TokenClient::new(&env, &item.token).transfer(&client, &escrow, &item.amount);
+        }
+
+        // All transfers succeeded. Each booking becomes an ordinary independent
+        // record, and its `locked` event is published in list order.
+        for item in items.iter() {
+            let booking = Booking {
+                professional: item.professional,
+                client: client.clone(),
+                token: item.token,
+                amount: item.amount,
+                cancel_deadline: item.cancel_deadline,
+                appointment_at: 0,
+                reschedule_count: 0,
+                state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
+            };
+            storage::set_booking(&env, &item.booking_id, &booking);
+            events::publish_locked(&env, item.booking_id, &booking);
+        }
 
         Ok(())
     }

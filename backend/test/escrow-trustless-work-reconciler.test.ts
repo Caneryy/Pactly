@@ -43,6 +43,7 @@ import {
 import {
   claimEscrowReconcileSync,
   getBookingById,
+  getReconcilableBookings,
   recordEscrowReconciledAtSync,
   updateEscrowContractId,
   updateEscrowState,
@@ -1013,7 +1014,7 @@ test("runReconcilerOnce with no reconcilable bookings does nothing and never cal
         throw new Error("listEscrows should not have been called");
       },
     });
-    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0 });
+    assert.deepEqual(batchResult, { applied: 0, duplicates: 0, anomalies: 0, skipped: 0, remaining: 0 });
   } finally {
     closeDatabase(result);
   }
@@ -1092,6 +1093,29 @@ test("a successful targeted reconcile records its timestamp and is limited to on
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now), true);
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now + 14), false);
     assert.equal(claimEscrowReconcileSync(result.db, seed.bookingId, now + 15), true);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("five periodic ticks fairly visit 500 bookings once with a 100-booking budget", async () => {
+  const result = openTestDatabase();
+  try {
+    const candidates: Array<{ bookingId: string; contractId: string }> = [];
+    for (let index = 0; index < 500; index += 1) candidates.push(await seedReconcilableBooking(result));
+    const visited = new Set<string>();
+    for (let tick = 0; tick < 5; tick += 1) {
+      const batch = await getReconcilableBookings(result.db);
+      assert.equal(batch.length, 100);
+      for (const { booking } of batch) {
+        assert.ok(!visited.has(booking.id), `booking ${booking.id} must not be revisited before its peers`);
+        visited.add(booking.id);
+        const item = candidates.find(({ bookingId }) => bookingId === booking.id)!;
+        recordEscrowReconciledAtSync(result.db, item.bookingId, item.contractId, 1000 + tick);
+      }
+    }
+    assert.equal(visited.size, 500);
+    assert.equal((await getReconcilableBookings(result.db)).length, 100);
   } finally {
     closeDatabase(result);
   }

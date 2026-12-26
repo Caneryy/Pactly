@@ -53,6 +53,7 @@ import { config } from "../../config.js";
 import {
   getBookingById,
   getBookingForReconciliation,
+  countReconcilableBookings,
   getReconcilableBookings,
   recordEscrowReconciledAtSync,
   recordVerifiedSessionCountedSync,
@@ -613,6 +614,7 @@ export interface RunReconcilerResult {
    * escrow's stored watermark, or the booking was already terminal --
    * every "looked at this row and nothing changed" outcome. */
   skipped: number;
+  remaining: number;
 }
 
 /**
@@ -627,23 +629,40 @@ export interface RunReconcilerResult {
  * once or several times, against a real temporary database.
  */
 export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconcilerResult> {
+  const startedAt = Date.now();
   const { db, listEscrows, bookingId, log = defaultLog, platformAddress = config.trustlessWorkPlatformAddress } = deps;
 
   const candidates = bookingId
     ? [await getBookingForReconciliation(db, bookingId)].filter((candidate) => candidate !== undefined)
     : await getReconcilableBookings(db);
+  const totalCandidates = bookingId ? candidates.length : await countReconcilableBookings(db);
   let applied = 0;
   let duplicates = 0;
   let anomalies = 0;
   let skipped = 0;
   if (candidates.length === 0) {
-    return { applied, duplicates, anomalies, skipped };
+    return { applied, duplicates, anomalies, skipped, remaining: 0 };
   }
 
   const byContractId = new Map<string, ReconcilableBooking>(candidates.map((candidate) => [candidate.booking.escrowContractId as string, candidate]));
   const contractIds = [...byContractId.keys()];
 
-  const rows = await fetchOwnedEscrows(listEscrows, contractIds);
+  let rows: EscrowSummary[];
+  try {
+    rows = await fetchOwnedEscrows(listEscrows, contractIds);
+  } catch (error) {
+    // Rotate past a repeatedly failing partner batch so one bad first page
+    // cannot starve every later booking on every tick.
+    if (!bookingId) {
+      const attemptedAt = deps.now ?? Math.floor(Date.now() / 1000);
+      for (const candidate of candidates) {
+        if (candidate.booking.escrowContractId) {
+          recordEscrowReconciledAtSync(db, candidate.booking.id, candidate.booking.escrowContractId, attemptedAt);
+        }
+      }
+    }
+    throw error;
+  }
 
   for (const row of rows) {
     const candidate = byContractId.get(row.contractId);
@@ -672,7 +691,9 @@ export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconc
     }
   }
 
-  return { applied, duplicates, anomalies, skipped };
+  const remaining = Math.max(0, totalCandidates - candidates.length);
+  log(`[escrow-reconciler] durationMs=${Date.now() - startedAt} processed=${applied + duplicates + anomalies + skipped} backlog=${remaining}`);
+  return { applied, duplicates, anomalies, skipped, remaining };
 }
 
 /** The real seam, wired to `config` -- what a real long-running process

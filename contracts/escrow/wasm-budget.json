@@ -1,5 +1,5 @@
 {
-  "maxBytes": 51200,
+  "maxBytes": 55296,
   "toleranceBytes": 512,
-  "reason": "Merged release wasm measured 50,823 bytes on Rust 1.97.1 after dispute, reschedule, batch read and TTL entries; 51,200 leaves modest headroom."
+  "reason": "Merged release wasm measured 55,144 bytes on Rust 1.97.1 after create_bookings, dispute, reschedule, batch read and TTL entries; 55,296 leaves modest headroom."
 }

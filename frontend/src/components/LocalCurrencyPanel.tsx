@@ -14,6 +14,9 @@ export interface LocalCurrencyPanelProps {
   onSimulate: () => void;
   /** After a failed transfer: open a fresh one. */
   onRetry: () => void;
+  /** Issue #254: reopen the anchor's SEP-24 page if the popup was blocked
+   * or closed before the transfer finished. */
+  onOpenInteractive?: () => void;
 }
 
 function CopyRow({ label, value }: { label: string; value: string }) {
@@ -46,8 +49,16 @@ function CopyRow({ label, value }: { label: string; value: string }) {
  * pivot), so this panel never offers another rail. SEP vocabulary never
  * appears (NFR9); neither does the escrow asset.
  */
-export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry }: LocalCurrencyPanelProps) {
+export function LocalCurrencyPanel({
+  deposit,
+  amount,
+  busy,
+  onSimulate,
+  onRetry,
+  onOpenInteractive,
+}: LocalCurrencyPanelProps) {
   const { bankDetails } = deposit;
+  const interactive = deposit.rail === "sep24";
   const { currency, isFallback } = useTryRate();
   const currencyLabel = isFallback ? "local currency" : currency;
   return (
@@ -61,27 +72,37 @@ export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry 
         <dd>
           <TryAmount amount={amount} />
         </dd>
-        {bankDetails.organization && (
+        {!interactive && bankDetails.organization && (
           <>
             <dt>Bank</dt>
             <dd>{bankDetails.organization}</dd>
           </>
         )}
-        {bankDetails.iban && <CopyRow label="IBAN" value={bankDetails.iban} />}
-        {bankDetails.reference && <CopyRow label="Reference" value={bankDetails.reference} />}
+        {!interactive && bankDetails.iban && <CopyRow label="IBAN" value={bankDetails.iban} />}
+        {!interactive && bankDetails.reference && <CopyRow label="Reference" value={bankDetails.reference} />}
       </dl>
       {deposit.status === "failed" && (
         <p className="local-deposit__reason" role="alert">
           {deposit.reason ?? "The transfer did not go through. Nothing was taken -- try again."}
         </p>
       )}
-      {deposit.status === "waiting" && (
+      {deposit.status === "waiting" && interactive && (
+        <p className="local-deposit__how">
+          Finish the payment on the anchor's page. This screen updates when you are done.
+        </p>
+      )}
+      {deposit.status === "waiting" && !interactive && (
         <p className="local-deposit__how">This is a sandbox bank. Confirm the {currencyLabel} send below — no real transfer is made.</p>
+      )}
+      {interactive && deposit.interactiveUrl && deposit.status === "waiting" && onOpenInteractive && (
+        <button type="button" className="button-primary" disabled={busy} onClick={onOpenInteractive}>
+          Open the anchor's page
+        </button>
       )}
       {deposit.status === "paying" && (
         <p className="local-deposit__how">Your transfer is in. Pactly is confirming it — this usually takes a moment.</p>
       )}
-      {deposit.sandbox && deposit.status === "waiting" && (
+      {deposit.sandbox && deposit.status === "waiting" && !interactive && (
         <button type="button" className="button-primary" disabled={busy} onClick={onSimulate}>
           {busy ? "Confirming…" : `Confirm ${currencyLabel} sent`}
         </button>
